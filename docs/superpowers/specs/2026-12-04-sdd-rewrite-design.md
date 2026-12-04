@@ -227,6 +227,12 @@ anti-goal 1.
    loop in the script has a fixed attempt limit; reaching it ends the run with
    `status: blocked` and the open items, for the operator to decide.
 
+   > Note (2026-12-04, after the final review): one exception shipped. When the
+   > kill rounds for a surviving sabotage edit run out, the edit is recorded
+   > `survived` in the ledger and the build continues; the gate's check 4 then
+   > fails on it, and the operator settles it (a catching test with the entry
+   > set to `test-added`, or `equivalent` with a reason) and re-runs the gate.
+
 ### 7.6 The gate
 
 The gate is not inside the workflow **(my call)**. A script cannot run commands,

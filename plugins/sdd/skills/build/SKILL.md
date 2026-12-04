@@ -87,7 +87,9 @@ If the run threw instead of returning a result, relay the error and stop.
      `sdd:spec` and re-approve; `attempts`: read the detail, then re-run or
      amend; `integrity`: inspect the named paths; `agent-died`: re-run;
    - `## Sabotage`: a table of entries (id, chunk, behaviour, outcome, reason),
-     then each of the result's `survivors` with its route (below);
+     each of the result's `survivors` with its route (below), and, apart, any
+     `unfinishedSurvivors`: for information only, as their chunk was rewound and
+     is rebuilt on the next run, so they are not in the ledger;
    - `## Review` (the rounds, then every confirmed, dropped and unverified
      claim), `## Changed existing tests` (a line saying the gate lists them),
      `## Equivalent sabotage edits`, `## Dropped and advisory findings`;
@@ -104,12 +106,10 @@ If the run threw instead of returning a result, relay the error and stop.
    `blocked` the `## Blocked` section.
 
 **Surviving sabotage edits** do not block the run: each stays in the ledger as
-`survived`, so a `built` run gets `fail` from the gate. Name each and its
-route: one the operator judges equivalent they set to `equivalent` with a
-reason; a real gap needs a test that catches it, which the operator writes and
-commits as `test(<feature>):`, setting the entry to `test-added`. Then they
-re-run the gate and commit its change as above. Never change the ledger, a
-test or the code on the operator's behalf.
+`survived`, so the gate fails. Route: one the operator judges equivalent they
+set to `equivalent` with a reason; a real gap needs a catching test they commit
+as `test(<feature>):`, setting the entry to `test-added`; then they re-run the
+gate. Never change the ledger, a test or the code on their behalf.
 
 ## When it passes
 

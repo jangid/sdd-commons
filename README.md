@@ -75,7 +75,12 @@ to run next.
   - `attempts`: a chunk or review finding still fails after its repair rounds.
     Read the detail; amend the spec or re-run.
   - `integrity`: a branch broke its role's rules, a merge of tests conflicted,
-    or the tests fail before any sabotage edit. Inspect the named paths.
+    or the tests fail before any sabotage edit. Inspect the named paths. Two
+    sabotage blocks are also `integrity`: "saboteur planted no edits" (the chunk
+    changed no source the saboteur could edit: check its `Paths:` and re-plan if
+    it is not a real chunk) and "no planted edit ran the tests" (every edit
+    crashed the suite before any test ran: make the test command tolerate an
+    edited module, or re-run for a fresh sample).
   - `agent-died`: an agent returned nothing (often a permission prompt nobody
     answered). Fix the cause and re-run.
 - **`fail`**: the workflow finished but the gate did not pass; its findings are
@@ -92,7 +97,13 @@ to run next.
 
 `/sdd:build` also refuses to start when a run that died mid-chunk left its
 merges on the branch; it prints the `git reset --hard` that removes them, for
-you to run.
+you to run, and lists apart any commits of your own after that point, which
+the reset would also discard: cherry-pick them afterwards. Your own commits
+alone never cause the refusal.
+
+Run the gate with a long timeout (ten minutes): it runs the test command once
+per test file that names a criterion. If it is killed anyway, it first printed
+the `git checkout -- <paths>` that restores any test file it was overwriting.
 
 **Leftovers.** Agent worktrees under `.claude/worktrees/` and branches
 `sdd/<feature>/…` accumulate across runs. List and remove them with
@@ -125,7 +136,9 @@ branch left `main` at (`base:` in `plan.md`). Run from the project root, with th
 checks only; it does not run agents. The gate also checks it is reading an
 approved spec with a current, fully ticked plan, and briefly overwrites each
 test file that names a criterion (restoring it byte for byte) to prove the test
-command runs it.
+command reads it: the command must then fail. A command that only lints or
+type-checks the test globs would fail too, so the probe proves a file is read,
+not that its tests run (a known limit).
 
 ## Components
 
@@ -172,6 +185,9 @@ is what enforces the rule.
   Makefile target) is not protected by the integrity check.
 - A `pass` is not re-checked against later commits; re-run the gate after any.
 - A gate failure on coverage is not repaired automatically.
+- The collection probe proves the test command reads each criterion-naming
+  file, not that it runs the tests in it: a lint or type-check step over the
+  test globs would also fail on the overwritten file.
 - Launching the workflows by name from an installed plugin, and migrating a
   real project, are verified by the manual end-to-end run in `CONTRIBUTING.md`.
 

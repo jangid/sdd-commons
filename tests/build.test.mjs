@@ -771,6 +771,7 @@ test('a survivor no kill round catches is recorded survived, the chunk closes an
 test('a build with no survivor returns an empty survivors list and no crashes', async () => {
   const { result } = await build({ chunks: [C('C1')] })
   assert.deepEqual(result.survivors, [])
+  assert.deepEqual(result.unfinishedSurvivors, [])
   assert.equal(result.crashed, 0)
 })
 
@@ -795,7 +796,10 @@ test('a block during a kill round still blocks, and reports the unfinished chunk
   assert.equal(result.status, 'blocked')
   assert.equal(result.blocked.kind, 'agent-died')
   assert.equal(labels(calls).at(-1), 'rewind:C1')
-  assert.deepEqual(result.survivors.map((e) => e.id), ['C1-1', 'C1-2'])
+  // The rewound chunk's survivors never reached sabotage.json: they are kept
+  // apart from recorded survivors, for information (the chunk is rebuilt).
+  assert.deepEqual(result.survivors, [])
+  assert.deepEqual(result.unfinishedSurvivors.map((e) => e.id), ['C1-1', 'C1-2'])
   assert.equal(result.crashed, 1)
 })
 

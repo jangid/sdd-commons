@@ -52,8 +52,8 @@ checks, rewrites `status:` in `report.md`, and exits 0 only on `pass`. It, not t
 workflow's own account, is the authority.
 
 1. The project's test command exits 0.
-2. Every `AC-<feature>-<n>` in the spec is named by at least one test that the
-   test command runs (a collection probe overwrites each naming file in turn,
+2. Every `AC-<feature>-<n>` in the spec is named by at least one test file the
+   test command reads (a collection probe overwrites each naming file in turn,
    expects the command to fail, and restores it).
 3. No test file that existed at the base is modified or deleted, except by a
    test-writer commit for a behaviour listed under `## Behaviour that changes`;

@@ -72,9 +72,14 @@ export const meta = {
 //                                       closed, plus, on a block, those of the
 //                                       unfinished chunk
 //    survivors: [{id, chunk, behaviour, outcome, reason}],
-//                                       the entries of `sabotage` still
+//                                       the closed chunks' entries still
 //                                       `survived` (no kill round caught them;
-//                                       gate check 4 fails on them)
+//                                       recorded in sabotage.json, where gate
+//                                       check 4 fails on them)
+//    unfinishedSurvivors: [...],        on a block, the unfinished chunk's
+//                                       survivors: rewound with the chunk and
+//                                       never recorded; for information only,
+//                                       as the chunk is rebuilt on the next run
 //    crashed,                           edits that only crashed the suite
 //                                       before any test ran; not in `sabotage`
 //    review: {rounds, confirmed, dropped, unverified, advisory}}
@@ -669,10 +674,12 @@ async function sabotage(chunk, entry) {
       continue
     }
     // Out of kill rounds: recorded `survived`, not a block (decision after the
-    // final review). The chunk closes with it in the ledger, where the operator
-    // can mark it equivalent with a reason or a re-run can add a test; gate
-    // check 4 fails on it until then. Blocking here would rewind the chunk and
-    // discard the entry, leaving the operator nothing to mark.
+    // final review). The chunk closes with it in the ledger, and gate check 4
+    // fails on it until the operator settles it: they commit a test that
+    // catches it and set the entry `test-added`, or mark it `equivalent` with a
+    // reason, then re-run the gate (no re-run of this workflow revisits it).
+    // Blocking here would rewind the chunk and discard the entry, leaving the
+    // operator nothing to mark.
     e.reason = `no test caught it in ${MAX_ATTEMPTS} kill rounds`
     log(`${e.id} survived ${MAX_ATTEMPTS} kill rounds; recorded as survived`)
   }
@@ -922,7 +929,7 @@ try {
   }
 
   await review(chunks)
-  return {status: 'built', head: tip, blocked: null, chunks: chunkLog, sabotage: ledger, survivors: survivorsOf(ledger), crashed, review: reviewLog}
+  return {status: 'built', head: tip, blocked: null, chunks: chunkLog, sabotage: ledger, survivors: survivorsOf(ledger), unfinishedSurvivors: [], crashed, review: reviewLog}
 } catch (err) {
   if (!(err instanceof Blocked)) throw err // a bug in this script: fail loudly
   log(`blocked (${err.kind}) at ${err.where}`)
@@ -938,7 +945,10 @@ try {
     blocked: {kind: err.kind, where: err.where, detail: err.detail, rewound},
     chunks: chunkLog,
     sabotage,
-    survivors: survivorsOf(sabotage),
+    // Recorded survivors are in sabotage.json; the unfinished chunk's were
+    // rewound with it and never written, so they are reported apart.
+    survivors: survivorsOf(ledger),
+    unfinishedSurvivors: survivorsOf(unfinished),
     crashed: crashed + unfinishedCrashed,
     review: reviewLog,
   }
