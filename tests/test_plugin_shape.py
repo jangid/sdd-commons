@@ -168,8 +168,41 @@ class SkillShapeTest(unittest.TestCase):
         # Refusals change nothing, so all of them come before the first step.
         text = skill_text("migrate")
         first_step = text.index("### 1.")
-        for refusal in ("already migrated", "not a git repository", "uncommitted"):
-            self.assertLess(text.index(refusal), first_step, refusal)
+        body = text[text.index("\n---\n", 4) :]  # past the frontmatter
+        for refusal in ("already migrated", "not a git repository", "uncommitted", "no 0.x documents"):
+            self.assertLess(body.index(refusal), body.index("### 1."), refusal)
+        # A project that never used the old layout is pointed to sdd:spec.
+        self.assertLess(body.index("sdd:spec"), body.index("### 1."))
+
+    def test_migrate_names_its_outputs_once_for_the_refusal_and_the_commit(self):
+        # A re-run must accept, and the commit must stage, whatever an earlier
+        # interrupted run wrote: both read the same one list.
+        text = skill_text("migrate")
+        phrase = "the migration's own outputs"
+        definition = text.index(phrase)
+        self.assertLess(definition, text.index("### 1."))
+        self.assertIn("--untracked-files=all", text)
+        refusals = text[definition + len(phrase) : text.index("### 1.")]
+        self.assertIn(phrase, refusals, "refusal 3 refers to the list")
+        marker_step = migrate_steps()[-2][2]
+        self.assertIn(phrase, marker_step, "step 4 stages the list")
+        # Step 1 checks the ignore rule even when the config already exists.
+        config_step = " ".join(migrate_steps()[0][2].split())  # line breaks read as spaces
+        self.assertIn("git check-ignore", config_step)
+        self.assertIn("even when the file already existed", config_step)
+
+    def test_migrate_feature_names_follow_the_token_rule(self):
+        self.assertIn("[a-z0-9]+(-[a-z0-9]+)*", skill_text("migrate"))
+
+    def test_migrate_pins_the_baseline_commit_and_explains_every_error(self):
+        text = skill_text("migrate")
+        self.assertIn('git commit -m "docs(sdd): record sabotage baseline" -- docs/sdd/baseline.md', text)
+        for error in ("baseline-failed", "agent-died", "nothing-measured"):
+            self.assertIn(error, text)
+
+    def test_saboteur_knows_a_job_may_name_whole_modules(self):
+        text = (PLUGIN / "agents" / "saboteur.md").read_text()
+        self.assertIn("baseline", text)
 
     def test_spec_skill_states_the_token_format(self):
         text = skill_text("spec")

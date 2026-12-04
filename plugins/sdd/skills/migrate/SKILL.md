@@ -5,9 +5,11 @@ description: Moves a project from the 0.x sdd layout (markers 1 to 4, or 0.x doc
 
 # Migrating to marker 5
 
-Marker 5 freezes the old documents instead of converting them, so migrating is
-the same from any older marker. It never deletes or rewrites an old document,
-never touches code or tests, and never pushes.
+This never deletes or rewrites an old document, never touches code or tests,
+and never pushes. Below, the migration's own outputs are exactly:
+`.sdd/config.toml`; step 1's `.gitignore` edits (the `!.sdd/config.toml` rule,
+and a rule `.sdd/` turned into `.sdd/*`); each draft `docs/sdd/<feature>/spec.md`;
+and `docs/.sdd-version`.
 
 ## Before changing anything
 
@@ -18,36 +20,35 @@ These refusals come first and change nothing; refuse unless each holds:
 2. **Not migrated yet.** If `docs/.sdd-version` holds a committed `5`, stop: it
    is already migrated (the operator may still ask for step 5 alone). An
    uncommitted `5` is an earlier run that stopped before its commit: carry on.
-3. **No uncommitted work of the operator's.** `git status --porcelain` may list
-   only what an interrupted run of this skill wrote: `.sdd/config.toml`, drafts
-   at `docs/sdd/<feature>/spec.md`, the marker, and `.gitignore` if its only
-   change is step 1's `!.sdd/config.toml` rule. Anything else: stop; the
-   migration is one reviewable commit, and their work must not be mixed in.
+3. **The old layout is there.** With no marker and none of `docs/requirements/`,
+   `docs/ws/`, `docs/handoff/` or `docs/plan.md`, it has no 0.x documents: stop
+   and point to `sdd:spec`, which sets a new project up.
+4. **No uncommitted work of the operator's.**
+   `git status --porcelain --untracked-files=all` may list only
+   the migration's own outputs (an interrupted run's). Anything else: stop;
+   their work must not be mixed into the migration's one reviewable commit.
 
-The old marker decides only where step 3 reads (none to `3`: flat; `4`: per
-workstream). Each step first checks whether its output exists, so a re-run
-after an interruption continues instead of duplicating.
+The old marker only picks where step 3 reads (none to `3`: flat; `4`: per
+workstream). Each step keeps output that already exists, so a re-run resumes.
 
 ### 1. Write `.sdd/config.toml`
 
-If it exists, keep it and show it. Otherwise detect what the repository
-declares (a Makefile `test` target, `package.json` scripts, `pyproject.toml`,
-`pytest.ini`, `tox.ini`, `Cargo.toml`, `go.mod`, the source and test dirs),
-preferring the project's own entry point (`make test` over a bare `pytest`: it
-carries the environment setup the build's agents need too). Ask the operator to
-confirm or correct the test command and test globs, then write, in this shape:
-`test_command = "make test"`, `source_globs = ["src/**"]`,
-`test_globs = ["tests/**"]`, `mutation_command = ""` (empty: none). Run
-`git check-ignore -q .sdd/config.toml` (exit 1: not ignored). If ignored, stop:
-the gate and write hook read it in every worktree, so it must be tracked; offer
-to add `!.sdd/config.toml` to `.gitignore` (a rule `.sdd/` becomes `.sdd/*`).
+If it exists, keep it. Otherwise detect what the repository declares (Makefile
+`test` target, `package.json` scripts, `pyproject.toml`, `pytest.ini`,
+`tox.ini`, `Cargo.toml`, `go.mod`, the source and test dirs), preferring its own
+entry point (`make test` over a bare `pytest`: it carries the environment
+setup). Ask the operator to confirm or correct the test command and globs, then
+write `test_command`, `source_globs`, `test_globs` and `mutation_command` (`""`
+for none; globs as TOML lists). Run `git check-ignore -q .sdd/config.toml` even
+when the file already existed (exit 1: not ignored). If ignored, stop: the gate
+and hook read it in every worktree; offer to add `!.sdd/config.toml` to
+`.gitignore`, turning a rule `.sdd/` into `.sdd/*` so the exception applies.
 
 ### 2. Leave the old documents where they are
 
-`docs/requirements/`, `docs/spec/`, `docs/research/`, `docs/ws/`,
-`docs/handoff/`, `docs/plan.md`, `docs/plan-history/` and `docs/verification.md`
-stay as they are: they are the project's history, and the new layout does not
-read them (only `docs/sdd/` and `.sdd/config.toml`). Specs may cite them.
+`docs/requirements/`, `docs/spec/`, `docs/research/`, `docs/ws/`, `docs/handoff/`,
+`docs/plan.md`, `docs/plan-history/` and `docs/verification.md` stay as they
+are: they are the project's history, and the new layout does not read them.
 
 ### 3. Draft a spec for each cycle in flight
 
@@ -57,11 +58,15 @@ verification beside it; under the flat layout the one cycle is
 cycle is in flight when its verification is missing or not `status: pass`; a
 pass counts only when the verification's `research_id:` equals the kickoff's
 (if the kickoff has one). Each workstream in flight gets a draft; one whose
-verification passed gets none.
+verification passed gets none. A flat `docs/plan.md` with unticked tasks and
+no kickoff gets no draft: tell the operator it is open work left undrafted.
 
 The feature name is the workstream id lower-cased, each run outside `[a-z0-9]`
 made one hyphen, outer hyphens dropped (`ISSUE_42` → `issue-42`); for `default`
-or the flat layout, propose one from the kickoff's title for the operator.
+or the flat layout, propose one from the kickoff's title. A proposed or
+corrected name gets the same treatment and must match `[a-z0-9]+(-[a-z0-9]+)*`.
+If two workstreams come to the same name, ask for another for the second;
+never skip it.
 
 If `docs/sdd/<feature>/spec.md` exists (an earlier run's or the operator's),
 leave it. Otherwise write frontmatter `feature: <feature>`, `status: draft`, and:
@@ -69,33 +74,28 @@ leave it. Otherwise write frontmatter `feature: <feature>`, `status: draft`, and
 - `## Intent` and `## Non-goals`, from the kickoff;
 - `## Research notes`: what the findings the kickoff names settled
   (`docs/research/RS-*/findings.md`), and the path of every old document used;
-- `## Acceptance criteria`: first the plan's unticked tasks, one list item each,
+- `## Acceptance criteria`: first the plan's unticked tasks (an earlier cycle's
+  plan too: open work is open; note which plan), one list item each,
   `**AC-<feature>-<n>**` from 1 in the task's own words, then the kickoff's aims
-  they do not cover. Open tasks in an earlier cycle's plan are still open work:
-  include them and note which plan they came from. A cycle at research with no
-  plan gets a draft from the kickoff alone, this section saying the criteria
-  are still to be written;
+  they do not cover. With no plan yet (a cycle at research), the draft comes
+  from the kickoff alone and this section says the criteria are still to come;
 - `## Behaviour that changes`: what the kickoff says, else that it is still to
   be decided — never `None.`, which claims no existing test changes.
 
-The criteria are tasks, not yet testable behaviour: the operator finishes and
-approves each draft with `sdd:spec`. Say which workstreams got drafts, and why.
+The operator finishes each draft with `sdd:spec`; say which got one, and why.
 
 ### 4. Write `docs/.sdd-version` and commit
 
-Last of the required steps, so an interrupted run still reads as unmigrated.
-Write `5`; stage by name `.sdd/config.toml`, each draft, `.gitignore` if step 1
-changed it, and `docs/.sdd-version`; then run
+Last, so an interrupted run reads as unmigrated. Write `5`, then stage by name
+every uncommitted path of the migration's own outputs, whichever run wrote it:
 `git commit -m "chore(sdd): migrate to marker 5" -- <those paths>`.
 
 ### 5. Offer the baseline (optional)
 
-Ask first: one agent per module plants small edits in the existing code, runs
-the suite after each and reports which no test noticed (if `docs/sdd/baseline.md`
-exists, offer only a redo). On yes, `modules` are the top-level source
-directories or packages (for `src/**`, each one directly under `src/`), minus
-anything matching `test_globs`; let the operator adjust them. Pass `head`:
-worktree agents start from the remote default branch. Launch by name:
+Ask first: one agent per module plants small edits in the existing code and
+reports which no test noticed (if `docs/sdd/baseline.md` exists, offer a redo).
+`modules` are the top-level source directories or packages (for `src/**`, each
+under `src/`) minus `test_globs` matches, as the operator adjusts. Launch:
 
 ```
 Workflow {name: "sdd:baseline", args: {
@@ -110,11 +110,11 @@ If the named launch is refused, Read `${CLAUDE_PLUGIN_ROOT}/workflows/baseline.j
 and pass its text as the inline `script` with the same `args`.
 
 Write `docs/sdd/baseline.md`: first, that the numbers are information about
-where the existing tests are thin, not a threshold and not a gate (nothing
-compares against them). Then the commit measured, one table row per module
-(tried, survived, crashed, error) and each module's surviving behaviours.
-Explain errors: `baseline-failed` means the tests fail in a clean worktree, so
-nothing was measured (usually a virtualenv, build step or untracked file;
-`sdd:build` hits the same wall until the command passes in a fresh checkout);
-`agent-died` means run it again. Commit only that file as
-`docs(sdd): record sabotage baseline`, and tell the operator the same.
+where the existing tests are thin, not a threshold and not a gate. Then the
+commit measured, one table row per module (tried out of `samplesPerModule`,
+survived, crashed, possibly equivalent, error), and each module's survivors,
+the possibly equivalent ones apart. An error means nothing was measured:
+`baseline-failed`, tests fail in a clean worktree (often a virtualenv;
+`sdd:build` would fail too); `agent-died`, run it again; `nothing-measured`, no
+edit ran the tests. Commit with
+`git commit -m "docs(sdd): record sabotage baseline" -- docs/sdd/baseline.md`.
