@@ -139,6 +139,47 @@ class ModelTests(unittest.TestCase):
         report.write_text("---\nfeature: f\n---\n")  # no status line reads as built
         self.assertEqual(feature_phase(repo, "f"), "built")
 
+    def test_plan_with_no_chunks_is_building(self):
+        repo = make_repo(self.tmp)
+        write_spec(repo, "f")
+        write_plan(repo, "f", chunks=0)  # parses to zero chunks: nothing is complete
+        self.assertEqual(feature_phase(repo, "f"), "building")
+
+    def test_config_globs_must_be_lists_of_strings(self):
+        repo = make_repo(self.tmp)
+        cfg = repo / ".sdd/config.toml"
+        for body in (
+            'test_command = "x"\ntest_globs = "tests/**"\n',  # bare string
+            'test_command = "x"\ntest_globs = ["a", 1]\n',  # non-string member
+            'test_command = "x"\ntest_globs = ["a"]\nsource_globs = "src/**"\n',
+        ):
+            cfg.write_text(body)
+            with self.assertRaises(SddError, msg=body):
+                load_config(repo)
+
+    def test_unreadable_files_raise_sdd_error(self):
+        repo = make_repo(self.tmp)
+        write_spec(repo, "f")
+        write_plan(repo, "f", ticked=2)
+        feat = repo / "docs/sdd/f"
+        (feat / "plan.md").write_bytes(b"\xff\xfe\x00bad")  # not UTF-8
+        with self.assertRaises(SddError):
+            load_plan(repo, "f")
+        (feat / "plan.md").unlink()
+        (feat / "plan.md").mkdir()  # OSError (IsADirectoryError) on read
+        with self.assertRaises(SddError):
+            load_plan(repo, "f")
+        (feat / "plan.md").rmdir()
+        write_plan(repo, "f", ticked=2)
+        (feat / "report.md").write_bytes(b"\xff\xfe\x00bad")
+        with self.assertRaises(SddError):
+            feature_phase(repo, "f")
+        self.assertEqual(run_cli("--root", repo, "status", "f").returncode, 2)
+        (feat / "spec.md").unlink()
+        (feat / "spec.md").mkdir()
+        with self.assertRaises(SddError):
+            load_spec(repo, "f")
+
     def test_list_features(self):
         repo = make_repo(self.tmp)
         self.assertEqual(list_features(repo), [])

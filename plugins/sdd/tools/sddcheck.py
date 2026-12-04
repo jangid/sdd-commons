@@ -67,6 +67,11 @@ def load_config(root: Path) -> Config:
     for key in ("test_command", "test_globs"):
         if key not in data:
             raise SddError(f"{path} lacks required key `{key}`")
+    # A bare string would silently split into characters under list(); insist on lists.
+    for key in ("source_globs", "test_globs"):
+        value = data.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise SddError(f"{path}: `{key}` must be a list of strings")
     return Config(
         test_command=str(data["test_command"]),
         source_globs=list(data.get("source_globs", [])),
@@ -131,6 +136,14 @@ def _section(text: str, heading: str) -> str | None:
     return None
 
 
+def _read_text(path: Path) -> str:
+    """Read a UTF-8 file; undecodable or unreadable files become SddError (exit 2)."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError) as exc:
+        raise SddError(f"cannot read {path}: {exc}") from None
+
+
 def _feature_dir(root: Path, feature: str) -> Path:
     """`docs/sdd/<feature>`; rejects names that are not valid features (no path escapes)."""
     if not FEATURE_RE.fullmatch(feature):
@@ -156,6 +169,8 @@ def load_spec(root: Path, feature: str) -> Spec:
         raw = path.read_bytes()
     except FileNotFoundError:
         raise SddError(f"no spec for feature {feature!r}: {path}") from None
+    except OSError as exc:
+        raise SddError(f"cannot read {path}: {exc}") from None
     text = raw.decode("utf-8", errors="replace")
     # The token is exactly AC-<feature>-<digits>. The lookarounds keep feature `auth`
     # from matching `AC-auth-v2-1` (the digits must follow `auth-` directly) and keep
@@ -192,10 +207,9 @@ _CHUNK_RE = re.compile(r"^- \[([ xX])\] \*\*(C\d+)\*\*")
 def load_plan(root: Path, feature: str) -> Plan | None:
     """Read `docs/sdd/<feature>/plan.md`, or None when the feature has no plan."""
     path = _feature_dir(root, feature) / "plan.md"
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
+    if not path.exists():
         return None
+    text = _read_text(path)
     meta = _frontmatter(text)
     chunks = [
         (m.group(2), m.group(1) != " ")
@@ -234,13 +248,14 @@ def feature_phase(root: Path, feature: str) -> str:
         return "spec-approved"
     if plan.spec_sha256 != spec.sha256:
         return "plan-stale"  # the spec changed after the plan was written
-    if not all(ticked for _, ticked in plan.chunks):
+    # A plan that parsed to zero chunks has nothing built: all([]) must not read as done.
+    if not plan.chunks or not all(ticked for _, ticked in plan.chunks):
         return "building"
     report = _feature_dir(root, feature) / "report.md"
     if not report.is_file():
         return "built"
     # A report with no `status:` line reads as built (the run has not concluded).
-    return _frontmatter(report.read_text(encoding="utf-8")).get("status") or "built"
+    return _frontmatter(_read_text(report)).get("status") or "built"
 
 
 # ---------------------------------------------------------------------------
