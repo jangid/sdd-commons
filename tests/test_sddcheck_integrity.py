@@ -109,13 +109,50 @@ class HistoryTests(IntegrityBase):
         sha = git(self.repo, "rev-parse", "HEAD")
         self.assertEqual(self.history("None."), ([f"{sha[:7]} tests/test_app.py"], []))
 
-    def test_ignores_merge_commits(self):
+    def test_non_test_commit_deleting_a_test_is_a_violation(self):
+        sha = commit(self.repo, "fix(f): drop", {"tests/test_app.py": None})
+        self.assertEqual(self.history("- changes x"), ([f"{sha[:7]} tests/test_app.py"], []))
+
+    def test_test_commit_renaming_a_base_test_needs_declared_change(self):
+        git(self.repo, "mv", "tests/test_app.py", "tests/test_moved.py")
+        git(self.repo, "commit", "-q", "-m", "test(f): move")
+        line = f"{git(self.repo, 'rev-parse', 'HEAD')[:7]} tests/test_app.py"
+        self.assertEqual(self.history("None."), ([line], []))
+        self.assertEqual(self.history("- changes x"), ([], [line]))
+
+    def _side_and_main(self):
+        """Branch `side` adds a test file; main edits source; leave main checked out."""
         git(self.repo, "checkout", "-q", "-b", "side")
         commit(self.repo, "test(f): add", {"tests/test_side.py": "a\n"})
         git(self.repo, "checkout", "-q", "main")
         commit(self.repo, "feat(f): src", {"src/app.py": "x=2\n"})
+
+    def test_clean_merge_adds_no_violation(self):
+        self._side_and_main()
         git(self.repo, "merge", "-q", "--no-ff", "-m", "Merge side", "side")
         self.assertEqual(self.history("None."), ([], []))
+
+    def test_test_edited_inside_a_merge_commit_is_a_violation(self):
+        self._side_and_main()
+        git(self.repo, "merge", "-q", "--no-ff", "--no-commit", "side")
+        (self.repo / "tests/test_app.py").write_text("weakened in the merge\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "Merge side")
+        sha = git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(
+            self.history("- changes x"),
+            ([f"{sha[:7]} tests/test_app.py (changed in merge)"], []),
+        )
+
+    def test_head_must_descend_from_base(self):
+        git(self.repo, "branch", "old", self.start)
+        later = commit(self.repo, "feat(f): a", {"src/app.py": "x=2\n"})
+        git(self.repo, "checkout", "-q", "old")
+        commit(self.repo, "feat(f): b", {"src/b.py": "y\n"})
+        self.assertEqual(
+            check_history(self.repo, self.cfg, self.spec("None."), later, "old"),
+            (["old does not descend from " + later], []),
+        )
 
 
 if __name__ == "__main__":

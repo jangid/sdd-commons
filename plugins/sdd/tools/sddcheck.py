@@ -372,21 +372,37 @@ def check_history(
 ) -> tuple[list[str], list[str]]:
     """Gate check 3, history form: `(violations, allowed)` over the commits of `base..head`.
 
-    Merge commits are skipped. A commit whose subject does not start `test(` that
-    modifies, deletes or renames a test path is a violation; a `test(` commit doing
-    so to a path that existed at `base` is allowed when the spec declares changing
-    behaviour, else a violation. Entries read `<sha7> <path>` (old path for renames).
+    A non-merge commit whose subject does not start `test(` that modifies, deletes or
+    renames a test path is a violation; a `test(` commit doing so to a path that
+    existed at `base` is allowed when the spec declares changing behaviour, else a
+    violation. Entries read `<sha7> <path>` (old path for renames).
+    A merge commit is checked on its result: any test path whose merged content
+    differs from every parent (`git diff-tree -c`) is a violation, reported
+    `<sha7> <path> (changed in merge)`; a clean merge that only brings in a branch's
+    files reports nothing (the branch's own commits are checked individually).
+    `head` must descend from `base`; otherwise the single violation says so.
     """
     base_sha, head_sha = _require_commit(root, base), _require_commit(root, head)
-    revs = _git(root, "rev-list", "--no-merges", "--reverse", f"{base_sha}..{head_sha}")
+    if _git(root, "merge-base", "--is-ancestor", base_sha, head_sha).returncode != 0:
+        return [f"{head} does not descend from {base}"], []
+    revs = _git(root, "rev-list", "--parents", "--reverse", f"{base_sha}..{head_sha}")
     if revs.returncode != 0:
         raise SddError(f"git rev-list failed in {root}: {revs.stderr.decode().strip()}")
     violations: list[str] = []
     allowed: list[str] = []
-    for sha in revs.stdout.decode().split():
+    for line in revs.stdout.decode().splitlines():
+        sha, *parents = line.split()
+        if len(parents) > 1:
+            merged = _git(root, "diff-tree", "-c", "--no-commit-id", "--name-only", "-r", "-z", sha)
+            if merged.returncode != 0:
+                raise SddError(f"git diff-tree failed in {root}: {merged.stderr.decode().strip()}")
+            for path in merged.stdout.decode("utf-8", errors="replace").split("\0"):
+                if path and is_test_path(cfg, path):
+                    violations.append(f"{sha[:7]} {path} (changed in merge)")
+            continue
         subject = _git(root, "log", "-1", "--format=%s", sha).stdout.decode().strip()
         is_test_commit = subject.startswith("test(")
-        # A non-merge commit's parent is `sha^`; a root commit cannot be in base..head.
+        # A non-merge commit in base..head always has a parent: `sha^`.
         for status, paths in _name_status(root, f"{sha}^", sha):
             old = paths[0]
             if status == "A" or not is_test_path(cfg, old):
