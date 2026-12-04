@@ -51,15 +51,21 @@ Claude Code sessions and spends real tokens, so the operator runs it or
 approves it. It checks what the tests cannot: the workflows launching by name
 from the plugin, and a real migration.
 
-**Build on a fixture.** The fixture is a tiny Python project, to be kept in
-`tests/fixture-project/` (it is not in the tree yet), with one existing test, a committed
-`.sdd/config.toml`, `docs/.sdd-version` set to `5`, and an approved spec for a
-`discount(total, code)` function. The spec has three acceptance criteria, each
-with a concrete example; one is a boundary (`total` exactly at the threshold),
-where a naive implementation goes wrong. Copy it to a scratch directory, run
-`git init`, commit, then:
+**Build on a fixture.** The fixture is `tests/fixture-project/`, a tiny Python
+project with one existing test, a committed `.sdd/config.toml`,
+`docs/.sdd-version` set to `5`, and an approved spec for a `discount(total, code)`
+function. The spec has three acceptance criteria, each with a concrete example;
+one is a boundary (`total` exactly at the threshold), where a naive
+implementation goes wrong. Never build in place: copy it to a scratch directory
+outside this repository, make that a git repository with one commit, and put it
+on a feature branch (the build refuses to run on the default branch):
 
 ```bash
+cp -R <this repo>/tests/fixture-project <scratch>/fixture
+cd <scratch>/fixture
+git init -b main && git add -A && git commit -m "chore: initial commit"
+git rev-parse HEAD            # note this: the initial sha used below
+git switch -c feature/discount
 claude --plugin-dir <this repo>/plugins/sdd
 # inside the session:
 /sdd:build discount
@@ -77,13 +83,29 @@ Then check the tests have teeth: change the boundary comparison in
 `src/pricing.py` from `>=` to `>`, run the test command, and expect at least one
 failure. Revert the change.
 
-**Migrate a real project.** On a clone (never the original) of a project with a
-marker-4 layout, run `/sdd:migrate` and decline the baseline. It passes when
+**Migrate a real project.** Clone a project with a marker-4 layout into a
+scratch directory (`git clone <project> <scratch>/<name>`; never run this in the
+original), check out a branch that has a cycle in flight, start
+`claude --plugin-dir <this repo>/plugins/sdd` there, run `/sdd:migrate` and
+decline the baseline. It passes when
 `docs/.sdd-version` is `5`; `.sdd/config.toml` holds the project's real test
 command; `git status --short docs/requirements docs/spec docs/research docs/ws`
 is empty; each cycle in flight has one `docs/sdd/<feature>/spec.md` with
 `status: draft`; and `sddcheck.py status` prints `spec-draft` for it. Running
 `/sdd:migrate` again must report it is already migrated and change nothing.
 
-Record what was run and observed in the pull request. Fix anything the run turns
-up in its own commit, with a test where a test can pin it.
+Record what was run and observed under "Proof runs" below. Fix anything the run
+turns up in its own commit, with a test where a test can pin it.
+
+The fixture must stay unbuilt: `tests/test_fixture_project.py` copies it to a
+temporary repository and checks that its spec is approved with exactly three
+criteria, that no test names them yet and that `src/pricing.py` has no
+`discount`. If a proof run changes the fixture, it is changed in a scratch copy,
+never here.
+
+## Proof runs
+
+The results of each release's end-to-end run are recorded here, one entry per
+release: what was run, what was observed, and what was corrected.
+
+- 1.0: not yet run.

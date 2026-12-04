@@ -21,7 +21,7 @@ plugins/sdd/                      the plugin: this subtree is what gets installe
   hooks/{hooks.json,write_guard.py}  PreToolUse write guard
   tools/sddcheck.py               the only tool: parsing, phase, four gate checks, CLI
 tests/                            Python and Node tests; outside the installed plugin
-docs/.sdd-version                 `5`; docs/superpowers/ holds the 1.0 design and plan
+docs/.sdd-version                 `5`; docs/superpowers/: 1.0 design, plan, earlier notes
 ```
 
 This repository's 0.x requirements, specs, research and workstream records are
@@ -78,9 +78,9 @@ is what enforces the rule; never describe the hook as a guarantee.
   `Depends on:` lines.
 - `sabotage.json`: `{"entries": [{id, chunk, behaviour, outcome, reason}]}`, outcome
   `caught | test-added | equivalent | survived`.
-- `report.md`: frontmatter `feature:`, `status: pass | fail | blocked`, `base:`,
-  `head:`; sections Summary, Counts, Changed existing tests, Equivalent sabotage
-  edits, Dropped and advisory findings, Gate.
+- `report.md`: frontmatter `feature:`, `status: pass | fail | blocked`, `base:`, `head:`;
+  sections Summary, Counts, Blocked (only when blocked), Sabotage, Review, Changed
+  existing tests, Equivalent sabotage edits, Dropped and advisory findings, Known limits, Gate.
 - Branches `sdd/<feature>/C<n>/impl` and `.../tests`.
 
 ## Conventions

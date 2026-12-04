@@ -57,7 +57,7 @@ to run next.
 ## Migrate an existing project
 
 A project with 0.x documents (`docs/.sdd-version` below `5`, or none but
-`docs/requirements/`, `docs/ws/` or `docs/plan.md` present) runs `/sdd:migrate`
+`docs/requirements/`, `docs/ws/`, `docs/handoff/` or `docs/plan.md` present) runs `/sdd:migrate`
 once. It writes `.sdd/config.toml`, drafts a spec for each cycle still in flight,
 writes the marker and commits. Your old documents are left untouched. It can
 then offer an optional baseline: a saboteur samples each module and

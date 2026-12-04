@@ -1,0 +1,4 @@
+test_command = "python3 -m unittest discover -s tests"
+source_globs = ["src/**"]
+test_globs = ["tests/**"]
+mutation_command = ""
