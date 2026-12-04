@@ -156,3 +156,36 @@ def set_test_command(repo: Path, command: str) -> str:
     """Rewrite `.sdd/config.toml` with `test_command = command`, commit it, return the sha."""
     config = {**DEFAULT_CONFIG, "test_command": command}
     return commit(repo, "chore: set test command", {".sdd/config.toml": _toml(config)})
+
+
+# The installed plugin's root; the shape tests read its agent and skill files.
+PLUGIN = Path(__file__).resolve().parent.parent / "plugins" / "sdd"
+
+
+def frontmatter(path: Path) -> dict[str, str]:
+    """Parse the leading `---` block of a Markdown file into a flat `key: value` dict.
+
+    Values are stripped strings; nested YAML is not supported (agent and skill
+    frontmatter is flat). Raises ValueError when the file has no closed block.
+    """
+    lines = path.read_text().splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise ValueError(f"{path}: no frontmatter block")
+    fields: dict[str, str] = {}
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return fields
+        key, sep, value = line.partition(":")
+        # Only top-level keys: an indented line would be a nested value.
+        if sep and key.strip() and not key.startswith((" ", "\t")):
+            fields[key.strip()] = value.strip()
+    raise ValueError(f"{path}: frontmatter block is not closed")
+
+
+def tools(agent: str) -> set[str]:
+    """The tool names the plugin's `agent` declares in its `tools:` field.
+
+    Accepts both forms Claude Code reads: `Read, Grep` and `[Read, Grep]`.
+    """
+    raw = frontmatter(PLUGIN / "agents" / f"{agent}.md").get("tools", "")
+    return {t.strip().strip("'\"") for t in raw.strip("[]").split(",") if t.strip()}

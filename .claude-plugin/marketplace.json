@@ -10,7 +10,12 @@
       "source": "./plugins/sdd",
       "description": "Spec-Driven Development: nine phase skills, an orchestration driver, and three harness agents.",
       "skills": [],
-      "agents": []
+      "agents": [
+        "./agents/implementer.md",
+        "./agents/reviewer.md",
+        "./agents/saboteur.md",
+        "./agents/test-writer.md"
+      ]
     }
   ]
 }
