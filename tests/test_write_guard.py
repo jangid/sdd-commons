@@ -1,8 +1,10 @@
 """Tests for the write-guard PreToolUse hook (plugins/sdd/hooks/write_guard.py)."""
 from __future__ import annotations
 
+import ast
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -86,7 +88,7 @@ class WriteGuardTest(unittest.TestCase):
         self.assertEqual(decide(payload(repo, "sdd:test-writer", "tests/test_new.py"))[0], "allow")
         verdict, reason = decide(payload(repo, "sdd:test-writer", "src/app.py"))
         self.assertEqual(verdict, "deny")
-        self.assertEqual(reason, "test-writer may write only under: ['tests/**']")
+        self.assertEqual(reason, "test-writer may write only under: tests/**")
 
     def test_notebook_path_is_honoured(self):
         repo = make_repo(self.tmp)
@@ -187,6 +189,28 @@ class WriteGuardTest(unittest.TestCase):
         for text in ("not json", "", "[1, 2]"):
             out = self._run_main(text)
             self.assertEqual((out.returncode, out.stdout), (0, ""), text)
+
+    def test_main_survives_sddcheck_import_failure(self):
+        """A copy of the hook with no tools/ beside it cannot import sddcheck: still exit 0, silent."""
+        repo = make_repo(self.tmp)
+        fake = Path(self._d2.name) / "plugin" / "hooks"
+        fake.mkdir(parents=True)
+        shutil.copy(HOOKS_DIR / "write_guard.py", fake / "write_guard.py")
+        for agent in ("sdd:implementer", "sdd:test-writer", None):
+            pl = payload(repo, agent, "tests/test_app.py" if agent != "sdd:test-writer" else "src/app.py")
+            out = subprocess.run(
+                [sys.executable, str(fake / "write_guard.py")],
+                input=json.dumps(pl),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual((out.returncode, out.stdout, out.stderr), (0, "", ""), agent)
+
+    def test_source_parses_as_python_39_without_match(self):
+        """Stock macOS python3 is 3.9: the file must keep to 3.9 grammar."""
+        source = (HOOKS_DIR / "write_guard.py").read_text()
+        tree = ast.parse(source, feature_version=(3, 9))
+        self.assertFalse([n for n in ast.walk(tree) if type(n).__name__ == "Match"])
 
     def test_hooks_json_registers_one_pretooluse_entry(self):
         data = json.loads((HOOKS_DIR / "hooks.json").read_text())

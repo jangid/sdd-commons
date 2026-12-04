@@ -33,9 +33,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Import the shared config loader and test-path matcher from the plugin's tool.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-from sddcheck import SddError, is_test_path, load_config  # noqa: E402
+# The plugin's tool, imported lazily (see `_decide`): it needs Python 3.11+ (tomllib),
+# and this file must still load and allow on an older interpreter.
+TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
 
 ALLOW = ("allow", "")
 ROLES = ("implementer", "test-writer")
@@ -89,6 +89,11 @@ def _decide(payload: dict) -> tuple[str, str]:
     role = role_of(payload.get("agent_type"))
     if role is None:
         return ALLOW
+    # Import only now, so calls with no role never load it; a failed import is an allow
+    # (decide catches it).
+    sys.path.insert(0, str(TOOLS_DIR))
+    from sddcheck import SddError, is_test_path, load_config
+
     cwd = payload.get("cwd")
     if not isinstance(cwd, str) or not cwd:
         return ALLOW
@@ -111,7 +116,7 @@ def _decide(payload: dict) -> tuple[str, str]:
         return ALLOW  # outside the repository
     if role == "test-writer":
         if not is_test_path(cfg, rel):
-            return "deny", f"test-writer may write only under: {cfg.test_globs}"
+            return "deny", f"test-writer may write only under: {', '.join(cfg.test_globs)}"
         return ALLOW
     if is_test_path(cfg, rel) and _exists_at(cwd, _start_commit(cwd), rel):
         return "deny", f"implementer may add test files but not change existing ones: {rel}"
@@ -130,23 +135,23 @@ def main() -> int:
     """Read the hook JSON on stdin, print a deny decision if one applies; always exit 0."""
     try:
         payload = json.load(sys.stdin)
-    except Exception:  # noqa: BLE001 - unreadable input is not ours to judge
-        return 0
-    if not isinstance(payload, dict):
-        return 0
-    verdict, reason = decide(payload)
-    if verdict == "deny":
-        print(
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": reason,
+        if not isinstance(payload, dict):
+            return 0
+        verdict, reason = decide(payload)
+        if verdict == "deny":
+            print(
+                json.dumps(
+                    {
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "deny",
+                            "permissionDecisionReason": reason,
+                        }
                     }
-                }
+                )
             )
-        )
+    except Exception:  # noqa: BLE001 - nothing here may produce a traceback or exit code
+        pass
     return 0
 
 
