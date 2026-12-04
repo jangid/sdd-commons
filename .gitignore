@@ -17,6 +17,8 @@ Thumbs.db
 node_modules/
 dist/
 build/
+# ...but the sdd:build skill directory is source, not build output.
+!plugins/sdd/skills/build/
 
 # Rust
 target/
@@ -32,8 +34,5 @@ venv/
 .vscode/
 *.code-workspace
 .superpowers/
-# SDD telemetry (orchestrator-written, never read by phase detection)
-.sdd/
-
 # local N=3 pilot evidence (toy repo bundle + telemetry); never committed
 .pilot-toy/

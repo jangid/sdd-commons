@@ -8,23 +8,18 @@
     {
       "name": "sdd",
       "source": "./plugins/sdd",
-      "description": "Spec-Driven Development: nine phase skills, an orchestration driver, and three harness agents.",
+      "description": "Spec-Driven Development for Claude Code: an approved spec, an unattended build, and independently written tests proven to fail when the code is wrong.",
       "skills": [
-        "./skills/implement",
+        "./skills/build",
         "./skills/migrate",
-        "./skills/orchestrate",
-        "./skills/plan",
-        "./skills/replan",
-        "./skills/requirements",
-        "./skills/research",
-        "./skills/review",
-        "./skills/specs",
-        "./skills/verify"
+        "./skills/spec",
+        "./skills/status"
       ],
       "agents": [
-        "./agents/chunk-verifier.md",
-        "./agents/red-team.md",
-        "./agents/reviewer.md"
+        "./agents/implementer.md",
+        "./agents/reviewer.md",
+        "./agents/saboteur.md",
+        "./agents/test-writer.md"
       ]
     }
   ]

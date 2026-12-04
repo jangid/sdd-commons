@@ -1,0 +1,1126 @@
+#!/usr/bin/env python3
+"""sddcheck: the SDD plugin's mechanical checker (standard library only, Python 3.11+).
+
+Usage:
+    sddcheck.py [--root DIR] status [FEATURE]   one `<feature>\\t<phase>` line per feature
+    sddcheck.py [--root DIR] spec-hash FEATURE  print the sha256 of the feature's spec.md
+    sddcheck.py [--root DIR] ac-coverage FEATURE  print each criterion id no test names (exit 1 if any)
+    sddcheck.py [--root DIR] test-integrity --role ROLE --start SHA --head REF
+                                              [--feature FEATURE] [--base SHA]
+                                              print each path ROLE may not change (exit 1 if any)
+    sddcheck.py [--root DIR] sabotage FEATURE   print each open sabotage-ledger id (exit 1 if any)
+    sddcheck.py [--root DIR] gate FEATURE --base SHA
+                                              run all four checks, write report.md, print a summary
+                                              (exit 0 only when every check passes)
+    sddcheck.py [--root DIR] unfinished FEATURE --base SHA
+                                              print chunk work a dead run left after the last
+                                              plan/close commit, and the reset (exit 1 if any)
+    sddcheck.py --help
+
+`--root` is the repository root (default: the current directory). Every subcommand
+needs a valid `.sdd/config.toml` there.
+
+Exit codes (the same for every subcommand in this file):
+    0  clean
+    1  findings (a check ran and reported problems)
+    2  usage or configuration error
+
+Phases, in the order they are decided (first match wins):
+    no-spec, blocked (a report whose status is `blocked`), spec-draft, spec-approved,
+    plan-stale, building, built, then the report's own status (pass | fail).
+
+The file has four bounded sections: PARSING (on-disk formats -> dataclasses),
+PHASE (what state a feature is in), GATE CHECKS and CLI.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import signal
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+# A feature name: lowercase alphanumeric words joined by single hyphens.
+FEATURE_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+
+
+class SddError(Exception):
+    """A usage or configuration problem (CLI exit code 2)."""
+
+
+# ---------------------------------------------------------------------------
+# PARSING: on-disk formats -> dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Config:
+    """The project's `.sdd/config.toml`."""
+
+    test_command: str
+    source_globs: list[str]
+    test_globs: list[str]
+    mutation_command: str
+
+
+def load_config(root: Path) -> Config:
+    """Read `.sdd/config.toml`; `test_command` and `test_globs` are required."""
+    path = root / ".sdd" / "config.toml"
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise SddError(f"missing config: {path}") from None
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise SddError(f"invalid TOML in {path}: {exc}") from None
+    for key in ("test_command", "test_globs"):
+        if key not in data:
+            raise SddError(f"{path} lacks required key `{key}`")
+    # A bare string would silently split into characters under list(); insist on lists.
+    for key in ("source_globs", "test_globs"):
+        value = data.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise SddError(f"{path}: `{key}` must be a list of strings")
+    return Config(
+        test_command=str(data["test_command"]),
+        source_globs=list(data.get("source_globs", [])),
+        test_globs=list(data["test_globs"]),
+        mutation_command=str(data.get("mutation_command", "")),
+    )
+
+
+def _glob_regex(pattern: str) -> re.Pattern[str]:
+    """Translate a path glob to a regex: `**` spans directories, `*` and `?` do not."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")  # zero or more whole directories
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")  # `**` not followed by `/`: everything below
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out))
+
+
+def is_test_path(cfg: Config, rel: str) -> bool:
+    """True when the repo-relative path `rel` matches any of the config's test globs."""
+    return any(_glob_regex(g).fullmatch(rel) for g in cfg.test_globs)
+
+
+def _frontmatter(text: str) -> dict[str, str]:
+    """Parse a leading `---` block of `key: value` lines (no YAML library, no nesting)."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    fields: dict[str, str] = {}
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        key, sep, value = line.partition(":")
+        if sep:
+            fields[key.strip()] = value.strip()
+    return fields
+
+
+def _section(text: str, heading: str) -> str | None:
+    """The body under `## <heading>` up to the next `## ` heading, or None if absent."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == f"## {heading}":
+            body = []
+            for nxt in lines[i + 1 :]:
+                if nxt.startswith("## "):
+                    break
+                body.append(nxt)
+            return "\n".join(body)
+    return None
+
+
+def _read_text(path: Path) -> str:
+    """Read a UTF-8 file; undecodable or unreadable files become SddError (exit 2)."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError) as exc:
+        raise SddError(f"cannot read {path}: {exc}") from None
+
+
+def _feature_dir(root: Path, feature: str) -> Path:
+    """`docs/sdd/<feature>`; rejects names that are not valid features (no path escapes)."""
+    if not FEATURE_RE.fullmatch(feature):
+        raise SddError(f"invalid feature name: {feature!r}")
+    return root / "docs" / "sdd" / feature
+
+
+@dataclass
+class Spec:
+    """A feature's `spec.md`."""
+
+    feature: str
+    status: str
+    ac_ids: list[str]
+    changes_behaviour: bool
+    sha256: str
+
+
+def load_spec(root: Path, feature: str) -> Spec:
+    """Read `docs/sdd/<feature>/spec.md`."""
+    path = _feature_dir(root, feature) / "spec.md"
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raise SddError(f"no spec for feature {feature!r}: {path}") from None
+    except OSError as exc:
+        raise SddError(f"cannot read {path}: {exc}") from None
+    text = raw.decode("utf-8", errors="replace")
+    # The token is exactly AC-<feature>-<digits>. The lookarounds keep feature `auth`
+    # from matching `AC-auth-v2-1` (the digits must follow `auth-` directly) and keep
+    # `AC-auth-1` from matching inside a longer word or id.
+    token = re.compile(rf"(?<![\w-])AC-{re.escape(feature)}-\d+(?![\w-])")
+    ac_ids: list[str] = []
+    for m in token.finditer(_section(text, "Acceptance criteria") or ""):
+        if m.group(0) not in ac_ids:  # distinct, in order of first appearance
+            ac_ids.append(m.group(0))
+    changes = _section(text, "Behaviour that changes")
+    return Spec(
+        feature=feature,
+        status=_frontmatter(text).get("status", ""),
+        ac_ids=ac_ids,
+        # Only the literal word `None.` means "no behaviour changes"; a missing or
+        # any other section is treated as changing behaviour (the safe direction).
+        changes_behaviour=changes is None or changes.strip() != "None.",
+        sha256=hashlib.sha256(raw).hexdigest(),
+    )
+
+
+@dataclass
+class Plan:
+    """A feature's `plan.md`: the spec hash it was written against and its chunks."""
+
+    spec_sha256: str
+    base: str
+    chunks: list[tuple[str, bool]]  # (chunk id, ticked)
+
+
+_CHUNK_RE = re.compile(r"^- \[([ xX])\] \*\*(C\d+)\*\*")
+
+
+def load_plan(root: Path, feature: str) -> Plan | None:
+    """Read `docs/sdd/<feature>/plan.md`, or None when the feature has no plan."""
+    path = _feature_dir(root, feature) / "plan.md"
+    if not path.exists():
+        return None
+    text = _read_text(path)
+    meta = _frontmatter(text)
+    chunks = [
+        (m.group(2), m.group(1) != " ")
+        for m in map(_CHUNK_RE.match, text.splitlines())
+        if m
+    ]
+    return Plan(meta.get("spec_sha256", ""), meta.get("base", ""), chunks)
+
+
+# ---------------------------------------------------------------------------
+# PHASE: where a feature is in its life
+# ---------------------------------------------------------------------------
+
+
+def list_features(root: Path) -> list[str]:
+    """Sorted names of the directories under `docs/sdd/` that hold a spec.md."""
+    base = root / "docs" / "sdd"
+    if not base.is_dir():
+        return []
+    return sorted(
+        d.name
+        for d in base.iterdir()
+        if d.is_dir() and FEATURE_RE.fullmatch(d.name) and (d / "spec.md").is_file()
+    )
+
+
+def feature_phase(root: Path, feature: str) -> str:
+    """The feature's phase; the first matching rule wins (see the module docstring)."""
+    if not (_feature_dir(root, feature) / "spec.md").is_file():
+        return "no-spec"
+    # A recorded block outranks every phase below: a run that blocked mid-build leaves
+    # chunks unticked, and its remedy is often amending the spec (draft, then a stale
+    # plan); reporting `building` or `spec-draft` would hide that the run stopped.
+    if report_status(root, feature) == "blocked":
+        return "blocked"
+    spec = load_spec(root, feature)
+    if spec.status != "approved":
+        return "spec-draft"
+    plan = load_plan(root, feature)
+    if plan is None:
+        return "spec-approved"
+    if plan.spec_sha256 != spec.sha256:
+        return "plan-stale"  # the spec changed after the plan was written
+    # A plan that parsed to zero chunks has nothing built: all([]) must not read as done.
+    if not plan.chunks or not all(ticked for _, ticked in plan.chunks):
+        return "building"
+    report = _feature_dir(root, feature) / "report.md"
+    if not report.is_file():
+        return "built"
+    # A report with no `status:` line reads as built (the run has not concluded).
+    return _frontmatter(_read_text(report)).get("status") or "built"
+
+
+def classify_subject(feature: str, subject: str) -> str | None:
+    """`boundary`, `work` or None for a commit subject on the feature branch.
+
+    A boundary is a commit after which no chunk of the build is half-landed: the plan
+    (`chore(<f>): plan`), a chunk's close (`chore(<f>): close …`), a plan amendment
+    (`chore(<f>): amend plan …`) and the build skill's re-plan (`chore(<f>): re-plan`).
+    Work is what the build lands between boundaries, and every such landing is a
+    `--no-ff` merge by the merge agent, `chore(<f>): merge …`: the agents' own
+    `feat(`, `fix(` and `test(` commits are made in worktrees and arrive only through
+    those merges. On the first-parent line, any other subject is the operator's own
+    commit (or a merge of the default branch), never a dead run's work.
+    These are the subjects build.js and the build skill instruct; a test keeps the
+    two in step.
+    """
+    own = f"chore({feature}): "
+    if subject in (own + "plan", own + "re-plan") or subject.startswith(
+        (own + "close ", own + "amend plan")
+    ):
+        return "boundary"
+    if subject.startswith(own + "merge"):
+        return "work"
+    return None
+
+
+def find_unfinished(
+    root: Path, feature: str, base: str
+) -> tuple[str, list[str], list[str]] | None:
+    """Work a dead run left on the feature branch: `(boundary, merges, others)` or None.
+
+    A run that dies mid-chunk (the session ends, the script throws) leaves the chunk's
+    merges on the branch with the chunk unticked; a resumed run would then reset the
+    test writer to a tip that holds the implementation. So when plan.md has an unticked
+    chunk, the most recent boundary commit on the first-parent line of `base..HEAD` is
+    found, and the first-parent commits after it are split, oldest first, each as
+    `<sha> <subject>`: workflow merges (`classify_subject` work) and everything else
+    (the operator's own commits, which a reset to the boundary would also discard).
+    Only merges are a reason to refuse: no plan, a fully ticked plan, no boundary or
+    no merge after it gives None, however many operator commits follow it.
+    """
+    plan = load_plan(root, feature)
+    if plan is None or all(ticked for _, ticked in plan.chunks):
+        return None
+    base_sha = _require_commit(root, base)
+
+    def log(*args: str) -> list[str]:
+        done = _git(root, "log", "--format=%H %s", *args)
+        if done.returncode != 0:
+            raise SddError(f"git log failed in {root}: {done.stderr.decode().strip()}")
+        return done.stdout.decode("utf-8", errors="replace").splitlines()
+
+    # First parent only: boundaries are committed on the feature branch itself, and a
+    # side branch's commits never carry one.
+    boundary = next(
+        (
+            line
+            for line in log("--first-parent", f"{base_sha}..HEAD")
+            if classify_subject(feature, line.partition(" ")[2]) == "boundary"
+        ),
+        None,
+    )
+    if boundary is None:
+        return None
+    # First parent again: a merged side branch's commits (an agent's, or the default
+    # branch's) are not separate landings on the feature branch.
+    later = log("--first-parent", "--reverse", f"{boundary.split()[0]}..HEAD")
+    merges = [ln for ln in later if classify_subject(feature, ln.partition(" ")[2]) == "work"]
+    if not merges:
+        return None
+    return boundary, merges, [ln for ln in later if ln not in merges]
+
+
+# ---------------------------------------------------------------------------
+# GATE CHECKS
+# ---------------------------------------------------------------------------
+
+
+def _tracked_files(root: Path) -> list[str]:
+    """Repo-relative paths of every file git tracks (`git ls-files -z`)."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            check=True,
+            capture_output=True,
+        ).stdout
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise SddError(f"cannot list tracked files in {root}: {exc}") from None
+    return [p for p in out.decode("utf-8", errors="replace").split("\0") if p]
+
+
+def _whole_token(core: str) -> str:
+    """Wrap regex `core` so it matches only as a whole token.
+
+    A match counts only when neither neighbouring character is a letter, digit or
+    hyphen, so `AC-auth-1` is not found inside `AC-auth-10`, `AC-auth-v2-1` or
+    `XAC-auth-1`. Shared by the coverage check and the implementer-token check.
+    """
+    return rf"(?<![A-Za-z0-9-]){core}(?![A-Za-z0-9-])"
+
+
+# Any acceptance-criterion token, whatever its feature: AC-<feature>-<n>.
+_ANY_AC_RE = re.compile(_whole_token(r"AC-[a-z0-9]+(?:-[a-z0-9]+)*-\d+"))
+
+
+def check_ac_coverage(root: Path, cfg: Config, spec: Spec) -> list[str]:
+    """Gate check 2: the spec's criterion ids that no tracked test file names.
+
+    Matching rule: only tracked files matching `test_globs` count (so a token in
+    source, docs or an untracked scratch file never satisfies a criterion). A token
+    matches only when neither neighbouring character is a letter, digit or hyphen,
+    so `AC-auth-1` is not found inside `AC-auth-10`, `AC-auth-v2-1` or `XAC-auth-1`.
+    Files are read as UTF-8 with undecodable bytes ignored. Returns the missing ids
+    in spec order.
+    """
+    if not spec.ac_ids:
+        return ["spec has no acceptance criteria"]  # nothing to cover is not "covered"
+    named: set[str] = set().union(*_criteria_by_test_file(root, cfg, spec).values())
+    return [ac for ac in spec.ac_ids if ac not in named]
+
+
+def _criteria_by_test_file(root: Path, cfg: Config, spec: Spec) -> dict[str, set[str]]:
+    """Each tracked test file that names at least one of the spec's criteria -> those ids.
+
+    The matching rule of `check_ac_coverage`; sorted by path so findings are stable.
+    """
+    found: dict[str, set[str]] = {}
+    for rel in sorted(_tracked_files(root)):
+        path = root / rel
+        if not is_test_path(cfg, rel) or not path.is_file():
+            continue  # not a test, or tracked but deleted/replaced by a directory
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue  # an unreadable test file names nothing
+        ids = {ac for ac in spec.ac_ids if re.search(_whole_token(re.escape(ac)), text)}
+        if ids:
+            found[rel] = ids
+    return found
+
+
+# What the collection probe writes over a test file: unbalanced brackets and quotes,
+# which no language's parser accepts, so a test command that really loads the file
+# must fail on it.
+_UNLOADABLE = b")]}>'\"`(((<<sdd collection probe: this file must fail to load\n"
+
+
+class _Terminated(Exception):
+    """Raised from a SIGTERM/SIGHUP handler so the probe's `finally` can restore."""
+
+
+def _raise_terminated(signum: int, _frame: object) -> None:
+    raise _Terminated(signum)
+
+
+def _trap_termination() -> dict[int, object]:
+    """Turn SIGTERM and SIGHUP into `_Terminated`; return the handlers replaced.
+
+    By default those signals end the process at once, skipping `finally`, and a Bash
+    timeout sends SIGTERM. Where `signal.signal` is unavailable (no such signal on the
+    platform, or not the main thread) nothing is installed: the probe still runs, and
+    the announced `git checkout` is the recovery.
+    """
+    previous: dict[int, object] = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        try:
+            previous[signum] = signal.signal(signum, _raise_terminated)
+        except (ValueError, OSError):
+            continue  # not the main thread, or not settable here
+    return previous
+
+
+def _restore_handlers(previous: dict[int, object]) -> None:
+    """Put back the handlers `_trap_termination` replaced."""
+    for signum, handler in previous.items():
+        try:
+            signal.signal(signum, handler)
+        except (ValueError, OSError, TypeError):
+            pass  # an un-reinstallable handler (set from C) stays ours: still restores
+
+
+def probe_collection(
+    root: Path, cfg: Config, spec: Spec, announce=None
+) -> tuple[list[str], list[str]]:
+    """The collection probe of gate check 2: `(findings, probed paths)`.
+
+    Check 2 counts a criterion as covered when a test file names it, but a file the
+    test command never runs (a wrong name for the runner, a note under the test globs)
+    covers nothing. So each tracked test file naming one of the spec's criteria is, in
+    turn, overwritten in place with `_UNLOADABLE` while the test command runs, and the
+    command must then exit non-zero. A file whose corruption leaves the command passing
+    is a finding, and the criteria named only in such files count as uncovered (added
+    after the file findings, in spec order). The original bytes are restored in a
+    `finally`, and the restore is verified by hash (SddError if it did not hold).
+    The caller runs this only on a clean tree whose test command passes, so a
+    non-zero exit can only come from the corrupted file.
+    For the probe's duration SIGTERM and SIGHUP raise instead of killing the process,
+    so the restore still runs (then SddError, "interrupted"); the previous handlers
+    are put back afterwards. SIGKILL cannot be caught, so before the first overwrite
+    `announce` (when given) receives one line naming the files and the
+    `git checkout` that recovers them.
+    """
+    by_file = _criteria_by_test_file(root, cfg, spec)
+    if by_file and announce is not None:
+        paths = " ".join(by_file)
+        announce(
+            f"collection probe: overwriting in turn {paths}; "
+            f"if this gate is killed, recover them with: git checkout -- {paths}"
+        )
+    findings: list[str] = []
+    run_ids: set[str] = set()
+    unrun_ids: set[str] = set()
+    previous = _trap_termination()
+    try:
+        for rel, ids in by_file.items():
+            path = root / rel
+            original = path.read_bytes()
+            digest = hashlib.sha256(original).hexdigest()
+            try:
+                path.write_bytes(_UNLOADABLE)
+                # subprocess.run kills the child when an exception (ours) interrupts it.
+                done = subprocess.run(
+                    cfg.test_command, shell=True, cwd=root, capture_output=True
+                )
+            except OSError as exc:
+                raise SddError(
+                    f"cannot run the test command while probing {rel}: {exc}"
+                ) from None
+            finally:
+                # Restore whatever happened above, and prove it: the gate must never
+                # leave a test file changed.
+                path.write_bytes(original)
+                if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                    raise SddError(f"could not restore {rel} after the collection probe")
+            if done.returncode == 0:
+                findings.append(f"{rel} names criteria but the test command does not run it")
+                unrun_ids |= ids
+            else:
+                run_ids |= ids
+    except _Terminated as exc:
+        # Caught here, not per file, so a signal between two files is handled too;
+        # the inner `finally` has already restored the file being probed.
+        raise SddError(f"interrupted by signal {exc.args[0]}; test files restored") from None
+    finally:
+        _restore_handlers(previous)
+    findings += [ac for ac in spec.ac_ids if ac in unrun_ids and ac not in run_ids]
+    return findings, list(by_file)
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Run git in `root` without raising on a non-zero exit; only a missing git raises."""
+    try:
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+    except OSError as exc:
+        raise SddError(f"cannot run git: {exc}") from None
+
+
+def _require_commit(root: Path, ref: str) -> str:
+    """The full sha `ref` names, or SddError when it is not a commit (or not a repo)."""
+    done = _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    if done.returncode != 0:
+        raise SddError(f"unknown ref {ref!r} in {root}")
+    return done.stdout.decode().strip()
+
+
+def _name_status(root: Path, *args: str) -> list[tuple[str, list[str]]]:
+    """Parse `git diff --name-status -M -z <args>` into (status letter, [paths]).
+
+    A rename lists `[old, new]`; every other change lists the single path.
+    """
+    done = _git(root, "diff", "--name-status", "-M", "-z", *args)
+    if done.returncode != 0:
+        raise SddError(f"git diff failed in {root}: {done.stderr.decode().strip()}")
+    fields = done.stdout.decode("utf-8", errors="replace").split("\0")
+    entries, i = [], 0
+    while i < len(fields) and fields[i]:
+        status = fields[i][0]
+        width = 2 if status in "RC" else 1
+        entries.append((status, fields[i + 1 : i + 1 + width]))
+        i += 1 + width
+    return entries
+
+
+def _names_ac(root: Path, commit: str, rel: str) -> bool:
+    """Whether `rel` at `commit` contains any acceptance-criterion token."""
+    done = _git(root, "show", f"{commit}:{rel}")
+    if done.returncode != 0:
+        return False  # not a blob at that commit (e.g. a submodule): names nothing
+    return bool(_ANY_AC_RE.search(done.stdout.decode("utf-8", errors="ignore")))
+
+
+def is_sdd_state(rel: str) -> bool:
+    """True for paths the build's agents may not change: `.sdd/` and `docs/sdd/`.
+
+    The config, spec, plan, ledger and report are the operator's or the run's own
+    record; an implementer that edited them could, say, close a survivor in the ledger.
+    """
+    return rel.startswith((".sdd/", "docs/sdd/"))
+
+
+def _exists_at(root: Path, commit: str, rel: str) -> bool:
+    """Whether `rel` is in the tree of `commit`."""
+    return _git(root, "cat-file", "-e", f"{commit}:{rel}").returncode == 0
+
+
+def _test_commit_paths(root: Path, base: str, head: str) -> set[str]:
+    """Every path a non-merge `test(` commit in `base..head` added, changed or removed.
+
+    The test writer's commits are told apart by that subject prefix (the history check
+    trusts it the same way). Both sides of a rename count as touched.
+    """
+    revs = _git(root, "rev-list", "--no-merges", "--format=%s", f"{base}..{head}")
+    if revs.returncode != 0:
+        raise SddError(f"git rev-list failed in {root}: {revs.stderr.decode().strip()}")
+    touched: set[str] = set()
+    lines = revs.stdout.decode("utf-8", errors="replace").splitlines()
+    # `--format` output alternates a `commit <sha>` line with the subject line.
+    for header, subject in zip(lines[::2], lines[1::2]):
+        if subject.startswith("test("):
+            sha = header.split()[1]
+            for _, paths in _name_status(root, f"{sha}^", sha):
+                touched.update(paths)
+    return touched
+
+
+def implementer_owns(root: Path, base: str, head: str, rel: str) -> bool:
+    """Whether the test path `rel` is the implementer's own, so it may change it.
+
+    A test that did not exist at the feature `base` and that no `test(` commit in
+    `base..head` has touched was added by the implementer itself: nobody else can
+    change it (the test writer's tree may never contain it), so barring the
+    implementer too would freeze it for good.
+    """
+    return not _exists_at(root, base, rel) and rel not in _test_commit_paths(root, base, head)
+
+
+def check_branch(
+    root: Path,
+    cfg: Config,
+    role: str,
+    start: str,
+    head: str,
+    feature: str | None = None,
+    base: str | None = None,
+) -> list[str]:
+    """Gate check 3, branch form: what `role` changed that it may not, in `start..head`.
+
+    implementer: test paths that existed at `start` and were modified, deleted or
+    renamed (a rename reports the old path; added tests are fine), except, when
+    `base` is given, tests the implementer owns (`implementer_owns`). Also, every test
+    path added or modified whose content at `head` names any `AC-<feature>-<n>`
+    token, reported as "<path> names an acceptance criterion (only the test
+    writer's tests may)": a test written beside the code must not be what covers
+    a criterion. And every changed path under `.sdd/` or `docs/sdd/` (`is_sdd_state`).
+    test-writer: every changed path that is not a test path (both sides of a rename).
+    When `feature` and `base` are both given, also every test path that existed at
+    `base` and was modified, deleted or renamed, unless the feature's spec declares
+    behaviour that changes: the rule `check_history` applies, checked here per branch
+    so the run can still repair it rather than fail at the gate.
+    `head` must descend from `start`; otherwise the single finding says so, because
+    the diff would then include unrelated work. Unknown refs or roles raise SddError.
+    """
+    if role not in ("implementer", "test-writer"):
+        raise SddError(f"unknown role {role!r} (implementer | test-writer)")
+    start_sha, head_sha = _require_commit(root, start), _require_commit(root, head)
+    base_sha = _require_commit(root, base) if base else None
+    if _git(root, "merge-base", "--is-ancestor", start_sha, head_sha).returncode != 0:
+        return [f"{head} does not descend from {start}"]
+    # Only the test writer with both arguments is held to the base rule.
+    spec = load_spec(root, feature) if role == "test-writer" and feature and base_sha else None
+    found: set[str] = set()
+    for status, paths in _name_status(root, start_sha, head_sha):
+        old, new = paths[0], paths[-1]  # equal unless renamed or copied
+        if role == "implementer":
+            # Anything but an add touches a path that existed at start (old path first).
+            if status != "A" and is_test_path(cfg, old):
+                if base_sha is None or not implementer_owns(root, base_sha, head_sha, old):
+                    found.add(old)
+            # The path as it stands at head (a rename's new side); deletions have none.
+            if status != "D" and is_test_path(cfg, new) and _names_ac(root, head_sha, new):
+                found.add(f"{new} names an acceptance criterion (only the test writer's tests may)")
+            found.update(
+                f"{p} is SDD state (the implementer may not change it)"
+                for p in paths
+                if is_sdd_state(p)
+            )
+        else:
+            found.update(p for p in paths if not is_test_path(cfg, p))
+            if (
+                spec is not None
+                and not spec.changes_behaviour
+                and status != "A"
+                and is_test_path(cfg, old)
+                and _exists_at(root, base_sha, old)
+            ):
+                found.add(
+                    f"{old} existed at the feature base (the spec lists no behaviour that changes)"
+                )
+    return sorted(found)
+
+
+def check_history(
+    root: Path, cfg: Config, spec: Spec, base: str, head: str
+) -> tuple[list[str], list[str]]:
+    """Gate check 3, history form: `(violations, allowed)` over the commits of `base..head`.
+
+    A non-merge commit whose subject does not start `test(` that modifies, deletes or
+    renames a test path is a violation, unless the path did not exist at `base` and no
+    `test(` commit in the range touches it (the implementer's own test, see
+    `implementer_owns`); a `test(` commit doing so to a path that
+    existed at `base` is allowed when the spec declares changing behaviour, else a
+    violation. Entries read `<sha7> <path>` (old path for renames).
+    A merge commit is checked on its result: any test path whose merged content
+    differs from every parent (`git diff-tree -c`) is a violation, reported
+    `<sha7> <path> (changed in merge)`; a clean merge that only brings in a branch's
+    files reports nothing (the branch's own commits are checked individually).
+    `head` must descend from `base`; otherwise the single violation says so.
+    """
+    base_sha, head_sha = _require_commit(root, base), _require_commit(root, head)
+    if _git(root, "merge-base", "--is-ancestor", base_sha, head_sha).returncode != 0:
+        return [f"{head} does not descend from {base}"], []
+    revs = _git(root, "rev-list", "--parents", "--reverse", f"{base_sha}..{head_sha}")
+    if revs.returncode != 0:
+        raise SddError(f"git rev-list failed in {root}: {revs.stderr.decode().strip()}")
+    violations: list[str] = []
+    allowed: list[str] = []
+    # Paths any test( commit touched, for the implementer-owned rule below. Over the
+    # whole range, not "so far": a test the test writer has extended is never again
+    # the implementer's alone, whichever came first.
+    test_touched = _test_commit_paths(root, base_sha, head_sha)
+    for line in revs.stdout.decode().splitlines():
+        sha, *parents = line.split()
+        if len(parents) > 1:
+            merged = _git(root, "diff-tree", "-c", "--no-commit-id", "--name-only", "-r", "-z", sha)
+            if merged.returncode != 0:
+                raise SddError(f"git diff-tree failed in {root}: {merged.stderr.decode().strip()}")
+            for path in merged.stdout.decode("utf-8", errors="replace").split("\0"):
+                if path and is_test_path(cfg, path):
+                    violations.append(f"{sha[:7]} {path} (changed in merge)")
+            continue
+        subject = _git(root, "log", "-1", "--format=%s", sha).stdout.decode().strip()
+        is_test_commit = subject.startswith("test(")
+        # A non-merge commit in base..head always has a parent: `sha^`.
+        for status, paths in _name_status(root, f"{sha}^", sha):
+            old = paths[0]
+            if status == "A" or not is_test_path(cfg, old):
+                continue
+            entry = f"{sha[:7]} {old}"
+            existed_at_base = _exists_at(root, base_sha, old)
+            if not is_test_commit:
+                # The implementer's own test (added after the base, never touched by a
+                # test( commit) is the one test a non-test commit may change.
+                if existed_at_base or old in test_touched:
+                    violations.append(entry)
+            elif not existed_at_base:
+                continue  # the test-writer's own earlier test, not an existing one
+            elif spec.changes_behaviour:
+                allowed.append(entry)
+            else:
+                violations.append(entry)
+    return violations, allowed
+
+
+# Outcomes a sabotage entry may close with; the first three are settled, `survived` is not.
+_SETTLED_OUTCOMES = ("caught", "test-added", "equivalent")
+
+
+def check_sabotage(root: Path, feature: str) -> list[str]:
+    """Gate check 4: the sabotage ledger's open entries, in file order.
+
+    An entry is open when its outcome is `survived`, when it is `equivalent` with an
+    empty (or blank) `reason`, or when the outcome is none of the four known values
+    (an unrecognised outcome must not read as settled). A missing ledger yields the
+    single string `sabotage.json missing` and an empty `entries` list the single
+    string `sabotage.json has no entries`. Each chunk ticked in plan.md with no entry
+    adds `chunk <C> has no sabotage ledger entry`. A ledger that is not valid JSON, has no
+    `entries` list or holds a non-object entry is a configuration error (SddError).
+    """
+    path = _feature_dir(root, feature) / "sabotage.json"
+    if not path.is_file():
+        return ["sabotage.json missing"]
+    try:
+        data = json.loads(_read_text(path))
+    except json.JSONDecodeError as exc:
+        raise SddError(f"invalid JSON in {path}: {exc}") from None
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise SddError(f"{path}: expected an object with an `entries` list of objects")
+    if not entries:
+        return ["sabotage.json has no entries"]  # nothing recorded is not "nothing survived"
+    open_ids: list[str] = []
+    for entry in entries:
+        outcome = entry.get("outcome")
+        reason = str(entry.get("reason") or "").strip()
+        if outcome == "equivalent":
+            is_open = not reason  # an equivalent edit must say why it is equivalent
+        else:
+            is_open = outcome not in _SETTLED_OUTCOMES
+        if is_open:
+            open_ids.append(str(entry.get("id", "?")))
+    # A chunk is ticked only after its sabotage check, so a ticked chunk with no entry
+    # was closed without one (or its entries were removed): nothing shows its tests bite.
+    plan = load_plan(root, feature)
+    recorded = {str(e.get("chunk", "")) for e in entries}
+    for chunk, ticked in plan.chunks if plan else []:
+        if ticked and chunk not in recorded:
+            open_ids.append(f"chunk {chunk} has no sabotage ledger entry")
+    return open_ids
+
+
+@dataclass
+class GateResult:
+    """The outcome of `run_gate`: `checks` maps each check name to its findings."""
+
+    status: str  # "pass" only when every list in `checks` is empty, else "fail"
+    checks: dict[str, list[str]]  # tests, coverage, integrity, sabotage
+    allowed_test_changes: list[str]
+    base: str = ""  # the commit the feature branch left main at
+    head: str = ""  # full sha of HEAD the result was computed at
+    # Test files the collection probe corrupted in turn; None when it did not run.
+    probed: list[str] | None = None
+
+
+def _require_toplevel(root: Path) -> None:
+    """SddError unless `root` is the top of its git repository.
+
+    git reports paths from the toplevel, and check 3 compares them with globs written
+    relative to the project; in a subdirectory project they never match, so the check
+    would silently find nothing. A directory that is not a repository passes here and
+    fails later, on the first git command that needs one.
+    """
+    done = _git(root, "rev-parse", "--show-prefix")
+    if done.returncode == 0 and done.stdout.decode().strip():
+        raise SddError("the project must be the root of its git repository")
+
+
+def _dirty_paths(root: Path, feature: str) -> list[str]:
+    """Paths with uncommitted changes (untracked included), minus the feature's report
+    and anything under `.claude/worktrees/`.
+
+    The report is exempt because the gate writes it and the build skill writes it
+    just before running the gate. Parsed from `git status --porcelain -z`, whose paths
+    are relative to the repository toplevel, which `root` is (`_require_toplevel`).
+    A rename or copy record (`XY new\0old\0`) yields both paths, each tested against
+    the exemption on its own.
+    """
+    done = _git(root, "status", "--porcelain", "-z", "--untracked-files=all")
+    if done.returncode != 0:
+        raise SddError(f"git status failed in {root}: {done.stderr.decode().strip()}")
+    fields = done.stdout.decode("utf-8", errors="replace").split("\0")
+    exempt = f"docs/sdd/{feature}/report.md"
+    found, i = [], 0
+    while i < len(fields) and fields[i]:
+        status = fields[i][:2]
+        entry = [fields[i][3:]]
+        i += 1
+        if "R" in status or "C" in status:  # the record carries the old path next
+            entry.append(fields[i])
+            i += 1
+        # Workflow agents' worktrees live under .claude/worktrees/ inside the repository
+        # and may outlast the run; they are other checkouts, not changes to this one.
+        found.extend(p for p in entry if p != exempt and not p.startswith(".claude/worktrees/"))
+    return found
+
+
+def _approved_state(root: Path, feature: str, spec: Spec) -> list[str]:
+    """Integrity findings unless the gate is reading the approved, fully built state.
+
+    The spec must be approved, plan.md must exist, be written against the spec's
+    current bytes and have every chunk ticked: otherwise the other checks would be
+    judging a spec nobody approved, or a build that never finished.
+    """
+    found = []
+    if spec.status != "approved":
+        found.append(f"spec.md is not approved (status: {spec.status or 'none'})")
+    plan = load_plan(root, feature)
+    if plan is None:
+        return found + ["plan.md missing"]
+    if plan.spec_sha256 != spec.sha256:
+        found.append("plan.md spec_sha256 does not match the spec's current hash")
+    if not plan.chunks:
+        found.append("plan.md has no chunks")  # zero chunks is nothing built, not "all ticked"
+    found += [f"chunk {c} is not ticked in plan.md" for c, ticked in plan.chunks if not ticked]
+    return found
+
+
+def run_gate(root: Path, feature: str, base: str, announce=None) -> GateResult:
+    """Run all four gate checks (none short-circuits another) and combine them.
+
+    The tests check runs `test_command` through the shell at `root`, output captured;
+    a non-zero exit reports `exit <code>` (127 when the shell cannot find the command).
+    The integrity check is `check_history` over `base..HEAD`, plus the approved-state
+    findings (`_approved_state`), plus one finding per uncommitted path: the other
+    checks read the working tree, so the tree must be exactly what HEAD holds for the
+    history check to speak for it.
+    The collection probe (`probe_collection`) adds to the coverage check, and runs only
+    when the tests and integrity checks have passed: it needs a passing test command,
+    so a failure can only come from the corrupted file, and a clean tree, so the
+    restore leaves exactly what was there.
+    """
+    _require_toplevel(root)
+    cfg = load_config(root)
+    spec = load_spec(root, feature)
+    try:
+        done = subprocess.run(cfg.test_command, shell=True, cwd=root, capture_output=True)
+    except OSError as exc:
+        raise SddError(f"cannot run the test command: {exc}") from None
+    integrity, allowed = check_history(root, cfg, spec, base, "HEAD")
+    integrity += _approved_state(root, feature, spec)
+    integrity += [
+        f"working tree has uncommitted changes: {p}" for p in _dirty_paths(root, feature)
+    ]
+    checks = {
+        "tests": [f"exit {done.returncode}"] if done.returncode != 0 else [],
+        "coverage": check_ac_coverage(root, cfg, spec),
+        "integrity": integrity,
+        "sabotage": check_sabotage(root, feature),
+    }
+    probed = None
+    if not checks["tests"] and not checks["integrity"]:
+        findings, probed = probe_collection(root, cfg, spec, announce)
+        checks["coverage"] += [f for f in findings if f not in checks["coverage"]]
+    status = "pass" if not any(checks.values()) else "fail"
+    head = _require_commit(root, "HEAD")
+    # Record the resolved shas, not the ref names as passed: a branch name moves.
+    return GateResult(status, checks, allowed, _require_commit(root, base), head, probed)
+
+
+def _gate_section(result: GateResult) -> str:
+    """The `## Gate` section text: each check as `pass` or its findings, then allowed changes."""
+    lines = ["## Gate", ""]
+    for name, findings in result.checks.items():
+        if findings:
+            lines.append(f"- {name}:")
+            lines.extend(f"  - {f}" for f in findings)
+        else:
+            lines.append(f"- {name}: pass")
+    if result.allowed_test_changes:
+        lines.append("- allowed test changes:")
+        lines.extend(f"  - {c}" for c in result.allowed_test_changes)
+    else:
+        lines.append("- allowed test changes: none")
+    if result.probed is None:
+        lines.append("- probed test files: not run (it needs passing tests and integrity)")
+    elif result.probed:
+        lines.append("- probed test files:")
+        lines.extend(f"  - {p}" for p in result.probed)
+    else:
+        lines.append("- probed test files: none")
+    return "\n".join(lines) + "\n"
+
+
+def write_gate(root: Path, feature: str, result: GateResult) -> None:
+    """Record `result` in the feature's `report.md`: `status:`, `base:`, `head:`, `## Gate`.
+
+    Creates a minimal report when none exists. A report already `blocked` stays
+    `blocked` (a gate pass must not erase a recorded block) but still gets the section.
+    The section is replaced in place when present, else appended, so the call is
+    idempotent. `base:`/`head:` are written when the result carries them, tying a
+    `pass` to the commit it was computed at.
+    """
+    fields = {"base": result.base, "head": result.head}
+    _update_report(root, feature, result.status, _gate_section(result), fields)
+
+
+def write_gate_error(root: Path, feature: str, message: str) -> None:
+    """After a gate that could not run: an existing report becomes `fail` with the error.
+
+    Writes nothing when the feature has no report, so a typo cannot create files.
+    """
+    if (_feature_dir(root, feature) / "report.md").is_file():
+        _update_report(root, feature, "fail", f"## Gate\n\nerror: {message}\n", {})
+
+
+def report_status(root: Path, feature: str) -> str:
+    """The `status:` currently written in the feature's report ('' when none)."""
+    path = _feature_dir(root, feature) / "report.md"
+    return _frontmatter(_read_text(path)).get("status", "") if path.is_file() else ""
+
+
+def _update_report(
+    root: Path, feature: str, status: str, section: str, fields: dict[str, str]
+) -> None:
+    """Set frontmatter `status` (and non-empty `fields`) and replace the `## Gate` section."""
+    path = _feature_dir(root, feature) / "report.md"
+    text = _read_text(path) if path.is_file() else f"---\nfeature: {feature}\n---\n"
+    if _frontmatter(text).get("status") == "blocked":
+        status = "blocked"
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        lines = ["---", f"feature: {feature}", "---", ""] + lines  # no frontmatter yet
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:  # unterminated frontmatter: close it right after the opening line
+        lines.insert(1, "---")
+        end = 1
+    for key, value in {"status": status, **{k: v for k, v in fields.items() if v}}.items():
+        for i in range(1, end):
+            if lines[i].partition(":")[0].strip() == key:
+                lines[i] = f"{key}: {value}"
+                break
+        else:
+            lines.insert(end, f"{key}: {value}")
+            end += 1
+    # Cut the old Gate section (up to the next `## ` heading), remembering where it sat.
+    start = next((i for i, ln in enumerate(lines) if ln.strip() == "## Gate"), None)
+    tail: list[str] = []
+    if start is not None:
+        stop = next(
+            (i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines)
+        )
+        tail = lines[stop:]
+        lines = lines[:start]
+    body = "\n".join(lines).rstrip("\n") + "\n\n" + section
+    if tail:
+        body += "\n" + "\n".join(tail).rstrip("\n") + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sddcheck.py",
+        description="Mechanical checks for the SDD workflow. Exit: 0 clean, 1 findings, "
+        "2 usage or configuration error.",
+    )
+    parser.add_argument("--root", type=Path, default=Path("."), help="repository root")
+    sub = parser.add_subparsers(dest="command", required=True)
+    status = sub.add_parser("status", help="print `<feature>\\t<phase>` per feature")
+    status.add_argument("feature", nargs="?")
+    spec_hash = sub.add_parser("spec-hash", help="print the sha256 of a feature's spec.md")
+    spec_hash.add_argument("feature")
+    coverage = sub.add_parser(
+        "ac-coverage", help="print each acceptance-criterion id that no test names"
+    )
+    coverage.add_argument("feature")
+    integrity = sub.add_parser(
+        "test-integrity", help="print each path a role changed that it may not"
+    )
+    integrity.add_argument("--role", required=True, help="implementer | test-writer")
+    integrity.add_argument("--start", required=True, help="commit the branch started from")
+    integrity.add_argument("--head", required=True, help="branch tip to check")
+    integrity.add_argument(
+        "--feature", help="with --base: hold a test writer to the spec's changing behaviour"
+    )
+    integrity.add_argument(
+        "--base", help="commit the feature branch left main at (decides who owns each test)"
+    )
+    sabotage = sub.add_parser("sabotage", help="print each open sabotage-ledger id")
+    sabotage.add_argument("feature")
+    gate = sub.add_parser(
+        "gate", help="run all four checks, write report.md, exit 0 only on pass"
+    )
+    gate.add_argument("feature")
+    gate.add_argument("--base", required=True, help="commit the feature branch left main at")
+    unfinished = sub.add_parser(
+        "unfinished", help="print a dead run's half-landed chunk work and the reset target"
+    )
+    unfinished.add_argument("feature")
+    unfinished.add_argument("--base", required=True, help="commit the feature branch left main at")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the CLI; returns the process exit code."""
+    try:
+        args = _build_parser().parse_args(argv)
+    except SystemExit as exc:  # argparse exits 2 on usage errors and 0 on --help
+        return exc.code if isinstance(exc.code, int) else 2
+    try:
+        _require_toplevel(args.root)  # a subdirectory project would lose check 3 silently
+        cfg = load_config(args.root)  # every subcommand requires a valid project config
+        if args.command == "status":
+            features = [args.feature] if args.feature else list_features(args.root)
+            for feature in features:
+                print(f"{feature}\t{feature_phase(args.root, feature)}")
+        elif args.command == "spec-hash":
+            print(load_spec(args.root, args.feature).sha256)
+        elif args.command == "ac-coverage":
+            missing = check_ac_coverage(args.root, cfg, load_spec(args.root, args.feature))
+            for ac in missing:
+                print(ac)
+            return 1 if missing else 0
+        elif args.command == "test-integrity":
+            found = check_branch(
+                args.root, cfg, args.role, args.start, args.head, args.feature, args.base
+            )
+            for line in found:
+                print(line)
+            return 1 if found else 0
+        elif args.command == "sabotage":
+            open_ids = check_sabotage(args.root, args.feature)
+            for entry_id in open_ids:
+                print(entry_id)
+            return 1 if open_ids else 0
+        elif args.command == "unfinished":
+            found = find_unfinished(args.root, args.feature, args.base)
+            if found is None:
+                return 0
+            boundary, merges, others = found
+            print(f"boundary: {boundary}")
+            for line in merges:
+                print(line)
+            if others:
+                print(
+                    "your own commits after the boundary (the reset would discard them "
+                    "too; cherry-pick them after it):"
+                )
+                for line in others:
+                    print(line)
+            print(f"reset with: git reset --hard {boundary.split()[0]}")
+            return 1
+        elif args.command == "gate":
+            try:
+                # Flushed at once: the line must be out before a SIGKILL can land.
+                result = run_gate(
+                    args.root, args.feature, args.base, lambda line: print(line, flush=True)
+                )
+            except SddError as exc:
+                # Never leave an earlier `status: pass` standing after a failed run.
+                try:
+                    write_gate_error(args.root, args.feature, str(exc))
+                except SddError:
+                    pass  # the original error is the one to report
+                raise
+            write_gate(args.root, args.feature, result)
+            for name, findings in result.checks.items():
+                print(f"{name}: {'pass' if not findings else f'FAIL ({len(findings)})'}")
+            # The report's own status is the authority: a recorded block outranks a pass.
+            written = report_status(args.root, args.feature)
+            if result.status == "pass" and written != "pass":
+                print(f"gate: {written} (checks pass; the report is marked {written})")
+            else:
+                print(f"gate: {result.status}")
+            return 0 if written == "pass" else 1
+    except SddError as exc:
+        print(f"sddcheck: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
