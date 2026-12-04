@@ -5,6 +5,14 @@ plugin's source root, so a consumer's install delivers it). All notable
 changes to the plugin are listed here. Versions follow semver as read from
 `plugins/sdd/.claude-plugin/plugin.json`.
 
+## 1.2.0 — 2026-12-05
+
+- New optional `focused_test_command` in `.sdd/config.toml`, for projects whose
+  whole test command is slow: a command with a `{files}` placeholder that runs
+  only the test files it is given (for example `pytest {files}`). The sabotage
+  runs of `/sdd:build` use it over the feature's own test files. Merges,
+  repairs and the gate still run `test_command`. Empty or absent: no change.
+
 ## 1.1.0 — 2026-12-05
 
 - `/sdd:spec` splits an idea or document that holds several features before

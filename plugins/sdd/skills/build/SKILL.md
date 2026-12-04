@@ -59,8 +59,8 @@ Workflow {name: "sdd:build", args: {
   head:            "<git rev-parse HEAD>",
   testCommand:     "<test_command from .sdd/config.toml>",
   mutationCommand: "<mutation_command, or the empty string>",
-  pluginRoot:      "${CLAUDE_PLUGIN_ROOT}",
-  chunks:          null
+  focusedTestCommand: "<focused_test_command, or the empty string>",
+  pluginRoot:      "${CLAUDE_PLUGIN_ROOT}", chunks: null
 }}
 ```
 

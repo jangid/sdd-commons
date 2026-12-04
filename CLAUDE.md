@@ -1,6 +1,6 @@
 # sdd-commons
 
-Source of the `sdd` plugin (1.1.0), published through the `sdd-commons`
+Source of the `sdd` plugin (1.2.0), published through the `sdd-commons`
 marketplace. A two-command cycle: `/sdd:spec` takes a feature to an approved
 spec, `/sdd:build` builds it unattended and leaves tests written independently
 of the implementation and shown to fail when the code is wrong. The 0.x version
@@ -75,7 +75,8 @@ is what enforces the rule; never describe the hook as a guarantee.
 ## On-disk formats
 
 - `.sdd/config.toml`: `test_command`, `source_globs`, `test_globs`, optional
-  `mutation_command`. Tracked, not ignored.
+  `mutation_command` and `focused_test_command` (must contain `{files}`; used
+  only by the sabotage runs, over the feature's test files). Tracked, not ignored.
 - `docs/sdd/<feature>/spec.md`: frontmatter `feature:`, `status: draft | approved`;
   headings `## Acceptance criteria` (items start `**AC-<feature>-<n>**`) and
   `## Behaviour that changes` (`None.` or a list). Feature names match
