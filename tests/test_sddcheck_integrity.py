@@ -37,6 +37,23 @@ class BranchTests(IntegrityBase):
         commit(self.repo, "feat(f): y", {"tests/test_app.py": "weakened\n"})
         self.assertEqual(self.branch("implementer"), ["tests/test_app.py"])
 
+    def test_implementer_test_may_not_name_a_criterion(self):
+        # Only the test writer's tests may cover a criterion (design anti-goal 1).
+        commit(self.repo, "feat(f): x", {"tests/test_impl.py": "# AC-f-1\npass\n"})
+        self.assertEqual(
+            self.branch("implementer"),
+            ["tests/test_impl.py names an acceptance criterion (only the test writer's tests may)"],
+        )
+
+    def test_implementer_test_without_token_is_fine(self):
+        # Near-misses on the token's boundary rule are not tokens either.
+        commit(self.repo, "feat(f): x", {"tests/test_impl.py": "# XAC-f-1 AC-f-1x\npass\n"})
+        self.assertEqual(self.branch("implementer"), [])
+
+    def test_test_writer_may_name_a_criterion(self):
+        commit(self.repo, "test(f): x", {"tests/test_impl.py": "# AC-f-1\npass\n"})
+        self.assertEqual(self.branch("test-writer"), [])
+
     def test_rename_counts(self):
         git(self.repo, "mv", "tests/test_app.py", "tests/test_old.py")
         git(self.repo, "commit", "-q", "-m", "feat(f): rename")

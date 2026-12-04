@@ -284,6 +284,20 @@ def _tracked_files(root: Path) -> list[str]:
     return [p for p in out.decode("utf-8", errors="replace").split("\0") if p]
 
 
+def _whole_token(core: str) -> str:
+    """Wrap regex `core` so it matches only as a whole token.
+
+    A match counts only when neither neighbouring character is a letter, digit or
+    hyphen, so `AC-auth-1` is not found inside `AC-auth-10`, `AC-auth-v2-1` or
+    `XAC-auth-1`. Shared by the coverage check and the implementer-token check.
+    """
+    return rf"(?<![A-Za-z0-9-]){core}(?![A-Za-z0-9-])"
+
+
+# Any acceptance-criterion token, whatever its feature: AC-<feature>-<n>.
+_ANY_AC_RE = re.compile(_whole_token(r"AC-[a-z0-9]+(?:-[a-z0-9]+)*-\d+"))
+
+
 def check_ac_coverage(root: Path, cfg: Config, spec: Spec) -> list[str]:
     """Gate check 2: the spec's criterion ids that no tracked test file names.
 
@@ -309,7 +323,7 @@ def check_ac_coverage(root: Path, cfg: Config, spec: Spec) -> list[str]:
     return [
         ac
         for ac in spec.ac_ids
-        if not re.search(rf"(?<![A-Za-z0-9-]){re.escape(ac)}(?![A-Za-z0-9-])", found)
+        if not re.search(_whole_token(re.escape(ac)), found)
     ]
 
 
@@ -347,11 +361,23 @@ def _name_status(root: Path, *args: str) -> list[tuple[str, list[str]]]:
     return entries
 
 
+def _names_ac(root: Path, commit: str, rel: str) -> bool:
+    """Whether `rel` at `commit` contains any acceptance-criterion token."""
+    done = _git(root, "show", f"{commit}:{rel}")
+    if done.returncode != 0:
+        return False  # not a blob at that commit (e.g. a submodule): names nothing
+    return bool(_ANY_AC_RE.search(done.stdout.decode("utf-8", errors="ignore")))
+
+
 def check_branch(root: Path, cfg: Config, role: str, start: str, head: str) -> list[str]:
     """Gate check 3, branch form: what `role` changed that it may not, in `start..head`.
 
     implementer: test paths that existed at `start` and were modified, deleted or
-    renamed (a rename reports the old path; added tests are fine).
+    renamed (a rename reports the old path; added tests are fine). Also, every test
+    path added or modified whose content at `head` names any `AC-<feature>-<n>`
+    token, reported as "<path> names an acceptance criterion (only the test
+    writer's tests may)": a test written beside the code must not be what covers
+    a criterion.
     test-writer: every changed path that is not a test path (both sides of a rename).
     `head` must descend from `start`; otherwise the single finding says so, because
     the diff would then include unrelated work. Unknown refs or roles raise SddError.
@@ -367,6 +393,10 @@ def check_branch(root: Path, cfg: Config, role: str, start: str, head: str) -> l
             # Anything but an add touches a path that existed at start (old path first).
             if status != "A" and is_test_path(cfg, paths[0]):
                 found.add(paths[0])
+            # The path as it stands at head (a rename's new side); deletions have none.
+            new = paths[-1]
+            if status != "D" and is_test_path(cfg, new) and _names_ac(root, head_sha, new):
+                found.add(f"{new} names an acceptance criterion (only the test writer's tests may)")
         else:
             found.update(p for p in paths if not is_test_path(cfg, p))
     return sorted(found)
