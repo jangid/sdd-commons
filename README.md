@@ -1,6 +1,6 @@
 # sdd-commons
 
-Spec-Driven Development for Claude Code, packaged as the `sdd` plugin (1.0.0).
+Spec-Driven Development for Claude Code, packaged as the `sdd` plugin (1.1.0).
 
 ## What it is
 
@@ -109,6 +109,18 @@ the `git checkout -- <paths>` that restores any test file it was overwriting.
 `sdd/<feature>/…` accumulate across runs. List and remove them with
 `git worktree list`, `git worktree remove <path>` (then `git worktree prune`),
 `git branch --list 'sdd/*'` and `git branch -D <branch>`.
+
+## Start from a larger idea
+
+Give `/sdd:spec` a document or idea that holds several features and it splits
+it first: it proposes the features in build order, you confirm or change the
+list, and it writes `docs/sdd/features.md` — the source's path, a table of
+feature, scope, the part of the source each covers and what it depends on, and
+anything in the source no feature covers. It then writes the spec for one
+feature. Go through the full cycle for that feature (approve, `/sdd:build`,
+pull request, merge) before running `/sdd:spec` for the next, so each spec is
+written against code that exists. The map holds no status: `/sdd:status` lists
+the mapped features that have no spec yet beside those in flight.
 
 ## Migrate an existing project
 

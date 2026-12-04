@@ -210,6 +210,19 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("## Acceptance criteria", text)
         self.assertIn("## Behaviour that changes", text)
 
+    def test_spec_skill_splits_a_larger_idea_into_a_feature_map(self):
+        # An input holding several features is split, confirmed by the operator
+        # and recorded before any spec is written; one feature is specced per run.
+        text = " ".join(skill_text("spec").split())  # line breaks read as spaces
+        self.assertIn("docs/sdd/features.md", text)
+        self.assertIn("| Feature | Scope | Source | Depends on |", text)
+        self.assertIn("ask the operator to confirm", text)
+        self.assertIn("spec one feature in this run", text)
+        # The map carries no status of its own: sdd:status derives it from disk
+        # and reports mapped features that have no spec yet.
+        self.assertIn("It holds no status", text)
+        self.assertIn("docs/sdd/features.md", skill_text("status"))
+
 
 # --- Helpers for the skill tests -----------------------------------------------
 

@@ -1,6 +1,6 @@
 # sdd-commons
 
-Source of the `sdd` plugin (1.0.0), published through the `sdd-commons`
+Source of the `sdd` plugin (1.1.0), published through the `sdd-commons`
 marketplace. A two-command cycle: `/sdd:spec` takes a feature to an approved
 spec, `/sdd:build` builds it unattended and leaves tests written independently
 of the implementation and shown to fail when the code is wrong. The 0.x version
@@ -80,6 +80,9 @@ is what enforces the rule; never describe the hook as a guarantee.
   headings `## Acceptance criteria` (items start `**AC-<feature>-<n>**`) and
   `## Behaviour that changes` (`None.` or a list). Feature names match
   `[a-z0-9]+(-[a-z0-9]+)*`.
+- `docs/sdd/features.md` (optional, written by `sdd:spec` when an input holds
+  several features): the source's path, a table `| Feature | Scope | Source |
+  Depends on |`, and what no feature covers. No status; no tool parses it.
 - `plan.md`: frontmatter `feature:`, `spec_sha256:`, `base:`; one line per chunk
   `- [ ] **C<n>** — <title>` followed by indented `AC:`, `Interface:`, `Paths:`,
   `Depends on:` lines.
