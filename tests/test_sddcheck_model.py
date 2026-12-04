@@ -139,6 +139,17 @@ class ModelTests(unittest.TestCase):
         report.write_text("---\nfeature: f\n---\n")  # no status line reads as built
         self.assertEqual(feature_phase(repo, "f"), "built")
 
+    def test_a_blocked_report_outranks_unticked_chunks_and_an_amended_spec(self):
+        # A run that blocked mid-build leaves chunks unticked, and its remedy is often
+        # amending the spec: the operator must still be told the build is blocked.
+        repo = make_repo(self.tmp)
+        write_spec(repo, "f")
+        write_plan(repo, "f", ticked=1)
+        (repo / "docs/sdd/f/report.md").write_text("---\nfeature: f\nstatus: blocked\n---\n")
+        self.assertEqual(feature_phase(repo, "f"), "blocked")
+        write_spec(repo, "f", status="draft", changes="- answers the question")
+        self.assertEqual(feature_phase(repo, "f"), "blocked")
+
     def test_plan_with_no_chunks_is_building(self):
         repo = make_repo(self.tmp)
         write_spec(repo, "f")

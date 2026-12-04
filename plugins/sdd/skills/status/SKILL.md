@@ -33,7 +33,7 @@ For each feature, say its phase in plain words and the one next command:
 | `built` | Every chunk ticked, no report yet | `sdd:build` runs the review, writes the report and runs the gate |
 | `pass` | Built and gated | Read `report.md`; the operator pushes and opens the pull request |
 | `fail` | The gate found a problem | Read the `## Gate` section of `report.md`; fix the cause, or re-run `sdd:build` |
-| `blocked` | The build stopped on something it may not settle | Read the report's `## Blocked` section; act on its next step, then `sdd:build` |
+| `blocked` | The build stopped on something it may not settle; this outranks every phase above, so chunks may be unticked or the spec mid-amendment | Read the report's `## Blocked` section and act on its next step (a `spec` question: amend and re-approve with `sdd:spec`); then `sdd:build` |
 
 For `building`, the chunk count is useful: count the ticked and unticked
 `- [ ] **C<n>**` lines in `docs/sdd/<feature>/plan.md`. For `blocked` and

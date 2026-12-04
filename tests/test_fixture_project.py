@@ -64,6 +64,16 @@ class FixtureProjectTest(unittest.TestCase):
         )
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
+    def test_own_test_command_fails_on_a_test_file_that_cannot_load(self) -> None:
+        # The gate's collection probe relies on this: a test file the command loads
+        # must, once corrupted, make the command fail.
+        config = sddcheck.load_config(self.work)
+        (self.work / "tests/test_pricing.py").write_bytes(sddcheck._UNLOADABLE)
+        out = subprocess.run(
+            config.test_command, shell=True, cwd=self.work, capture_output=True, text=True
+        )
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+
     def test_no_test_names_a_criterion_yet(self) -> None:
         out = run_cli("--root", self.work, "ac-coverage", "discount")
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)

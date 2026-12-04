@@ -1,12 +1,16 @@
 """Tests for gate check 4 (the sabotage ledger) and the `gate` command."""
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import (
-    commit, git, make_repo, run_cli, set_test_command, write_ledger, write_spec,
+    COLLECTING_COMMAND, commit, git, make_repo, run_cli, set_test_command, write_ledger,
+    write_plan, write_spec,
 )
 
+import sddcheck  # noqa: E402
 from sddcheck import (  # noqa: E402
     GateResult,
     SddError,
@@ -26,17 +30,27 @@ class GateBase(unittest.TestCase):
         self.base = git(self.repo, "rev-parse", "HEAD")
         write_spec(self.repo, "f", acs=1)
 
-    def passing(self):
-        """Make all four checks hold: a test naming the AC, a settled ledger, command true."""
+    def passing(self, test_file="tests/test_f.py"):
+        """Make every check hold: the approved spec with a fully ticked plan written
+        against it, a settled ledger, a test command that loads every test file, and a
+        test file naming the AC that the command loads."""
+        write_plan(self.repo, "f", chunks=1, ticked=1)
         write_ledger(self.repo, "f", CAUGHT)
-        # One commit carries the test, the spec and the ledger: the gate wants a clean tree.
-        commit(self.repo, "test(f): cover", {"tests/test_f.py": "# AC-f-1\n"})
+        # Commits the spec, plan and ledger too: the gate wants a clean tree.
+        set_test_command(self.repo, COLLECTING_COMMAND)
+        commit(self.repo, "test(f): cover", {test_file: "# AC-f-1\n"})
 
     def report(self):
         return (self.repo / "docs/sdd/f/report.md").read_text()
 
 
 class SabotageTests(GateBase):
+    def test_every_ticked_chunk_needs_a_ledger_entry(self):
+        # C2 is ticked but the ledger holds only C1's entries; C3 is not ticked yet.
+        write_plan(self.repo, "f", chunks=3, ticked=2)
+        write_ledger(self.repo, "f", CAUGHT)
+        self.assertEqual(check_sabotage(self.repo, "f"), ["chunk C2 has no sabotage ledger entry"])
+
     def test_open_entries(self):
         write_ledger(self.repo, "f", [
             ("C1-1", "caught", ""), ("C1-2", "survived", ""),
@@ -91,6 +105,7 @@ class RunGateTests(GateBase):
             self.assertEqual(run_gate(self.repo, "f", self.base).checks["tests"], expected)
 
     def test_reports_every_failing_check_not_only_the_first(self):
+        write_plan(self.repo, "f", chunks=1, ticked=1)
         write_ledger(self.repo, "f", [("C1-1", "survived", "")])
         set_test_command(self.repo, "false")  # also commits the spec and ledger
         r = run_gate(self.repo, "f", self.base)
@@ -105,6 +120,7 @@ class RunGateTests(GateBase):
             (r.status, r.checks["integrity"]), ("fail", [f"{sha[:7]} tests/test_app.py"])
         )
         write_spec(self.repo, "f", acs=1, changes="- changes x")
+        write_plan(self.repo, "f", chunks=1, ticked=1)  # re-planned against the new spec
         commit(self.repo, "test(f): update", {"tests/test_app.py": "new\n"})
         r = run_gate(self.repo, "f", self.base)
         self.assertEqual(len(r.allowed_test_changes), 1)
@@ -146,22 +162,27 @@ class RunGateTests(GateBase):
             ["working tree has uncommitted changes: tests/test_app.py"],
         )
 
-    def test_report_exemption_holds_in_a_subdirectory_project(self):
-        # The project lives in `outer/proj`; git reports paths from the toplevel.
+    def test_a_project_in_a_subdirectory_is_refused(self):
+        # The project lives in `outer/proj`: check 3 would read paths relative to the
+        # wrong root, so every subcommand refuses rather than check less.
         outer = make_repo(self.repo.parent / "outer")
         proj = outer / "proj"
-        make_repo_files = {
+        commit(outer, "chore: project", {
             "proj/.sdd/config.toml": (self.repo / ".sdd/config.toml").read_text(),
-            "proj/tests/test_f.py": "# AC-f-1\n",
-        }
-        commit(outer, "chore: project", make_repo_files)
+        })
         write_spec(proj, "f", acs=1)
-        write_ledger(proj, "f", CAUGHT)
         base = git(outer, "rev-parse", "HEAD")
         commit(outer, "chore: spec", {})
-        (proj / "docs/sdd/f/report.md").write_text("---\nfeature: f\n---\n")
-        found = run_gate(proj, "f", base).checks["integrity"]
-        self.assertEqual([f for f in found if "uncommitted" in f], [])
+        with self.assertRaisesRegex(SddError, "must be the root of its git repository"):
+            run_gate(proj, "f", base)
+        for args in (
+            ["status"], ["spec-hash", "f"], ["ac-coverage", "f"], ["sabotage", "f"],
+            ["test-integrity", "--role", "implementer", "--start", base, "--head", "HEAD"],
+            ["gate", "f", "--base", base],
+        ):
+            r = run_cli("--root", proj, *args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn("the project must be the root of its git repository", r.stderr, args)
 
     def test_base_is_recorded_as_the_resolved_sha(self):
         self.passing()
@@ -191,6 +212,112 @@ class RunGateTests(GateBase):
         set_test_command(self.repo, "echo noisy-output")
         r = run_cli("--root", self.repo, "gate", "f", "--base", self.base)
         self.assertNotIn("noisy-output", r.stdout + r.stderr)
+
+
+class ApprovedStateTests(GateBase):
+    """The gate checks it is reading the approved, planned and fully built state."""
+
+    def integrity(self):
+        return run_gate(self.repo, "f", self.base).checks["integrity"]
+
+    def test_a_draft_spec_fails(self):
+        self.passing()
+        write_spec(self.repo, "f", acs=1, status="draft")
+        write_plan(self.repo, "f", chunks=1, ticked=1)  # hash kept current: only status differs
+        commit(self.repo, "docs(f): reopen", {})
+        self.assertEqual(self.integrity(), ["spec.md is not approved (status: draft)"])
+
+    def test_a_missing_plan_fails(self):
+        self.passing()
+        commit(self.repo, "chore: drop plan", {"docs/sdd/f/plan.md": None})
+        self.assertEqual(self.integrity(), ["plan.md missing"])
+
+    def test_a_plan_for_another_spec_fails(self):
+        self.passing()
+        write_plan(self.repo, "f", chunks=1, ticked=1, spec_sha="0" * 64)
+        commit(self.repo, "chore: stale plan", {})
+        self.assertEqual(
+            self.integrity(), ["plan.md spec_sha256 does not match the spec's current hash"]
+        )
+
+    def test_an_unticked_chunk_fails(self):
+        self.passing()
+        write_plan(self.repo, "f", chunks=2, ticked=1)
+        commit(self.repo, "chore: second chunk", {})
+        self.assertEqual(self.integrity(), ["chunk C2 is not ticked in plan.md"])
+
+    def test_a_plan_with_no_chunks_fails(self):
+        self.passing()
+        write_plan(self.repo, "f", chunks=0)
+        commit(self.repo, "chore: empty plan", {})
+        self.assertEqual(self.integrity(), ["plan.md has no chunks"])
+
+
+class CollectionProbeTests(GateBase):
+    """A criterion counts only when named in a file the test command really runs."""
+
+    NOT_RUN = "tests/NOTES.md names criteria but the test command does not run it"
+
+    def test_a_criterion_named_only_in_a_note_fails(self):
+        self.passing(test_file="tests/NOTES.md")
+        r = run_gate(self.repo, "f", self.base)
+        self.assertEqual(r.status, "fail")
+        self.assertEqual(r.checks["coverage"], [self.NOT_RUN, "AC-f-1"])
+        self.assertEqual(r.probed, ["tests/NOTES.md"])
+
+    def test_a_collected_test_file_passes(self):
+        self.passing()
+        r = run_gate(self.repo, "f", self.base)
+        self.assertEqual((r.status, r.checks["coverage"]), ("pass", []))
+        self.assertEqual(r.probed, ["tests/test_f.py"])
+        write_gate(self.repo, "f", r)
+        self.assertIn("- probed test files:\n  - tests/test_f.py\n", self.report())
+
+    def test_a_criterion_also_named_in_a_run_file_stays_covered(self):
+        self.passing()
+        commit(self.repo, "test(f): notes", {"tests/NOTES.md": "AC-f-1 is covered\n"})
+        self.assertEqual(run_gate(self.repo, "f", self.base).checks["coverage"], [self.NOT_RUN])
+
+    def test_files_are_byte_identical_afterwards(self):
+        self.passing()
+        commit(self.repo, "test(f): notes", {"tests/NOTES.md": "AC-f-1 is covered\n"})
+        paths = ("tests/test_f.py", "tests/NOTES.md")
+        before = {p: (self.repo / p).read_bytes() for p in paths}
+        run_gate(self.repo, "f", self.base)
+        for p, data in before.items():
+            self.assertEqual((self.repo / p).read_bytes(), data, p)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_the_file_is_restored_even_when_the_test_command_raises(self):
+        self.passing()
+        path = self.repo / "tests/test_f.py"
+        before = path.read_bytes()
+        real, shell_calls = subprocess.run, []
+
+        def fake(cmd, *args, **kwargs):
+            # The first shell run is gate check 1; the second is the probe: make it raise.
+            if kwargs.get("shell"):
+                shell_calls.append(cmd)
+                if len(shell_calls) > 1:
+                    raise OSError("the shell vanished")
+            return real(cmd, *args, **kwargs)
+
+        with mock.patch.object(sddcheck.subprocess, "run", fake):
+            with self.assertRaises(SddError):
+                run_gate(self.repo, "f", self.base)
+        self.assertEqual(len(shell_calls), 2)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_the_probe_runs_only_when_the_tests_pass_and_the_tree_is_clean(self):
+        self.passing()
+        set_test_command(self.repo, "false")
+        r = run_gate(self.repo, "f", self.base)
+        self.assertIsNone(r.probed)
+        write_gate(self.repo, "f", r)
+        self.assertIn("- probed test files: not run", self.report())
+        set_test_command(self.repo, COLLECTING_COMMAND)
+        (self.repo / "scratch.txt").write_text("x\n")
+        self.assertIsNone(run_gate(self.repo, "f", self.base).probed)
 
 
 class WriteGateTests(GateBase):

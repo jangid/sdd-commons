@@ -21,6 +21,15 @@ DEFAULT_CONFIG = {
     "mutation_command": "",
 }
 
+# A test command that loads (parses) every Python file under tests/, so a test file
+# that cannot load makes it exit non-zero. The gate's collection probe needs a command
+# that really reads the test files; `true` would pass with every file corrupted. It
+# parses rather than imports, so it writes no `__pycache__` that would dirty the tree.
+COLLECTING_COMMAND = (
+    "python3 -c \"import ast, glob; "
+    "[ast.parse(open(p).read()) for p in glob.glob('tests/**/*.py', recursive=True)]\""
+)
+
 
 def git(repo: Path, *args: str) -> str:
     """Run a git command in `repo` and return its stripped stdout (raises on failure)."""

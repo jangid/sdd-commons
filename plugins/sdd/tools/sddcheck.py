@@ -22,8 +22,8 @@ Exit codes (the same for every subcommand in this file):
     2  usage or configuration error
 
 Phases, in the order they are decided (first match wins):
-    no-spec, spec-draft, spec-approved, plan-stale, building, built,
-    then the report's own status (pass | fail | blocked).
+    no-spec, blocked (a report whose status is `blocked`), spec-draft, spec-approved,
+    plan-stale, building, built, then the report's own status (pass | fail).
 
 The file has four bounded sections: PARSING (on-disk formats -> dataclasses),
 PHASE (what state a feature is in), GATE CHECKS and CLI.
@@ -248,6 +248,11 @@ def feature_phase(root: Path, feature: str) -> str:
     """The feature's phase; the first matching rule wins (see the module docstring)."""
     if not (_feature_dir(root, feature) / "spec.md").is_file():
         return "no-spec"
+    # A recorded block outranks every phase below: a run that blocked mid-build leaves
+    # chunks unticked, and its remedy is often amending the spec (draft, then a stale
+    # plan); reporting `building` or `spec-draft` would hide that the run stopped.
+    if report_status(root, feature) == "blocked":
+        return "blocked"
     spec = load_spec(root, feature)
     if spec.status != "approved":
         return "spec-draft"
@@ -310,21 +315,76 @@ def check_ac_coverage(root: Path, cfg: Config, spec: Spec) -> list[str]:
     """
     if not spec.ac_ids:
         return ["spec has no acceptance criteria"]  # nothing to cover is not "covered"
-    texts: list[str] = []
-    for rel in _tracked_files(root):
+    named: set[str] = set().union(*_criteria_by_test_file(root, cfg, spec).values())
+    return [ac for ac in spec.ac_ids if ac not in named]
+
+
+def _criteria_by_test_file(root: Path, cfg: Config, spec: Spec) -> dict[str, set[str]]:
+    """Each tracked test file that names at least one of the spec's criteria -> those ids.
+
+    The matching rule of `check_ac_coverage`; sorted by path so findings are stable.
+    """
+    found: dict[str, set[str]] = {}
+    for rel in sorted(_tracked_files(root)):
         path = root / rel
         if not is_test_path(cfg, rel) or not path.is_file():
             continue  # not a test, or tracked but deleted/replaced by a directory
         try:
-            texts.append(path.read_text(encoding="utf-8", errors="ignore"))
+            text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue  # an unreadable test file names nothing
-    found = "\n".join(texts)
-    return [
-        ac
-        for ac in spec.ac_ids
-        if not re.search(_whole_token(re.escape(ac)), found)
-    ]
+        ids = {ac for ac in spec.ac_ids if re.search(_whole_token(re.escape(ac)), text)}
+        if ids:
+            found[rel] = ids
+    return found
+
+
+# What the collection probe writes over a test file: unbalanced brackets and quotes,
+# which no language's parser accepts, so a test command that really loads the file
+# must fail on it.
+_UNLOADABLE = b")]}>'\"`(((<<sdd collection probe: this file must fail to load\n"
+
+
+def probe_collection(root: Path, cfg: Config, spec: Spec) -> tuple[list[str], list[str]]:
+    """The collection probe of gate check 2: `(findings, probed paths)`.
+
+    Check 2 counts a criterion as covered when a test file names it, but a file the
+    test command never runs (a wrong name for the runner, a note under the test globs)
+    covers nothing. So each tracked test file naming one of the spec's criteria is, in
+    turn, overwritten in place with `_UNLOADABLE` while the test command runs, and the
+    command must then exit non-zero. A file whose corruption leaves the command passing
+    is a finding, and the criteria named only in such files count as uncovered (added
+    after the file findings, in spec order). The original bytes are restored in a
+    `finally`, and the restore is verified by hash (SddError if it did not hold).
+    The caller runs this only on a clean tree whose test command passes, so a
+    non-zero exit can only come from the corrupted file.
+    """
+    by_file = _criteria_by_test_file(root, cfg, spec)
+    findings: list[str] = []
+    run_ids: set[str] = set()
+    unrun_ids: set[str] = set()
+    for rel, ids in by_file.items():
+        path = root / rel
+        original = path.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        try:
+            path.write_bytes(_UNLOADABLE)
+            done = subprocess.run(cfg.test_command, shell=True, cwd=root, capture_output=True)
+        except OSError as exc:
+            raise SddError(f"cannot run the test command while probing {rel}: {exc}") from None
+        finally:
+            # Restore whatever happened above, and prove it: the gate must never leave a
+            # test file changed.
+            path.write_bytes(original)
+            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise SddError(f"could not restore {rel} after the collection probe")
+        if done.returncode == 0:
+            findings.append(f"{rel} names criteria but the test command does not run it")
+            unrun_ids |= ids
+        else:
+            run_ids |= ids
+    findings += [ac for ac in spec.ac_ids if ac in unrun_ids and ac not in run_ids]
+    return findings, list(by_file)
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -465,7 +525,8 @@ def check_sabotage(root: Path, feature: str) -> list[str]:
     empty (or blank) `reason`, or when the outcome is none of the four known values
     (an unrecognised outcome must not read as settled). A missing ledger yields the
     single string `sabotage.json missing` and an empty `entries` list the single
-    string `sabotage.json has no entries`. A ledger that is not valid JSON, has no
+    string `sabotage.json has no entries`. Each chunk ticked in plan.md with no entry
+    adds `chunk <C> has no sabotage ledger entry`. A ledger that is not valid JSON, has no
     `entries` list or holds a non-object entry is a configuration error (SddError).
     """
     path = _feature_dir(root, feature) / "sabotage.json"
@@ -490,6 +551,13 @@ def check_sabotage(root: Path, feature: str) -> list[str]:
             is_open = outcome not in _SETTLED_OUTCOMES
         if is_open:
             open_ids.append(str(entry.get("id", "?")))
+    # A chunk is ticked only after its sabotage check, so a ticked chunk with no entry
+    # was closed without one (or its entries were removed): nothing shows its tests bite.
+    plan = load_plan(root, feature)
+    recorded = {str(e.get("chunk", "")) for e in entries}
+    for chunk, ticked in plan.chunks if plan else []:
+        if ticked and chunk not in recorded:
+            open_ids.append(f"chunk {chunk} has no sabotage ledger entry")
     return open_ids
 
 
@@ -502,6 +570,21 @@ class GateResult:
     allowed_test_changes: list[str]
     base: str = ""  # the commit the feature branch left main at
     head: str = ""  # full sha of HEAD the result was computed at
+    # Test files the collection probe corrupted in turn; None when it did not run.
+    probed: list[str] | None = None
+
+
+def _require_toplevel(root: Path) -> None:
+    """SddError unless `root` is the top of its git repository.
+
+    git reports paths from the toplevel, and check 3 compares them with globs written
+    relative to the project; in a subdirectory project they never match, so the check
+    would silently find nothing. A directory that is not a repository passes here and
+    fails later, on the first git command that needs one.
+    """
+    done = _git(root, "rev-parse", "--show-prefix")
+    if done.returncode == 0 and done.stdout.decode().strip():
+        raise SddError("the project must be the root of its git repository")
 
 
 def _dirty_paths(root: Path, feature: str) -> list[str]:
@@ -509,16 +592,15 @@ def _dirty_paths(root: Path, feature: str) -> list[str]:
 
     The report is exempt because the gate writes it and the build skill writes it
     just before running the gate. Parsed from `git status --porcelain -z`, whose paths
-    are relative to the repository toplevel, so the exempt path is prefixed with where
-    `root` sits in the repository. A rename or copy record (`XY new\0old\0`) yields
-    both paths, each tested against the exemption on its own.
+    are relative to the repository toplevel, which `root` is (`_require_toplevel`).
+    A rename or copy record (`XY new\0old\0`) yields both paths, each tested against
+    the exemption on its own.
     """
     done = _git(root, "status", "--porcelain", "-z", "--untracked-files=all")
     if done.returncode != 0:
         raise SddError(f"git status failed in {root}: {done.stderr.decode().strip()}")
-    prefix = _git(root, "rev-parse", "--show-prefix").stdout.decode().strip()  # "" or "sub/"
     fields = done.stdout.decode("utf-8", errors="replace").split("\0")
-    exempt = f"{prefix}docs/sdd/{feature}/report.md"
+    exempt = f"docs/sdd/{feature}/report.md"
     found, i = [], 0
     while i < len(fields) and fields[i]:
         status = fields[i][:2]
@@ -531,15 +613,42 @@ def _dirty_paths(root: Path, feature: str) -> list[str]:
     return found
 
 
+def _approved_state(root: Path, feature: str, spec: Spec) -> list[str]:
+    """Integrity findings unless the gate is reading the approved, fully built state.
+
+    The spec must be approved, plan.md must exist, be written against the spec's
+    current bytes and have every chunk ticked: otherwise the other checks would be
+    judging a spec nobody approved, or a build that never finished.
+    """
+    found = []
+    if spec.status != "approved":
+        found.append(f"spec.md is not approved (status: {spec.status or 'none'})")
+    plan = load_plan(root, feature)
+    if plan is None:
+        return found + ["plan.md missing"]
+    if plan.spec_sha256 != spec.sha256:
+        found.append("plan.md spec_sha256 does not match the spec's current hash")
+    if not plan.chunks:
+        found.append("plan.md has no chunks")  # zero chunks is nothing built, not "all ticked"
+    found += [f"chunk {c} is not ticked in plan.md" for c, ticked in plan.chunks if not ticked]
+    return found
+
+
 def run_gate(root: Path, feature: str, base: str) -> GateResult:
     """Run all four gate checks (none short-circuits another) and combine them.
 
     The tests check runs `test_command` through the shell at `root`, output captured;
     a non-zero exit reports `exit <code>` (127 when the shell cannot find the command).
-    The integrity check is `check_history` over `base..HEAD` plus one finding per
-    uncommitted path: the other checks read the working tree, so the tree must be
-    exactly what HEAD holds for the history check to speak for it.
+    The integrity check is `check_history` over `base..HEAD`, plus the approved-state
+    findings (`_approved_state`), plus one finding per uncommitted path: the other
+    checks read the working tree, so the tree must be exactly what HEAD holds for the
+    history check to speak for it.
+    The collection probe (`probe_collection`) adds to the coverage check, and runs only
+    when the tests and integrity checks have passed: it needs a passing test command,
+    so a failure can only come from the corrupted file, and a clean tree, so the
+    restore leaves exactly what was there.
     """
+    _require_toplevel(root)
     cfg = load_config(root)
     spec = load_spec(root, feature)
     try:
@@ -547,6 +656,7 @@ def run_gate(root: Path, feature: str, base: str) -> GateResult:
     except OSError as exc:
         raise SddError(f"cannot run the test command: {exc}") from None
     integrity, allowed = check_history(root, cfg, spec, base, "HEAD")
+    integrity += _approved_state(root, feature, spec)
     integrity += [
         f"working tree has uncommitted changes: {p}" for p in _dirty_paths(root, feature)
     ]
@@ -556,10 +666,14 @@ def run_gate(root: Path, feature: str, base: str) -> GateResult:
         "integrity": integrity,
         "sabotage": check_sabotage(root, feature),
     }
+    probed = None
+    if not checks["tests"] and not checks["integrity"]:
+        findings, probed = probe_collection(root, cfg, spec)
+        checks["coverage"] += [f for f in findings if f not in checks["coverage"]]
     status = "pass" if not any(checks.values()) else "fail"
     head = _require_commit(root, "HEAD")
     # Record the resolved shas, not the ref names as passed: a branch name moves.
-    return GateResult(status, checks, allowed, _require_commit(root, base), head)
+    return GateResult(status, checks, allowed, _require_commit(root, base), head, probed)
 
 
 def _gate_section(result: GateResult) -> str:
@@ -576,6 +690,13 @@ def _gate_section(result: GateResult) -> str:
         lines.extend(f"  - {c}" for c in result.allowed_test_changes)
     else:
         lines.append("- allowed test changes: none")
+    if result.probed is None:
+        lines.append("- probed test files: not run (it needs passing tests and integrity)")
+    elif result.probed:
+        lines.append("- probed test files:")
+        lines.extend(f"  - {p}" for p in result.probed)
+    else:
+        lines.append("- probed test files: none")
     return "\n".join(lines) + "\n"
 
 
@@ -690,6 +811,7 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:  # argparse exits 2 on usage errors and 0 on --help
         return exc.code if isinstance(exc.code, int) else 2
     try:
+        _require_toplevel(args.root)  # a subdirectory project would lose check 3 silently
         cfg = load_config(args.root)  # every subcommand requires a valid project config
         if args.command == "status":
             features = [args.feature] if args.feature else list_features(args.root)
