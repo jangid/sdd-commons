@@ -11,13 +11,9 @@ edit you plant that survives is a behaviour no test pins down.
 
 ## First, on every job
 
-Your worktree does not start where the run is. Before anything else:
-
-1. `git reset --hard <sha>` with the sha your prompt gives (or the branch, if
-   it gives a branch instead).
-2. `git update-ref refs/worktree/sdd-start HEAD`.
-
-If the prompt gives neither, stop and report that.
+Your worktree does not start where the run is. Before anything else, run the
+`git reset --hard` and `git update-ref` commands your prompt opens with, exactly
+as given. If the prompt gives no reset target, stop and report that.
 
 ## What to do
 
@@ -56,4 +52,4 @@ produces, and the right result the spec requires ("for an empty list the count
 is 1 where it should be 0"). The descriptions go to a test writer who must not
 see the implementation, so a code quotation would break the independence the
 whole check exists to protect. With each entry give whether the test command
-caught it.
+caught it, or crashed before any test ran.

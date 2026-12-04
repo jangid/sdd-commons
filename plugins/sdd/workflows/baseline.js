@@ -134,10 +134,13 @@ function summarise(module, report) {
 
 /** The saboteur's job for one module. */
 function prompt(module) {
-  return `Before anything else, run exactly these two commands in your worktree:
+  // The same preamble as build.js. There is no feature here, so everything at
+  // head counts as existing before it: head is the base as well as the start.
+  return `Before anything else, run exactly these three commands in your worktree:
 
     git reset --hard ${input.head}
     git update-ref refs/worktree/sdd-start HEAD
+    git update-ref refs/worktree/sdd-base ${input.head}
 
 This is a baseline over existing code, not a chunk of a feature: there is no spec and no chunk diff. Check whether the project's existing tests notice breakage in the module \`${module}\`. Plant edits only in its source files, leaving out test files (\`test_globs\` in .sdd/config.toml, when it exists) and anything else that is not source.
 

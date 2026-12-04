@@ -49,7 +49,7 @@ const WORKED = { branch: 'b', summary: 's', aborted: false, reason: '' }
 /** A saboteur report: a passing baseline and these edits. */
 const SAB = (...edits) => ({ baselinePassed: true, baselineOutput: '', edits })
 /** One planted edit; its agent-given id is ignored by the script. */
-const E = (behaviour, caught) => ({ id: 'agent-id', behaviour, caught })
+const E = (behaviour, caught, crashed = false) => ({ id: 'agent-id', behaviour, caught, crashed })
 /** A cold-review finding. */
 const F = (claim, over = {}) => ({ id: 'agent-id', kind: 'behaviour', chunk: 'C1', claim, behaviour: `${claim}-BEHAVIOUR`, ...over })
 const REVIEW_EMPTY = { rounds: 1, confirmed: [], dropped: [], unverified: [], advisory: [] }
@@ -307,8 +307,10 @@ test('every worktree prompt resets to its target and records the start ref', asy
   for (const c of isolated) {
     const reset = c.prompt.indexOf(`git reset --hard ${expected[c.label]}`)
     const ref = c.prompt.indexOf('git update-ref refs/worktree/sdd-start HEAD')
+    const base = c.prompt.indexOf('git update-ref refs/worktree/sdd-base sha-base')
     assert.ok(reset >= 0, `${c.label} resets to ${expected[c.label]}`)
     assert.ok(ref > reset, `${c.label} records the start ref after the reset`)
+    assert.ok(base > ref, `${c.label} records the feature base for the write hook`)
   }
 })
 
@@ -381,7 +383,8 @@ test('merge runs both integrity checks from the chunk start before merging', asy
     const p = prompt(calls, `merge:${id}`)
     for (const role of ['implementer', 'test-writer']) {
       const branch = role === 'implementer' ? 'impl' : 'tests'
-      const cmd = `python3 "/plugin/tools/sddcheck.py" test-integrity --role ${role} --start sha-head --head sdd/f/${id}/${branch}`
+      // --feature and --base let the check apply the gate's own-tests rules per branch.
+      const cmd = `python3 "/plugin/tools/sddcheck.py" test-integrity --role ${role} --start sha-head --head sdd/f/${id}/${branch} --feature f --base sha-base`
       assert.ok(p.includes(cmd), `merge:${id} runs ${cmd}`)
       assert.ok(p.indexOf(cmd) < p.indexOf('git merge --no-ff'), 'checks run before the merge')
     }
@@ -515,6 +518,19 @@ test('close commits the tick with the documented subject', async () => {
   assert.ok(p.includes('chore(f): close C1'))
   assert.ok(p.includes('- [x] **C1**'))
   assert.ok(p.includes('git status --porcelain'))
+})
+
+test('close and merge tidy only their own files and never touch agent worktrees', async () => {
+  // Other agents' worktrees live under .claude/worktrees/ inside the repository; an
+  // agent told to commit or remove whatever it finds would commit or delete them.
+  const { calls } = await build({ chunks: [C('C1')] }, { review: firstRound([F('CLAIM-1')]) })
+  for (const label of ['close:C1', 'merge:C1', 'suite:1:R1-1']) {
+    const p = prompt(calls, label)
+    assert.ok(!/anything (you )?left behind/.test(p), `${label} does not say to tidy everything`)
+    assert.ok(p.includes('.claude/worktrees/'), `${label} names the agent worktrees`)
+    assert.match(p, /never touch[^\n]*\.claude\/worktrees\//, label)
+    assert.match(p, /files? you created/, label)
+  }
 })
 
 test('meta names the workflow build with its four phases, in order', async () => {
@@ -721,22 +737,82 @@ test('the kill test is given the behaviour only, never what the saboteur saw or 
   assert.ok(!kill.includes('B-OTHER') && !kill.includes('BASELINE-OUT'))
 })
 
-test('survivor that is never killed blocks the run as survived, and the entries are returned', async () => {
+test('a survivor no kill round catches is recorded survived, the chunk closes and the build goes on', async () => {
+  // Decision: an unkillable survivor no longer blocks and rewinds the chunk. It is
+  // written to the ledger as `survived`, where the operator can mark it equivalent
+  // or a re-run can add a test; gate check 4 fails on it meanwhile.
   const { result, calls } = await build(
-    { chunks: [C('C1')], maxAttempts: 2 },
-    { sabotage: SAB(E('B-CAUGHT', true), E('B1', false), E('B2', false)), 'verify-kill': { baselinePassed: true, caught: false } },
+    { chunks: [C('C1'), C('C2', { dependsOn: ['C1'] })], maxAttempts: 2 },
+    {
+      'sabotage:C1': SAB(E('B-CAUGHT', true), E('B1', false), E('B2', false)),
+      'verify-kill': { baselinePassed: true, caught: false },
+    },
+  )
+  assert.equal(result.status, 'built')
+  assert.equal(result.blocked, null)
+  // Every survivor gets its rounds: the first one's exhaustion stops nothing.
+  assert.equal(labels(calls).filter((l) => l === 'kill-test:C1:C1-2').length, 2)
+  assert.equal(labels(calls).filter((l) => l === 'kill-test:C1:C1-3').length, 2)
+  assert.ok(index(calls, 'close:C1') > labels(calls).lastIndexOf('verify-kill:C1:C1-3'))
+  assert.ok(labels(calls).includes('close:C2'), 'later chunks still build')
+  assert.ok(!labels(calls).some((l) => l.startsWith('rewind:')))
+  const why = 'no test caught it in 2 kill rounds'
+  const survived = [
+    { id: 'C1-2', chunk: 'C1', behaviour: 'B1', outcome: 'survived', reason: why },
+    { id: 'C1-3', chunk: 'C1', behaviour: 'B2', outcome: 'survived', reason: why },
+  ]
+  assert.deepEqual(result.sabotage.filter((e) => e.chunk === 'C1').slice(1), survived)
+  assert.deepEqual(result.survivors, survived)
+  // The survivors reach the ledger through the close commit.
+  const close = prompt(calls, 'close:C1')
+  assert.ok(close.includes('"survived"') && close.includes(why))
+})
+
+test('a build with no survivor returns an empty survivors list and no crashes', async () => {
+  const { result } = await build({ chunks: [C('C1')] })
+  assert.deepEqual(result.survivors, [])
+  assert.equal(result.crashed, 0)
+})
+
+test('a crashed edit is neither caught nor a survivor, and is counted, not recorded', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1')] },
+    { sabotage: SAB(E('B-CRASH', false, true), E('B1', true), E('B-CRASH-2', true, true)) },
+  )
+  assert.equal(result.status, 'built')
+  assert.deepEqual(result.sabotage, [{ id: 'C1-1', chunk: 'C1', behaviour: 'B1', outcome: 'caught', reason: '' }])
+  assert.equal(result.crashed, 2)
+  assert.ok(!labels(calls).some((l) => l.startsWith('classify:')), 'a crash is not a survivor')
+  assert.ok(!prompt(calls, 'close:C1').includes('B-CRASH'))
+})
+
+test('a block during a kill round still blocks, and reports the unfinished chunk\'s survivors and crashes', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1')] },
+    // Ids count only edits that ran, so B1 and B2 are C1-1 and C1-2.
+    { sabotage: SAB(E('B-CRASH', false, true), E('B1', false), E('B2', false)), 'kill-test:C1:C1-1': null },
   )
   assert.equal(result.status, 'blocked')
-  assert.equal(result.blocked.kind, 'attempts')
+  assert.equal(result.blocked.kind, 'agent-died')
+  assert.equal(labels(calls).at(-1), 'rewind:C1')
+  assert.deepEqual(result.survivors.map((e) => e.id), ['C1-1', 'C1-2'])
+  assert.equal(result.crashed, 1)
+})
+
+test('a saboteur whose every edit crashed blocks as integrity', async () => {
+  const { result, calls } = await build({ chunks: [C('C1')] }, { sabotage: SAB(E('B-CRASH', false, true)) })
+  assert.equal(result.blocked.kind, 'integrity')
   assert.equal(result.blocked.where, 'sabotage:C1')
-  assert.ok(result.blocked.detail.includes('B1'))
-  assert.equal(labels(calls).filter((l) => l === 'kill-test:C1:C1-2').length, 2)
-  assert.ok(!labels(calls).includes('kill-test:C1:C1-3'), 'the run stops at the first unkilled survivor')
+  assert.match(result.blocked.detail, /no planted edit ran the tests/)
   assert.ok(!labels(calls).includes('close:C1'))
   assert.equal(labels(calls).at(-1), 'rewind:C1')
-  assert.equal(result.blocked.rewound, true)
-  assert.deepEqual(result.sabotage.map((e) => [e.id, e.outcome]), [['C1-1', 'caught'], ['C1-2', 'survived'], ['C1-3', 'survived']])
-  assert.ok(result.sabotage[2].reason !== '', 'an untried survivor says why it is open')
+})
+
+test('the saboteur is asked for caught and crashed on every edit', async () => {
+  const { calls } = await build({ chunks: [C('C1')] })
+  const p = prompt(calls, 'sabotage:C1')
+  assert.match(p, /\{behaviour, caught, crashed\}/)
+  assert.match(p, /`crashed` is true[^\n]*before any test ran/)
 })
 
 test('a second kill round says the earlier test did not catch the edit', async () => {
@@ -1092,10 +1168,20 @@ test('no isolated agent lacks the reset preamble', async () => {
     assert.ok(prefixes.has(p), `the run exercises ${p}`)
   }
   for (const c of isolated) {
-    const m = c.prompt.match(/^Before anything else, run exactly these two commands in your worktree:\n\n {4}git reset --hard (\S+)\n {4}git update-ref refs\/worktree\/sdd-start HEAD\n/)
+    const m = c.prompt.match(/^Before anything else, run exactly these three commands in your worktree:\n\n {4}git reset --hard (\S+)\n {4}git update-ref refs\/worktree\/sdd-start HEAD\n {4}git update-ref refs\/worktree\/sdd-base sha-base\n/)
     assert.ok(m, `${c.label} begins with the reset preamble`)
     assert.ok(!/undefined|null/.test(m[1]), `${c.label} resets to a real target`)
   }
+})
+
+test('every test-integrity check carries the feature and base, whichever merge runs it', async () => {
+  const { calls } = await everything()
+  const checks = calls.flatMap((c) => c.prompt.match(/sddcheck\.py" test-integrity [^\n]*/g) ?? [])
+  // Chunk merges after the first build, a code and test repair, a kill test, and the
+  // finding suite: two checks each.
+  assert.ok(checks.length >= 8, `found ${checks.length}`)
+  for (const cmd of checks) assert.ok(cmd.endsWith('--feature f --base sha-base'), cmd)
+  assert.ok(checks.some((cmd) => cmd.includes('--head sdd/f/review/R1-1/tests')), 'the finding suite too')
 })
 
 test('nothing sets model, and only review rounds set effort', async () => {

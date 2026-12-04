@@ -38,7 +38,9 @@ export const meta = {
 //             `classify:<C>` (equivalent, with a reason, or real); each real
 //             survivor gets a blind `kill-test:<C>:<id>`, merged by `merge:<C>`
 //             (a failing merge takes the arbiter path above) and re-planted by
-//             `verify-kill:<C>:<id>`, up to `maxAttempts` rounds.
+//             `verify-kill:<C>:<id>`, up to `maxAttempts` rounds. A survivor
+//             still uncaught then is recorded `survived` and the chunk closes;
+//             the run does not block for it (gate check 4 fails instead).
 //   Review    After the last chunk: `refs` finds every chunk's tests sha, then
 //             rounds of `review:<r>`; each behavioural finding is turned into a
 //             test by `finding-test:<id>` and run by `finding-run:<id>`; a test
@@ -69,6 +71,12 @@ export const meta = {
 //                                       ledger entries of the chunks this run
 //                                       closed, plus, on a block, those of the
 //                                       unfinished chunk
+//    survivors: [{id, chunk, behaviour, outcome, reason}],
+//                                       the entries of `sabotage` still
+//                                       `survived` (no kill round caught them;
+//                                       gate check 4 fails on them)
+//    crashed,                           edits that only crashed the suite
+//                                       before any test ran; not in `sabotage`
 //    review: {rounds, confirmed, dropped, unverified, advisory}}
 //                                       rounds run, and the findings of each
 //                                       kind as {id, kind, chunk, claim, behaviour}
@@ -195,8 +203,11 @@ const HEAD = {
   required: ['head'],
 }
 // The saboteur's report. Edit ids are assigned by the script (`<C>-<n>`, in
-// report order), not by the agent. A baseline that does not pass makes every
-// edit's result meaningless, so the run never records edits from such a report.
+// report order, counting only edits that ran the tests), not by the agent. A
+// baseline that does not pass makes every edit's result meaningless, so the run
+// never records edits from such a report. As in baseline.js, an edit that only
+// crashed the suite before any test ran (`crashed`) shows nothing about
+// behaviour: it is neither caught nor a survivor, and is counted, not recorded.
 const SABOTAGE = {
   type: 'object',
   properties: {
@@ -206,8 +217,8 @@ const SABOTAGE = {
       type: 'array',
       items: {
         type: 'object',
-        properties: {behaviour: {type: 'string'}, caught: {type: 'boolean'}},
-        required: ['behaviour', 'caught'],
+        properties: {behaviour: {type: 'string'}, caught: {type: 'boolean'}, crashed: {type: 'boolean'}},
+        required: ['behaviour', 'caught', 'crashed'],
       },
     },
   },
@@ -578,6 +589,7 @@ async function land(chunk) {
   const closed = await dispatch(`close:${chunk.id}`, closePrompt(chunk, entries), {phase: 'Build', schema: HEAD})
   tip = closed.head
   ledger.push(...entries)
+  crashed += chunk.crashed
   landing = null // closed: nothing of this chunk is left to undo
 }
 
@@ -601,8 +613,15 @@ async function sabotage(chunk, entry) {
   // The gate rejects an empty ledger, and a chunk with no source change for
   // the saboteur to edit should not exist as a chunk.
   if (report.edits.length === 0) throw new Blocked('integrity', label, 'saboteur planted no edits')
+  const ran = report.edits.filter((e) => !e.crashed)
+  chunk.crashed = report.edits.length - ran.length
+  // Edits that all crashed measured nothing: 0 survivors must not read as tests
+  // that bite (baseline.js's 'nothing-measured').
+  if (ran.length === 0) {
+    throw new Blocked('integrity', label, `no planted edit ran the tests: all ${chunk.crashed} crashed the suite before any test ran`)
+  }
 
-  const entries = report.edits.map((e, i) => ({
+  const entries = ran.map((e, i) => ({
     id: `${chunk.id}-${i + 1}`,
     chunk: chunk.id,
     behaviour: e.behaviour,
@@ -638,6 +657,8 @@ async function sabotage(chunk, entry) {
     try {
       killed = await kill(chunk, e, entry)
     } catch (err) {
+      // A block from something else (a dead agent, an integrity finding, a
+      // chunk out of repair rounds) still ends the run and rewinds the chunk.
       e.reason = 'kill interrupted by a block'
       for (const rest of real.slice(i + 1)) rest.reason = `not attempted: the run stopped at ${e.id}`
       throw err
@@ -647,9 +668,13 @@ async function sabotage(chunk, entry) {
       e.outcome = 'test-added'
       continue
     }
-    e.reason = `no test caught it in ${MAX_ATTEMPTS} rounds`
-    for (const rest of real.slice(i + 1)) rest.reason = `not attempted: the run stopped at ${e.id}`
-    throw new Blocked('attempts', label, `${e.id} survived ${MAX_ATTEMPTS} kill rounds: ${e.behaviour}`)
+    // Out of kill rounds: recorded `survived`, not a block (decision after the
+    // final review). The chunk closes with it in the ledger, where the operator
+    // can mark it equivalent with a reason or a re-run can add a test; gate
+    // check 4 fails on it until then. Blocking here would rewind the chunk and
+    // discard the entry, leaving the operator nothing to mark.
+    e.reason = `no test caught it in ${MAX_ATTEMPTS} kill rounds`
+    log(`${e.id} survived ${MAX_ATTEMPTS} kill rounds; recorded as survived`)
   }
   return entries
 }
@@ -866,6 +891,10 @@ async function rewind(block) {
 
 // The sabotage ledger entries of every chunk this run closed.
 const ledger = []
+// Edits of those chunks that crashed the suite before any test ran.
+let crashed = 0
+/** The entries still `survived` among `entries`, for the report to list. */
+const survivorsOf = (entries) => entries.filter((e) => e.outcome === 'survived')
 // The review's counts and findings, filled in as the review runs.
 const reviewLog = {rounds: 0, confirmed: [], dropped: [], unverified: [], advisory: []}
 
@@ -893,18 +922,24 @@ try {
   }
 
   await review(chunks)
-  return {status: 'built', head: tip, blocked: null, chunks: chunkLog, sabotage: ledger, review: reviewLog}
+  return {status: 'built', head: tip, blocked: null, chunks: chunkLog, sabotage: ledger, survivors: survivorsOf(ledger), crashed, review: reviewLog}
 } catch (err) {
   if (!(err instanceof Blocked)) throw err // a bug in this script: fail loudly
   log(`blocked (${err.kind}) at ${err.where}`)
+  // Read before the rewind: the unfinished unit is what `landing` names.
+  const unfinished = landing?.ledger ?? []
+  const unfinishedCrashed = landing?.crashed ?? 0
   const rewound = await rewind(err)
+  // The unfinished chunk's entries too, so the report can show what survived.
+  const sabotage = [...ledger, ...unfinished]
   return {
     status: 'blocked',
     head: tip,
     blocked: {kind: err.kind, where: err.where, detail: err.detail, rewound},
     chunks: chunkLog,
-    // The unfinished chunk's entries too, so the report can show what survived.
-    sabotage: [...ledger, ...(landing?.ledger ?? [])],
+    sabotage,
+    survivors: survivorsOf(sabotage),
+    crashed: crashed + unfinishedCrashed,
     review: reviewLog,
   }
 }
@@ -948,15 +983,30 @@ function abortNote() {
   return 'If you cannot do this job without breaking your role\'s rules, commit and publish nothing and return `aborted: true` with the reason in `reason`. Otherwise return `aborted: false` and an empty `reason`.'
 }
 
-/** The two commands every worktree agent runs first (design §12, decision 1). */
+/**
+ * The commands every worktree agent runs first (design §12, decision 1). The
+ * write-guard hook reads both refs: `sdd-start` says which tests existed when
+ * the agent began, `sdd-base` which existed before the feature, so a test the
+ * implementer added in an earlier job stays its own to change.
+ */
 function resetTo(target) {
   return [
-    'Before anything else, run exactly these two commands in your worktree:',
+    'Before anything else, run exactly these three commands in your worktree:',
     '',
     `    git reset --hard ${target}`,
     '    git update-ref refs/worktree/sdd-start HEAD',
+    `    git update-ref refs/worktree/sdd-base ${input.base}`,
     '',
   ].join('\n')
+}
+
+/**
+ * How an agent committing on the feature branch leaves the tree. Other agents'
+ * worktrees live under .claude/worktrees/ inside the repository and may
+ * persist; an agent told to tidy whatever it finds would commit or delete them.
+ */
+function ownFilesNote() {
+  return 'Then run `git status --porcelain`. Commit or remove only files you created in this job; never touch anything under `.claude/worktrees/` (other agents\' worktrees), and leave any other file you did not create as it is, naming it in your report.'
 }
 
 /** The chunk as the plan states it. */
@@ -1036,8 +1086,11 @@ ${abortNote()}`
 }
 
 function mergePrompt(chunk) {
+  // --feature and --base apply the gate's history rules per branch (a test from
+  // before the feature changed without a listed behaviour change; a test the
+  // implementer owns), so a breach is caught here, while it can still be repaired.
   const check = (role, start, kind) =>
-    `    python3 "${input.pluginRoot}/tools/sddcheck.py" test-integrity --role ${role} --start ${start} --head ${branchName(chunk, kind)}`
+    `    python3 "${input.pluginRoot}/tools/sddcheck.py" test-integrity --role ${role} --start ${start} --head ${branchName(chunk, kind)} --feature ${FEATURE} --base ${input.base}`
   return `You merge ${noun(chunk)} of the sdd feature \`${FEATURE}\` onto the feature branch. You work in the session's checkout, on the feature branch, from the repository root; do not switch branches or push, and never edit a test file.
 
 1. Check both branches first, from the repository root:
@@ -1062,7 +1115,7 @@ ${check('test-writer', chunk.testsStart, 'tests')}
 
    \`testsPass\` is true only if it exits 0. List each failing test in \`failures\` with its failure message. If it fails with no identifiable failing test (a compile, import or collection error), report one failure whose \`test\` is \`${input.testCommand}\` and whose \`message\` is the last lines of its output.
 
-Leave the working tree clean. Return \`head\`: the output of \`git rev-parse HEAD\` when you finish.`
+${ownFilesNote()} Return \`head\`: the output of \`git rev-parse HEAD\` when you finish.`
 }
 
 function arbiterPrompt(chunk, failures) {
@@ -1186,7 +1239,7 @@ In docs/sdd/${FEATURE}/sabotage.json (create it as {"entries": []} if it does no
 
 ${JSON.stringify(entries, null, 2)}
 
-Commit both files together with the subject \`chore(${FEATURE}): close ${chunk.id}\`. Then run \`git status --porcelain\`: it must print nothing, because the gate fails on uncommitted files; commit or remove anything you left behind.
+Commit both files together with the subject \`chore(${FEATURE}): close ${chunk.id}\`. The gate fails on uncommitted files. ${ownFilesNote()}
 
 Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
 }
@@ -1212,7 +1265,7 @@ leaving out test files (\`test_globs\` in .sdd/config.toml) and everything under
 
 Test command: \`${input.testCommand}\`. Run it once on the clean tree first. Report \`baselinePassed\`: true only if it exits 0. If it does not, put its last lines in \`baselineOutput\`, plant nothing and return no edits; otherwise \`baselineOutput\` may be empty.
 ${mutation}
-Return every edit you planted in \`edits\`, each as {behaviour, caught}: \`behaviour\` gives the input, the wrong result the edit produces and the right result the spec requires, never quoting code or naming the line; \`caught\` is true only if a test failed. Commit nothing, publish no branch, and leave the tree clean.`
+Return every edit you planted in \`edits\`, each as {behaviour, caught, crashed}: \`behaviour\` gives the input, the wrong result the edit produces and the right result the spec requires, never quoting code or naming the line; \`caught\` is true only if a test failed; \`crashed\` is true if the suite failed before any test ran (an import or syntax error), which shows nothing about behaviour, with \`caught\` false. Commit nothing, publish no branch, and leave the tree clean.`
 }
 
 function classifyPrompt(chunk, survivors) {

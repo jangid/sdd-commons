@@ -109,7 +109,9 @@ test('every agent prompt starts with the reset to head', async () => {
   for (const c of calls) {
     const reset = c.prompt.indexOf('git reset --hard sha-tip-42')
     const start = c.prompt.indexOf('git update-ref refs/worktree/sdd-start HEAD')
-    assert.ok(reset >= 0 && start > reset, c.label)
+    // Not a feature: everything at head existed before, so head is the base too.
+    const base = c.prompt.indexOf('git update-ref refs/worktree/sdd-base sha-tip-42')
+    assert.ok(reset >= 0 && start > reset && base > start, c.label)
   }
 })
 
