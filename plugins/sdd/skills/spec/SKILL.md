@@ -62,12 +62,15 @@ build refuses to run on the default branch.
 
 ## What the spec says
 
-The layout is in `references/spec-template.md`. Intent and non-goals come
-first because they bound everything after; the acceptance criteria are the
-centre.
+Frontmatter `feature: <feature>` and `status: draft` (bare words; the checker
+reads them), then `## Intent`, `## Non-goals`, `## Acceptance criteria` and
+`## Behaviour that changes` — the checker finds the last two by these exact
+headings — plus any section the feature needs, such as research notes.
+Intent and non-goals bound everything after; the criteria are the centre.
 
 **Acceptance criteria.** Each is a list item beginning `**AC-<feature>-<n>**`
-(for example `**AC-recipe-loop-3**`), numbered from 1. That token is how the
+(for example `**AC-recipe-loop-2** Given a recipe with no steps, run(recipe)
+returns [] and logs nothing.`), numbered from 1. That token is how the
 gate proves coverage: every criterion must be named by at least one test, and
 the feature name in it stops a later feature's tests from satisfying this
 one. Each criterion states behaviour observable from outside the code, with at
@@ -80,8 +83,8 @@ one, the dependency that is down. The test writer works only from this text,
 so behaviour the spec does not state is behaviour no test will hold.
 
 **Behaviour that changes.** List every existing behaviour this feature
-deliberately alters, or write the single word `None.` under the heading
-`## Behaviour that changes`. During the build, existing tests may change only
+deliberately alters, each as before → after, or write the single word `None.`
+under `## Behaviour that changes`. During the build, existing tests may change only
 where this section says so, and only by the test writer. Leave out a
 behaviour the feature does alter and the build will hit tests that defend the
 old behaviour and cannot change them: it ends blocked, and the spec has to be

@@ -31,7 +31,7 @@ For each feature, say its phase in plain words and the one next command:
 | `plan-stale` | The spec changed after `plan.md` was written | `sdd:build` stops and asks whether to re-plan |
 | `building` | Some chunks in `plan.md` are unticked | `sdd:build` resumes from the first unticked chunk |
 | `built` | Every chunk ticked, no report yet | `sdd:build` runs the review, writes the report and runs the gate |
-| `pass` | Built and gated | Read `report.md`; the pull request is the operator's (`sdd:build` offers it) |
+| `pass` | Built and gated | Read `report.md`; the operator pushes and opens the pull request |
 | `fail` | The gate found a problem | Read the `## Gate` section of `report.md`; fix the cause, or re-run `sdd:build` |
 | `blocked` | The build stopped on something it may not settle | Read the report's `## Blocked` section; act on its next step, then `sdd:build` |
 

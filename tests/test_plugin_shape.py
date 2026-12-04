@@ -42,10 +42,9 @@ class PluginShapeTest(unittest.TestCase):
         self.assertEqual(set(entry["skills"]), skills)
         self.assertEqual(set(entry["agents"]), agents)
 
-    def test_no_skill_exceeds_120_lines(self):
-        # A bulky template may live in the skill's `references/` (checked below);
-        # the SKILL.md body itself stays short.
-        for d in skill_dirs():
+    def test_no_skill_has_references_dir_or_exceeds_120_lines(self):
+        for d in sorted(p for p in (PLUGIN / "skills").glob("*") if p.is_dir()):
+            self.assertFalse((d / "references").exists(), d)
             self.assertTrue((d / "SKILL.md").is_file(), d)
             lines = (d / "SKILL.md").read_text().splitlines()
             self.assertLessEqual(len(lines), 120, d)
@@ -105,26 +104,21 @@ class SkillShapeTest(unittest.TestCase):
     def test_build_skill_names_the_gate_command(self):
         self.assertIn('sddcheck.py" gate', skill_text("build"))
 
-    def test_build_skill_never_pushes_unasked(self):
+    def test_build_skill_never_pushes_or_opens_a_pull_request(self):
+        # Gate two is the operator's from the first outward step (design §7.1).
         text = skill_text("build")
-        self.assertIn("never push", text.lower())
-        self.assertIn("gh pr create", text)
+        self.assertIn("never pushes", text)
+        self.assertIn("never opens a pull request", text)
+        self.assertNotIn("git push", text)
+
+    def test_build_skill_names_the_result_file(self):
+        self.assertIn("docs/sdd/<feature>/report.md", skill_text("build"))
 
     def test_spec_skill_states_the_token_format(self):
         text = skill_text("spec")
         self.assertIn("AC-<feature>-<n>", text)
-        self.assertIn("## Behaviour that changes", text + reference_text("spec"))
-
-    def test_named_references_exist_and_every_reference_is_named(self):
-        for d in skill_dirs():
-            text = (d / "SKILL.md").read_text()
-            named = set(REFERENCE.findall(text))
-            for rel in named:
-                self.assertTrue((d / rel).is_file(), f"{d.name} names missing {rel}")
-            on_disk = {
-                f"references/{f.name}" for f in (d / "references").glob("*") if f.is_file()
-            }
-            self.assertEqual(on_disk - named, set(), f"{d.name}: unnamed reference files")
+        self.assertIn("## Acceptance criteria", text)
+        self.assertIn("## Behaviour that changes", text)
 
 
 # --- Helpers for the skill tests -----------------------------------------------
@@ -139,10 +133,6 @@ SKILL_FORBIDDEN = re.compile(
 # `sddcheck.py" <subcommand>` or `sddcheck.py <subcommand>`, with an optional `--root DIR`.
 SDDCHECK_CALL = re.compile(r'sddcheck\.py"?\s+(?:--root\s+\S+\s+)?([a-z][a-z-]*)')
 
-# A path into the skill's own `references/` directory.
-REFERENCE = re.compile(r"references/[A-Za-z0-9_.-]+\.md")
-
-
 def skill_dirs() -> list[Path]:
     """The plugin's skill directories, sorted."""
     return sorted(p for p in (PLUGIN / "skills").glob("*") if p.is_dir())
@@ -150,12 +140,6 @@ def skill_dirs() -> list[Path]:
 
 def skill_text(name: str) -> str:
     return (PLUGIN / "skills" / name / "SKILL.md").read_text()
-
-
-def reference_text(name: str) -> str:
-    """All of a skill's reference files, concatenated ('' when it has none)."""
-    refs = sorted((PLUGIN / "skills" / name / "references").glob("*.md"))
-    return "\n".join(f.read_text() for f in refs)
 
 
 def sddcheck_subcommands() -> set[str]:
