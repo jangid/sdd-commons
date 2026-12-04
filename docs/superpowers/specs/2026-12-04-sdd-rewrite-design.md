@@ -363,3 +363,111 @@ Idempotent; the marker is written last.
    installed plugin directory without an extra permission step.
 3. How a script learns the branch a worktree agent left its work on, so the
    merge agent can combine two of them.
+
+### Results
+
+Measured 2026-12-04 on Claude Code 2.1.336. A throwaway plugin `spikeprobe`
+(one agent `probe-worker` with tools `Read, Write, Bash`; a `hooks/hooks.json`
+`PreToolUse` hook, matcher `*`, appending its stdin JSON to a log; a
+`workflows/probe.js`; two skills) was loaded with `claude -p --plugin-dir` in a
+scratch git repository with one commit on `main`. `probe.js` calls `agent()`
+twice in `parallel()`: probe 1 with `agentType: 'spikeprobe:probe-worker'`
+and `isolation: 'worktree'`, probe 2 with neither. Each probe writes one file
+with `Write`, runs `git rev-parse HEAD`, `git branch --show-current`,
+`git rev-list -g HEAD | tail -1` and `git branch -f probe/<n> HEAD`, and returns
+the outputs through a schema. The scratch repository was recreated before each
+run that spawned agents.
+
+The first run, inside the command sandbox, completed but logged nothing: the
+debug log shows
+`Hook failed to run (PreToolUse:Bash): EPERM: operation not permitted, mkdir '/Users/pankaj/.claude/plugins/data/spikeprobe-inline'`.
+Claude Code creates a per-plugin data directory before running a plugin hook,
+and when it cannot, the hook does not run and **the tool call goes ahead**: a
+plugin hook that fails to start fails open. All runs below were made with the
+sandbox off.
+
+**S1 — holds.** `PreToolUse` fired for every tool call of both workflow agents,
+`Write` included: 17 entries in the run started by `scriptPath`. The inline-script
+run below logged the same two `Write` rows (same `agent_type` values, its own
+worktree path). Exact values on the two `Write` entries:
+
+| Probe | `agent_type` | `cwd` | `tool_input.file_path` |
+|---|---|---|---|
+| 1 (plugin agent, worktree) | `spikeprobe:probe-worker` | `/private/tmp/claude-501/sdd-spike/repo/.claude/worktrees/wf_5062daed-0fa-1` | `…/.claude/worktrees/wf_5062daed-0fa-1/probe-1.txt` |
+| 2 (default, no isolation) | `workflow-subagent` | `/private/tmp/claude-501/sdd-spike/repo` | `/tmp/claude-501/sdd-spike/repo/probe-2.txt` |
+
+So a plugin agent is reported as `<plugin>:<agent>` and an `agent()` call with
+no `agentType` is reported as `workflow-subagent`. `agent_id` is present on
+both (`a38ea5e446807f379`, `a6617df43ea844eb9`). Tool calls made by the main
+session itself, such as its `Workflow` call, have no `agent_type` or `agent_id`
+key at all. `cwd` is the
+worktree path for the isolated agent, written with the `/private` prefix.
+`file_path` is whatever the model passed, which may or may not carry the same
+prefix. A role check should therefore normalise paths with `realpath` before
+comparing them. **Row applied:** Task 7 matches roles on the recorded
+`agent_type` string, `<plugin>:<agent>`.
+
+**S2 — does not hold.** The skill told the model to call `Workflow` with
+`{"scriptPath": "${CLAUDE_PLUGIN_ROOT}/workflows/probe.js"}`. The variable
+expanded to `/tmp/claude-501/sdd-spike/plugin/workflows/probe.js`. In
+`--permission-mode default` the call was rejected, both with and without
+`Workflow` in `--allowedTools`, and also after the model had `Read` the file:
+
+```
+scriptPath must be a script path this tool returned, or a file you can already read (the working directory or a directory you have added): /tmp/claude-501/sdd-spike/plugin/workflows/probe.js
+A session that cannot call Read cannot load any scriptPath. Pass the whole script inline through Workflow's `script` input instead.
+```
+
+The same `scriptPath` *did* run under `--permission-mode bypassPermissions`,
+which `sdd:build` cannot assume. The fallback was then measured: a second skill
+`Read` the file and passed its text as `script`. With `Workflow` not allowed, the
+call was refused as a permission denial with
+`Review dynamic workflow before running`. With `Workflow` in `--allowedTools`,
+it ran both agents to completion. That review is the normal approval for any
+`Workflow` call. It is not a step added by inlining. Two things this spike did
+not settle:
+
+- A plugin's workflow is also registered by name as `<plugin>:<meta.name>`. In
+  this probe that was `spikeprobe:spikeprobe`. `{"name": "spikeprobe:spikeprobe"}`
+  hit the same `Review dynamic workflow before running` gate when `Workflow`
+  was not allowed, and ran to completion when it was. This form needs neither a
+  path nor a `Read`, so it may suit `sdd:build` better than inlining.
+- The plugin was loaded with `--plugin-dir`, not installed from a marketplace.
+  An installed plugin lives under `~/.claude/plugins/cache/…`, which is also
+  outside the working directories. That case was not measured.
+
+**Row applied:** `sdd:build` reads the file and passes inline `script`.
+
+**S3 — holds.** In the run started by `scriptPath`, the session HEAD was
+`716a7e1df314b6b0d7e17d8d2959d68b65c4eb67` on `main`. Probe 1 (worktree) reported:
+
+- `pwd`: `/private/tmp/claude-501/sdd-spike/repo/.claude/worktrees/wf_5062daed-0fa-1`
+- `git rev-parse HEAD`: `716a7e1df314b6b0d7e17d8d2959d68b65c4eb67`
+- `git branch --show-current`: `worktree-wf_5062daed-0fa-1`
+- `git rev-list -g HEAD | tail -1`: `716a7e1df314b6b0d7e17d8d2959d68b65c4eb67`
+
+So the start commit equals the session HEAD, and the oldest HEAD reflog entry
+equals the start commit. Probe 2 (no isolation) reported `main` and the same
+commit. The inline and by-name runs reproduced this pattern: branches
+`worktree-wf_fce12514-c88-1` and `worktree-wf_c384cb0c-dca-1`, start commit
+equal to the session HEAD each time.
+
+From the main checkout after the run, `git branch -v` listed `probe/1`,
+`probe/2` and `+ worktree-wf_5062daed-0fa-1`. All refs are shared, so a branch
+created inside the worktree is visible from the main checkout. The worktree
+was kept, because it held the untracked `probe-1.txt`.
+
+The worktree's own reflog was `HEAD@{1}:` (creation) and
+`HEAD@{0}: reset: moving to HEAD`. The probe agents made no commits, so the
+reflog had not moved past the start. I then made a commit by hand in that
+worktree, with no agent involved: `git rev-list -g HEAD` gave
+`1d8e34f…, 716a7e1…, 716a7e1…`. The oldest entry was still the start commit,
+and the main checkout showed `worktree-wf_5062daed-0fa-1 1d8e34f`.
+
+`agent()` returns nothing about the worktree, so the script learns the branch
+only from what the agent reports. That branch follows the pattern
+`worktree-wf_<run-id>-<n>`. If the merge agent needs a name it can rely on, the
+agent should set one itself, as `probe/<n>` was set here.
+
+**Row applied:** Task 7 uses the oldest HEAD reflog entry as the agent's start
+commit.
