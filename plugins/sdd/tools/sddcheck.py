@@ -287,15 +287,18 @@ def check_ac_coverage(root: Path, cfg: Config, spec: Spec) -> list[str]:
     Files are read as UTF-8 with undecodable bytes ignored. Returns the missing ids
     in spec order.
     """
-    found = ""
+    if not spec.ac_ids:
+        return ["spec has no acceptance criteria"]  # nothing to cover is not "covered"
+    texts: list[str] = []
     for rel in _tracked_files(root):
         path = root / rel
         if not is_test_path(cfg, rel) or not path.is_file():
             continue  # not a test, or tracked but deleted/replaced by a directory
         try:
-            found += path.read_text(encoding="utf-8", errors="ignore") + "\n"
+            texts.append(path.read_text(encoding="utf-8", errors="ignore"))
         except OSError:
             continue  # an unreadable test file names nothing
+    found = "\n".join(texts)
     return [
         ac
         for ac in spec.ac_ids
@@ -334,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:  # argparse exits 2 on usage errors and 0 on --help
         return exc.code if isinstance(exc.code, int) else 2
     try:
-        load_config(args.root)  # every subcommand requires a valid project config
+        cfg = load_config(args.root)  # every subcommand requires a valid project config
         if args.command == "status":
             features = [args.feature] if args.feature else list_features(args.root)
             for feature in features:
@@ -342,7 +345,6 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "spec-hash":
             print(load_spec(args.root, args.feature).sha256)
         elif args.command == "ac-coverage":
-            cfg = load_config(args.root)
             missing = check_ac_coverage(args.root, cfg, load_spec(args.root, args.feature))
             for ac in missing:
                 print(ac)

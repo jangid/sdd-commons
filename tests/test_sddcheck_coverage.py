@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.helpers import commit, make_repo, run_cli, write_spec
+from tests.helpers import DEFAULT_CONFIG, _toml, _write, commit, make_repo, run_cli, write_spec
 
 from sddcheck import check_ac_coverage, load_config, load_spec  # noqa: E402
 
@@ -67,6 +67,26 @@ class CoverageTests(unittest.TestCase):
         commit(repo, "test: x", {"tests/t.py": "# AC-auth-1\n"})
         r = run_cli("--root", repo, "ac-coverage", "auth")
         self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_spec_without_criteria_is_a_finding(self):
+        repo = make_repo(self.tmp)
+        write_spec(repo, "auth", acs=0)
+        self.assertEqual(self.missing(repo), ["spec has no acceptance criteria"])
+        r = run_cli("--root", repo, "ac-coverage", "auth")
+        self.assertEqual((r.returncode, r.stdout), (1, "spec has no acceptance criteria\n"))
+
+    def test_not_a_git_repository_exits_2(self):
+        self.tmp.mkdir(parents=True)
+        _write(self.tmp, ".sdd/config.toml", _toml(DEFAULT_CONFIG))
+        write_spec(self.tmp, "auth", acs=1)
+        self.assertEqual(run_cli("--root", self.tmp, "ac-coverage", "auth").returncode, 2)
+
+    def test_tracked_test_file_deleted_from_disk_is_skipped(self):
+        repo = make_repo(self.tmp)
+        write_spec(repo, "auth", acs=1)
+        commit(repo, "test: x", {"tests/t.py": "# AC-auth-1\n"})
+        (repo / "tests/t.py").unlink()  # still tracked, gone from disk
+        self.assertEqual(self.missing(repo), ["AC-auth-1"])
 
     def test_cli_no_spec_exits_2(self):
         repo = make_repo(self.tmp)
