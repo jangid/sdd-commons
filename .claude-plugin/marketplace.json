@@ -8,7 +8,7 @@
     {
       "name": "sdd",
       "source": "./plugins/sdd",
-      "description": "Spec-Driven Development: nine phase skills, an orchestration driver, and three harness agents.",
+      "description": "Spec-Driven Development for Claude Code: an approved spec, an unattended build, and independently written tests proven to fail when the code is wrong.",
       "skills": [
         "./skills/build",
         "./skills/migrate",
