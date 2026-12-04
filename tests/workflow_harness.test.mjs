@@ -84,6 +84,35 @@ test('a stub result missing a required key fails; null (a dead agent) passes', a
   assert.equal(result, null)
 })
 
+test('a schema violation fails the run even when the script swallows it', async () => {
+  // The script treats every result as fine; a dead-agent path would hide the
+  // stub's mistake, so the harness must reject after the script returns.
+  const schema = "{type: 'object', properties: {a: {type: 'string'}}, required: ['a']}"
+  await assert.rejects(
+    run(`try { await agent('p', {label: 'x', schema: ${schema}}) } catch {} ; return 'ok'`, { agent: async () => ({}) }),
+    /lacks required key "a"/,
+  )
+  await assert.rejects(
+    run("try { await agent('p', {label: 'x', schema: {type: 'array'}}) } catch {} ; return 'ok'"),
+    /schema root must be/,
+  )
+})
+
+test('top-level property types and enums are checked', async () => {
+  const schema = `{type: 'object', properties: {
+    s: {type: 'string'}, b: {type: 'boolean'}, a: {type: 'array'}, o: {type: 'object'},
+    n: {type: 'number'}, e: {type: 'string', enum: ['x', 'y']}}}`
+  const call = (result) => run(`await agent('p', {label: 'x', schema: ${schema}}); return 'ok'`, { agent: async () => result })
+  await assert.rejects(call({ s: 1 }), /property "s" should be string/)
+  await assert.rejects(call({ b: 'true' }), /property "b" should be boolean/)
+  await assert.rejects(call({ a: {} }), /property "a" should be array/)
+  await assert.rejects(call({ o: [] }), /property "o" should be object/)
+  await assert.rejects(call({ n: '1' }), /property "n" should be number/)
+  await assert.rejects(call({ e: 'z' }), /property "e" should be one of/)
+  const { result } = await call({ s: 's', b: false, a: [], o: {}, n: 1, e: 'y' })
+  assert.equal(result, 'ok')
+})
+
 test('a script without export const meta is rejected', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wf-harness-'))
   const path = join(dir, 'bad.js')

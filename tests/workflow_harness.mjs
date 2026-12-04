@@ -16,9 +16,14 @@
 //   - `Date.now()`, `Math.random()` and argless `new Date()` throw, as they do
 //     in the real runtime (they would break resume).
 //   - A `schema` passed to `agent()` must be `{type: 'object', properties}` at
-//     root with `required` a subset of `properties`, or `agent()` throws; a
-//     non-null stub result must carry every `required` key, standing in for the
-//     runtime's validation of the agent's structured output.
+//     root with `required` a subset of `properties`, or `agent()` throws.
+//   - A non-null stub result must carry every `required` key, and each
+//     top-level property present must match its `type` and `enum`, standing in
+//     for the runtime's validation of the agent's structured output.
+//   - Schema problems are a defect in the test or the script, never something
+//     the script should absorb: each is recorded, and `runWorkflow` rejects
+//     after the script returns if any occurred, even when the script caught
+//     the error or treated the result as a dead agent.
 //
 // The caller supplies `agent(prompt, opts)`, the stub that answers each agent
 // call (usually keyed on `opts.label`). Every call is recorded, in order, in
@@ -57,30 +62,48 @@ const SandboxMath = Object.create(Math, {
   random: { value: () => nondeterministic('Math.random()') },
 })
 
-/** Throws unless `schema` has the root shape the runtime accepts. */
-function checkSchema(schema, label) {
+/** The problem with `schema`'s root shape, or null when the runtime accepts it. */
+function schemaProblem(schema, label) {
   const where = `agent(${JSON.stringify(label)})`
   if (schema === null || typeof schema !== 'object' || schema.type !== 'object') {
-    throw new Error(`${where}: schema root must be {type: 'object', ...}`)
+    return `${where}: schema root must be {type: 'object', ...}`
   }
   if (schema.properties === null || typeof schema.properties !== 'object') {
-    throw new Error(`${where}: schema root must have properties`)
+    return `${where}: schema root must have properties`
   }
   for (const key of schema.required ?? []) {
     if (!(key in schema.properties)) {
-      throw new Error(`${where}: required key ${JSON.stringify(key)} is not in properties`)
+      return `${where}: required key ${JSON.stringify(key)} is not in properties`
     }
   }
+  return null
 }
 
-/** Throws when a stub's non-null result lacks a key the schema requires. */
-function checkResult(schema, result, label) {
-  if (result === null || result === undefined) return // an agent that died
+/** Whether `value` is of JSON-schema `type`. */
+function hasType(value, type) {
+  if (type === 'array') return Array.isArray(value)
+  if (type === 'object') return value !== null && typeof value === 'object' && !Array.isArray(value)
+  if (type === 'integer') return Number.isInteger(value)
+  return typeof value === type // string, number, boolean
+}
+
+/** The ways a stub's non-null result breaks its schema (top level only). */
+function resultProblems(schema, result, label) {
+  if (result === null || result === undefined) return [] // an agent that died
+  const who = `stub for ${JSON.stringify(label)}`
+  const problems = []
   for (const key of schema.required ?? []) {
-    if (!(key in result)) {
-      throw new Error(`stub for ${JSON.stringify(label)} lacks required key ${JSON.stringify(key)}`)
+    if (!(key in result)) problems.push(`${who} lacks required key ${JSON.stringify(key)}`)
+  }
+  for (const [key, prop] of Object.entries(schema.properties)) {
+    if (!(key in result)) continue
+    if (prop.type !== undefined && !hasType(result[key], prop.type)) {
+      problems.push(`${who}: property ${JSON.stringify(key)} should be ${prop.type}`)
+    } else if (prop.enum !== undefined && !prop.enum.includes(result[key])) {
+      problems.push(`${who}: property ${JSON.stringify(key)} should be one of ${JSON.stringify(prop.enum)}`)
     }
   }
+  return problems
 }
 
 /**
@@ -102,13 +125,22 @@ export async function runWorkflow(scriptPath, { args, agent, budget, workflow } 
   const calls = []
   const phases = []
   const logs = []
+  const violations = [] // schema problems, reported after the script returns
 
   // The recording wrapper around the caller's stub.
   const agentGlobal = async (prompt, opts = {}) => {
     calls.push({ label: opts.label, prompt, opts })
-    if (opts.schema !== undefined) checkSchema(opts.schema, opts.label)
+    if (opts.schema !== undefined) {
+      const problem = schemaProblem(opts.schema, opts.label)
+      if (problem) {
+        violations.push(problem)
+        throw new Error(problem) // the runtime throws at agent() too
+      }
+    }
     const result = await agent(prompt, opts)
-    if (opts.schema !== undefined) checkResult(opts.schema, result, opts.label)
+    // A bad result is still returned, so the script runs on as it would have;
+    // the run fails afterwards, whatever the script made of it.
+    if (opts.schema !== undefined) violations.push(...resultProblems(opts.schema, result, opts.label))
     return result
   }
 
@@ -142,17 +174,27 @@ export async function runWorkflow(scriptPath, { args, agent, budget, workflow } 
     'agent', 'parallel', 'pipeline', 'phase', 'log', 'args', 'budget', 'workflow', 'Date', 'Math',
     body,
   )
-  const result = await run(
-    agentGlobal,
-    parallel,
-    pipeline,
-    (title) => phases.push(title),
-    (msg) => logs.push(msg),
-    args,
-    budgetGlobal,
-    workflowGlobal,
-    SandboxDate,
-    SandboxMath,
-  )
+  // A script that throws after a schema problem is reported by the problem:
+  // that is the cause, the script's error only its consequence.
+  const report = () => new Error(`schema violations in ${scriptPath}:\n${violations.join('\n')}`)
+  let result
+  try {
+    result = await run(
+      agentGlobal,
+      parallel,
+      pipeline,
+      (title) => phases.push(title),
+      (msg) => logs.push(msg),
+      args,
+      budgetGlobal,
+      workflowGlobal,
+      SandboxDate,
+      SandboxMath,
+    )
+  } catch (err) {
+    if (violations.length > 0) throw report()
+    throw err
+  }
+  if (violations.length > 0) throw report()
   return { result, calls, phases, logs }
 }

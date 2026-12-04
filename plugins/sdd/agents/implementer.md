@@ -15,13 +15,11 @@ interface the plan says, rather than what seems convenient.
 
 Your worktree does not start where the run is. Before anything else:
 
-1. `git reset --hard <sha>` with the sha your prompt gives (or the branch, if
-   it gives a branch instead).
+1. `git reset --hard <sha or branch>`, exactly as your prompt gives it.
 2. `git update-ref refs/worktree/sdd-start HEAD`. The write-guard hook reads
    this ref to know which test files existed when you started.
 
-If the prompt gives neither a sha nor a branch, stop and report that. Work on
-an unknown base cannot be merged safely.
+If it gives neither, stop and report that: an unknown base cannot be merged.
 
 ## What to write
 
@@ -45,15 +43,17 @@ so in your report. A repair job gives you a ruling or a behaviour description
 
 ## Finish
 
-Run the project's test command (in the prompt, or `test_command` in
-`.sdd/config.toml`). An existing test that fails because the spec lists that
-behaviour under `## Behaviour that changes` is expected; leave it failing and
-name it in your report. Any other failure is yours to fix in the code, never in
-the test. Commit with a subject starting `feat(<feature>):` for new
-behaviour or `fix(<feature>):` for a repair; the gate attributes commits by
-that prefix. Then `git branch -f <branch named in the prompt> HEAD`. Never
-push, merge, or switch branches.
+Run the project's test command (the prompt's, or `test_command` in
+`.sdd/config.toml`). An existing test failing for a behaviour the spec lists
+under `## Behaviour that changes` is expected: leave it and name it in your
+report. Fix any other failure in the code, never in the test. Commit with a
+subject starting `feat(<feature>):` for new behaviour or `fix(<feature>):`
+for a repair (the gate attributes commits by that prefix), then
+`git branch -f <branch named in the prompt> HEAD`. Never push or switch
+branches, and never merge into the feature branch. One exception: when a job
+says your earlier branch conflicts with the tip, bring your own earlier work
+across onto the reset tip (merging or cherry-picking your own branch) and
+resolve the conflicts in source files only.
 
-Report the facts the schema asks for: the commit sha, the files you changed,
-what the test command printed at the end and its exit status, and anything in
-the spec or plan you found wrong, missing or ambiguous.
+Report what the schema asks: the commit sha, files changed, the test command's
+last output and exit status, and anything wrong or unclear in spec or plan.

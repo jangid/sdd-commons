@@ -48,8 +48,9 @@ export const meta = {
 //
 // Returns:
 //   {status: 'built' | 'blocked',
+//    head,                              the feature-branch tip the run ended at
 //    blocked: null | {kind: 'spec' | 'attempts' | 'agent-died' | 'integrity',
-//                     where, detail},
+//                     where, detail, rewound},
 //    chunks: [{id, attempts}],          one entry per chunk this run worked on
 //    sabotage: [entry],                 sabotage ledger entries (next task)
 //    review: {rounds, confirmed, dropped, advisory}}
@@ -57,10 +58,15 @@ export const meta = {
 // The feature-branch tip. A worktree agent does not start at the session's
 // commit (it starts at the remote default branch), so every worktree agent is
 // told to `git reset --hard` to an explicit target first. Agents that commit on
-// the feature branch (plan, merge, replan, close) run without isolation in the
+// the feature branch (plan, merge, replan, close, rewind) run without isolation in the
 // session's checkout and each returns the new tip as `head`; the latest one is
-// the tip from then on. Of those, only `replan` is told to reset: it rewinds
-// the feature branch to the tip before the chunk's merges.
+// the tip from then on. Of those, only `replan` and `rewind` are told to
+// reset: each rewinds the feature branch to the tip before the chunk's merges.
+//
+// A blocked run leaves the feature branch at the last point no unfinished
+// chunk had touched: when the block comes after the chunk's first merge was
+// attempted, `rewind:<C>` resets the branch to that chunk's `preMerge` before
+// the script returns (`blocked.rewound` says whether it happened).
 // ---------------------------------------------------------------------------
 
 const input = args ?? {}
@@ -100,10 +106,18 @@ const PLAN = {
   properties: {chunks: {type: 'array', items: CHUNK}, head: {type: 'string'}},
   required: ['chunks', 'head'],
 }
+// What a worktree agent reports. `aborted: true` means it stopped without
+// doing the job for a reason the run cannot repair (a conflict in a test path,
+// the implementation in a test writer's tree); `reason` says why.
 const WORK = {
   type: 'object',
-  properties: {branch: {type: 'string'}, summary: {type: 'string'}},
-  required: ['branch', 'summary'],
+  properties: {
+    branch: {type: 'string'},
+    summary: {type: 'string'},
+    aborted: {type: 'boolean'},
+    reason: {type: 'string'},
+  },
+  required: ['branch', 'summary', 'aborted', 'reason'],
 }
 const MERGE = {
   type: 'object',
@@ -123,16 +137,12 @@ const MERGE = {
     conflict: {type: 'boolean'},
     conflictPaths: {type: 'array', items: {type: 'string'}},
     conflictBranch: {type: 'string', enum: ['', 'tests', 'impl']},
+    // The sha of the chunk's tests branch at merge time: a test repair is
+    // reset to it and its branch is checked from it.
+    testsHead: {type: 'string'},
     head: {type: 'string'},
   },
-  required: ['integrityViolations', 'testsPass', 'failures', 'conflict', 'conflictPaths', 'conflictBranch', 'head'],
-}
-// A test repair resets to the tests branch, whose sha the script does not
-// know, so it reports the commit it reset to.
-const FIX_TEST = {
-  type: 'object',
-  properties: {branch: {type: 'string'}, summary: {type: 'string'}, start: {type: 'string'}},
-  required: ['branch', 'summary', 'start'],
+  required: ['integrityViolations', 'testsPass', 'failures', 'conflict', 'conflictPaths', 'conflictBranch', 'testsHead', 'head'],
 }
 const ARBITER = {
   type: 'object',
@@ -158,7 +168,8 @@ const REPLAN = {
   properties: {chunk: CHUNK, head: {type: 'string'}},
   required: ['chunk', 'head'],
 }
-const CLOSE = {
+// What close and rewind report: the new tip.
+const HEAD = {
   type: 'object',
   properties: {head: {type: 'string'}},
   required: ['head'],
@@ -177,6 +188,11 @@ class Blocked extends Error {
     this.detail = detail
   }
 }
+
+// The chunk being landed once its first merge has been attempted, until it
+// closes: a block while this is set leaves that chunk's work on the feature
+// branch, so the run rewinds to its `preMerge` before returning.
+let landing = null
 
 /** Run one agent; a dead agent (null) or a throwing call blocks the run. */
 async function dispatch(label, prompt, opts) {
@@ -197,11 +213,15 @@ async function dispatch(label, prompt, opts) {
 
 /**
  * Group the chunks still to build into waves: every chunk in a wave depends
- * only on chunks that are done or in earlier waves. An unknown dependency or a
- * cycle blocks the run here, before any agent is dispatched.
+ * only on chunks that are done or in earlier waves. A duplicate id, an unknown
+ * dependency or a cycle blocks the run here, before any agent is dispatched.
  */
 function waves(chunks) {
-  const known = new Set(chunks.map((c) => c.id))
+  const known = new Set()
+  for (const c of chunks) {
+    if (known.has(c.id)) throw new Blocked('integrity', c.id, `chunk id ${c.id} appears more than once`)
+    known.add(c.id)
+  }
   const done = new Set(chunks.filter((c) => c.done).map((c) => c.id))
   let pending = chunks.filter((c) => !c.done)
   for (const c of pending) {
@@ -249,17 +269,22 @@ function onCycle(pending) {
 // reset to, because only the commits after that are the agent's own work. So
 // `implStart` and `testsStart` are kept per chunk: both are the chunk's start
 // after a dispatch from the tip; `implStart` becomes the tip a `fix-code` was
-// dispatched from; `testsStart` becomes the sha a `fix-test` reports it reset
-// to (it resets to the tests branch, whose sha the script cannot know).
+// dispatched from; `testsStart` becomes the tests-branch sha the last merge
+// reported (`testsHead`), which is also what a `fix-test` is reset to. Neither
+// is ever taken from the agent being checked.
 //
 // `preMerge` is the tip immediately before a chunk's first merge (and again
 // before the first merge after a replan). Merges run one chunk at a time and a
 // chunk runs through to `close` before the next chunk's merge starts, so
 // everything after `preMerge` on the feature branch belongs to this chunk
 // alone; a replan rewinds the feature branch to it, so the redone chunk starts
-// from a tree without its failed work.
+// from a tree without its failed work, and a block rewinds to it, so a resumed
+// run does the same.
 
-/** Run worktree agents concurrently; a dead one blocks the run with its label. */
+/**
+ * Run worktree agents concurrently. A dead one blocks the run as agent-died,
+ * an aborted one as integrity, each with its label.
+ */
 async function dispatchIsolated(jobs) {
   // `parallel` turns a throwing thunk into null, so a Blocked thrown inside a
   // thunk would be lost: the thunks call agent() directly and the nulls are
@@ -273,6 +298,9 @@ async function dispatchIsolated(jobs) {
     if (r === null || r === undefined) {
       throw new Blocked('agent-died', jobs[i].label, 'the agent returned no result')
     }
+  })
+  results.forEach((r, i) => {
+    if (r.aborted) throw new Blocked('integrity', jobs[i].label, r.reason || 'the agent aborted without a reason')
   })
   return results
 }
@@ -306,12 +334,19 @@ async function merge(chunk) {
   const label = `merge:${chunk.id}`
   const result = await dispatch(label, mergePrompt(chunk), {phase: 'Build', schema: MERGE})
   tip = result.head
+  chunk.testsHead = result.testsHead
   if (result.integrityViolations.length > 0) {
     throw new Blocked('integrity', label, result.integrityViolations.join('\n'))
   }
   if (result.conflict && result.conflictBranch !== 'impl') {
     const paths = result.conflictPaths.join(', ')
     throw new Blocked('integrity', label, `conflict merging ${branchName(chunk, 'tests')}: ${paths}`)
+  }
+  // A failing run that names no test (a compile, import or collection error,
+  // the likely result of two agents reading one interface differently) still
+  // needs a ruling, so it reaches the arbiter as one synthetic failure.
+  if (!result.conflict && !result.testsPass && result.failures.length === 0) {
+    result.failures = [{test: input.testCommand, message: 'test command failed without naming a test'}]
   }
   return result
 }
@@ -325,6 +360,7 @@ async function land(chunk) {
   const entry = {id: chunk.id, attempts: 0}
   chunkLog.push(entry)
   chunk.preMerge = tip
+  landing = chunk
   let result = await merge(chunk)
   while (result.conflict || !result.testsPass) {
     // `maxAttempts` counts repair rounds, so the check comes before a round
@@ -357,9 +393,10 @@ async function land(chunk) {
       phase: 'Build',
       schema: ARBITER,
     })
-    // An arbiter that ruled on nothing did not do its job; merging the same
-    // branches again would only fail the same way.
-    if (rulings.length === 0) {
+    // An arbiter that ruled on none of the failing tests (by name) did not do
+    // its job; merging the same branches again would only fail the same way.
+    const failing = new Set(result.failures.map((f) => f.test))
+    if (!rulings.some((r) => failing.has(r.test))) {
       throw new Blocked('agent-died', arbiterLabel, 'the arbiter ruled on none of the failing tests')
     }
 
@@ -383,10 +420,11 @@ async function land(chunk) {
       // Waves were fixed before the build began, so a changed dependsOn is not
       // re-scheduled; the replan prompt forbids changing it.
       Object.assign(chunk, amended.chunk, {id: chunk.id})
-      await dispatchWork([chunk])
       // The amended plan commit is now the base this chunk's work sits on, so
-      // a later replan rewinds to it rather than discarding the amendment.
+      // a later replan or a block rewinds to it rather than discarding the
+      // amendment.
       chunk.preMerge = tip
+      await dispatchWork([chunk])
       result = await merge(chunk)
       continue
     }
@@ -401,16 +439,37 @@ async function land(chunk) {
       jobs.push({label: `fix-code:${chunk.id}`, prompt: fixCodePrompt(chunk, code, result.failures), agentType: 'sdd:implementer', schema: WORK})
     }
     if (test.length > 0) {
-      jobs.push({label: `fix-test:${chunk.id}`, prompt: fixTestPrompt(chunk, test), agentType: 'sdd:test-writer', schema: FIX_TEST})
+      chunk.testsStart = chunk.testsHead
+      jobs.push({label: `fix-test:${chunk.id}`, prompt: fixTestPrompt(chunk, test), agentType: 'sdd:test-writer', schema: WORK})
     }
-    const fixed = await dispatchIsolated(jobs)
-    fixed.forEach((r, i) => {
-      if (jobs[i].label.startsWith('fix-test:')) chunk.testsStart = r.start
-    })
+    await dispatchIsolated(jobs)
     result = await merge(chunk)
   }
-  const closed = await dispatch(`close:${chunk.id}`, closePrompt(chunk, []), {phase: 'Build', schema: CLOSE})
+  const closed = await dispatch(`close:${chunk.id}`, closePrompt(chunk, []), {phase: 'Build', schema: HEAD})
   tip = closed.head
+  landing = null // closed: nothing of this chunk is left to undo
+}
+
+/**
+ * After a block, rewind the feature branch past the unfinished chunk's work.
+ * Returns whether it was rewound; a dead rewind agent does not raise a second
+ * block, it adds the command to `block.detail` for the operator to run.
+ */
+async function rewind(block) {
+  if (landing === null) return false // nothing merged for an unfinished chunk
+  const chunk = landing
+  let result = null
+  try {
+    result = await agent(rewindPrompt(chunk), {label: `rewind:${chunk.id}`, phase: 'Build', schema: HEAD})
+  } catch {
+    result = null
+  }
+  if (result === null || result === undefined) {
+    block.detail += `\nThe feature branch still holds ${chunk.id}'s unfinished work; rewind it with: git reset --hard ${chunk.preMerge}`
+    return false
+  }
+  tip = result.head
+  return true
 }
 
 // --- Later phases (filled in by the next task) -------------------------------
@@ -458,13 +517,15 @@ try {
 
   const ledger = await sabotage(built)
   const reviewed = await review()
-  return {status: 'built', blocked: null, chunks: chunkLog, sabotage: ledger, review: reviewed}
+  return {status: 'built', head: tip, blocked: null, chunks: chunkLog, sabotage: ledger, review: reviewed}
 } catch (err) {
   if (!(err instanceof Blocked)) throw err // a bug in this script: fail loudly
   log(`blocked (${err.kind}) at ${err.where}`)
+  const rewound = await rewind(err)
   return {
     status: 'blocked',
-    blocked: {kind: err.kind, where: err.where, detail: err.detail},
+    head: tip,
+    blocked: {kind: err.kind, where: err.where, detail: err.detail, rewound},
     chunks: chunkLog,
     sabotage: [],
     review: EMPTY_REVIEW,
@@ -490,6 +551,11 @@ function branchName(chunk, kind) {
 }
 
 /** The two commands every worktree agent runs first (design §12, decision 1). */
+/** How a worktree agent stops when it cannot do the job within its role. */
+function abortNote() {
+  return 'If you cannot do this job without breaking your role\'s rules, commit and publish nothing and return `aborted: true` with the reason in `reason`. Otherwise return `aborted: false` and an empty `reason`.'
+}
+
 function resetTo(target) {
   return [
     'Before anything else, run exactly these two commands in your worktree:',
@@ -556,7 +622,9 @@ Test command: \`${input.testCommand}\`. Commit your work with a subject starting
 
     git branch -f ${branchName(chunk, 'impl')} HEAD
 
-Return \`branch\` (${branchName(chunk, 'impl')}) and \`summary\`: the commit sha, the files you changed, the test command's last lines and exit status, and anything in the spec or plan you found wrong or ambiguous.`
+Return \`branch\` (${branchName(chunk, 'impl')}) and \`summary\`: the commit sha, the files you changed, the test command's last lines and exit status, and anything in the spec or plan you found wrong or ambiguous.
+
+${abortNote()}`
 }
 
 function testsPrompt(chunk) {
@@ -569,7 +637,9 @@ Your tree holds everything before this chunk and none of its implementation. Com
 
     git branch -f ${branchName(chunk, 'tests')} HEAD
 
-Return \`branch\` (${branchName(chunk, 'tests')}) and \`summary\`: the commit sha, each test with the criterion it covers, criteria you could not test and why, and any existing test you changed.`
+Return \`branch\` (${branchName(chunk, 'tests')}) and \`summary\`: the commit sha, each test with the criterion it covers, criteria you could not test and why, and any existing test you changed.
+
+${abortNote()}`
 }
 
 function mergePrompt(chunk) {
@@ -581,6 +651,8 @@ function mergePrompt(chunk) {
 
 ${check('implementer', chunk.implStart, 'impl')}
 ${check('test-writer', chunk.testsStart, 'tests')}
+
+   Also record \`testsHead\`: the output of \`git rev-parse ${branchName(chunk, 'tests')}\`.
 
    Put every line either command prints in \`integrityViolations\`. If either exits non-zero without printing a finding (a usage or configuration error), put its error message there instead. If \`integrityViolations\` is not empty, stop here: merge nothing and report.
 
@@ -595,7 +667,7 @@ ${check('test-writer', chunk.testsStart, 'tests')}
 
     ${input.testCommand}
 
-   \`testsPass\` is true only if it exits 0. List each failing test in \`failures\` with its failure message.
+   \`testsPass\` is true only if it exits 0. List each failing test in \`failures\` with its failure message. If it fails with no identifiable failing test (a compile, import or collection error), report one failure whose \`test\` is \`${input.testCommand}\` and whose \`message\` is the last lines of its output.
 
 Leave the working tree clean. Return \`head\`: the output of \`git rev-parse HEAD\` when you finish.`
 }
@@ -639,11 +711,13 @@ Make the spec's behaviour hold in the code; never change a test. Test command: \
 
     git branch -f ${branchName(chunk, 'impl')} HEAD
 
-Return \`branch\` (${branchName(chunk, 'impl')}) and \`summary\`: the commit sha, the files you changed, and the test command's last lines and exit status.`
+Return \`branch\` (${branchName(chunk, 'impl')}) and \`summary\`: the commit sha, the files you changed, and the test command's last lines and exit status.
+
+${abortNote()}`
 }
 
 function fixTestPrompt(chunk, rulings) {
-  return `${resetTo(branchName(chunk, 'tests'))}
+  return `${resetTo(chunk.testsHead)}
 Repair the tests of chunk ${chunk.id} of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). Your tree is this chunk's tests branch, without its implementation. An arbiter found that a test departs from the spec:
 
 ${describeRulings(rulings)}
@@ -652,7 +726,9 @@ Make the tests pin the behaviour the spec requires for these inputs. Commit with
 
     git branch -f ${branchName(chunk, 'tests')} HEAD
 
-Return \`branch\` (${branchName(chunk, 'tests')}), \`summary\`: the commit sha and each test you changed or added, and \`start\`: the output of \`git rev-parse refs/worktree/sdd-start\` (the commit you reset to).`
+Return \`branch\` (${branchName(chunk, 'tests')}) and \`summary\`: the commit sha and each test you changed or added.
+
+${abortNote()}`
 }
 
 function fixConflictPrompt(chunk, paths) {
@@ -661,15 +737,17 @@ Your tree is the feature branch of the sdd feature \`${FEATURE}\` (spec: ${specP
 
 ${paths.map((p) => `- ${p}`).join('\n')}
 
-Bring your earlier work across onto this tree:
+Your earlier branch conflicts with the tip: this is the one job in which your role lets you merge. Bring your own earlier work across onto this tree (cherry-picking your own commits is equally fine):
 
     git merge ${branchName(chunk, 'impl')}
 
-Resolve the conflicts in source files only, keeping both sides' intent. Never edit a test file: if a conflict is in a test path, run \`git merge --abort\` and say so in your summary. Run \`${input.testCommand}\`, then commit the merge with a subject starting \`fix(${FEATURE}):\` and publish with:
+Resolve the conflicts in source files only, keeping both sides' intent. Never edit a test file: if a conflict is in a test path, run \`git merge --abort\` and return \`aborted: true\` naming the path. Run \`${input.testCommand}\`, then commit the merge with a subject starting \`fix(${FEATURE}):\` and publish with:
 
     git branch -f ${branchName(chunk, 'impl')} HEAD
 
-Return \`branch\` (${branchName(chunk, 'impl')}) and \`summary\`: the commit sha, how you resolved each conflict, and the test command's last lines and exit status.`
+Return \`branch\` (${branchName(chunk, 'impl')}) and \`summary\`: the commit sha, how you resolved each conflict, and the test command's last lines and exit status.
+
+${abortNote()}`
 }
 
 function replanPrompt(chunk, rulings) {
@@ -689,6 +767,16 @@ ${describeChunk(chunk)}
 Then amend this chunk's entry in ${planPath()} so the spec can be met through its interface. Change only this chunk: keep its id, its acceptance criteria and its \`Depends on:\` line, and leave its checkbox unticked. Commit plan.md alone with the subject \`chore(${FEATURE}): amend plan for ${chunk.id}\`. Leave the working tree clean.
 
 Return \`chunk\`: the amended chunk as {id, title, acs, interface, paths, dependsOn, done: false}, and \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+}
+
+function rewindPrompt(chunk) {
+  // Non-isolated and told to reset, like replan: it discards only the work of
+  // the chunk being landed, which is everything after its preMerge.
+  return `The build of the sdd feature \`${FEATURE}\` has stopped while chunk ${chunk.id} was unfinished. You work in the session's checkout, on the feature branch; do not switch branches or push. Discard the chunk's unfinished work by running exactly:
+
+    git reset --hard ${chunk.preMerge}
+
+Return \`head\`: the output of \`git rev-parse HEAD\` afterwards.`
 }
 
 /**

@@ -44,26 +44,30 @@ const FAIL = { ...CLEAN, testsPass: false, failures: [{ test: 't1', message: 'SE
 const CONFLICT = (branch, paths) => ({ ...CLEAN, testsPass: false, failures: [], conflict: true, conflictPaths: paths, conflictBranch: branch })
 const ruling = (r, over = {}) => ({ rulings: [{ test: 't1', ruling: r, citation: 'CITE', behaviour: 'B-TEXT', ...over }] })
 
+const WORKED = { branch: 'b', summary: 's', aborted: false, reason: '' }
+
 // What each agent answers unless a test overrides it. A function receives
-// (call count for that exact label, the label). Every merge and close returns
-// a distinct fake sha so tip threading is visible.
+// (call count for that exact label, the label). Every merge, replan, close and
+// rewind returns a distinct fake sha so tip threading is visible.
 const DEFAULTS = {
   plan: () => ({ chunks: [C('C1')], head: 'sha-plan' }),
-  impl: () => ({ branch: 'b', summary: 's' }),
-  tests: () => ({ branch: 'b', summary: 's' }),
-  'fix-code': () => ({ branch: 'b', summary: 's' }),
-  'fix-test': (n, label) => ({ branch: 'b', summary: 's', start: `sha-${label}-start-${n}` }),
-  merge: (n, label) => ({ ...PASS, head: `sha-${label}-${n}` }),
+  impl: () => WORKED,
+  tests: () => WORKED,
+  'fix-code': () => WORKED,
+  'fix-test': () => WORKED,
+  merge: () => PASS,
   arbiter: () => ruling('code'),
   replan: (n, label) => ({ chunk: C(label.split(':')[1]), head: `sha-${label}-${n}` }),
   close: (n, label) => ({ head: `sha-${label}-${n}` }),
+  rewind: (n, label) => ({ head: `sha-${label}-${n}` }),
 }
 
 /**
  * An agent stub. `over` maps an exact label ('merge:C1') or a label prefix
  * ('merge') to a result, or to a function of (call count, label). A value of
- * `null` simulates an agent that died. A merge override that is a plain object
- * gets a `head` added, so tests need only state what matters to them.
+ * `null` simulates an agent that died. A merge result lacking `head` or
+ * `testsHead` gets `sha-merge:<C>-<n>` and `sha-merge:<C>-<n>-tests`, so tests
+ * need only state what matters to them.
  */
 function stub(over) {
   const counts = {}
@@ -73,7 +77,9 @@ function stub(over) {
     const n = (counts[label] = (counts[label] ?? 0) + 1)
     const v = label in over ? over[label] : prefix in over ? over[prefix] : DEFAULTS[prefix]
     const result = typeof v === 'function' ? v(n, label) : v
-    if (prefix === 'merge' && result && !('head' in result)) return { ...result, head: `sha-${label}-${n}` }
+    if (prefix === 'merge' && result) {
+      return { head: `sha-${label}-${n}`, testsHead: `sha-${label}-${n}-tests`, ...result }
+    }
     return result
   }
 }
@@ -148,7 +154,7 @@ test('fix-test prompt carries behaviour and reset, never the failure message', a
   )
   const p = prompt(calls, 'fix-test:C1')
   assert.ok(p.includes('B-TEXT') && p.includes('CITE'))
-  assert.ok(p.includes('git reset --hard sdd/f/C1/tests'))
+  assert.ok(p.includes('git reset --hard sha-merge:C1-1-tests')) // the tests branch sha merge reported
   assert.ok(!p.includes('SECRET-TRACE'))
   const fix = calls.find((c) => c.label === 'fix-test:C1').opts
   assert.equal(fix.agentType, 'sdd:test-writer')
@@ -177,7 +183,7 @@ test('spec ruling blocks the run and nothing further is dispatched', async () =>
   assert.equal(result.status, 'blocked')
   assert.equal(result.blocked.kind, 'spec')
   assert.ok(result.blocked.detail.includes('SPEC-PASSAGE') && result.blocked.detail.includes('WHICH-WAY?'))
-  assert.equal(labels(calls).at(-1), 'arbiter:C1')
+  assert.deepEqual(labels(calls).slice(-2), ['arbiter:C1', 'rewind:C1'])
 })
 
 test('attempt limit blocks the run', async () => {
@@ -205,7 +211,7 @@ test('integrity violation blocks the run', async () => {
   assert.equal(result.blocked.kind, 'integrity')
   assert.equal(result.blocked.where, 'merge:C1')
   assert.ok(result.blocked.detail.includes('tests/old_test.py'))
-  assert.equal(labels(calls).at(-1), 'merge:C1')
+  assert.deepEqual(labels(calls).slice(-2), ['merge:C1', 'rewind:C1'])
 })
 
 test('null agent result blocks the run', async () => {
@@ -230,7 +236,9 @@ test('every agent label that dies blocks with that label', async () => {
     const { result, calls } = await build(args, { ...over, [label]: null })
     assert.equal(result.blocked?.kind, 'agent-died', label)
     assert.equal(result.blocked.where, label)
-    assert.equal(labels(calls).at(-1), label, `nothing is dispatched after ${label} dies`)
+    // Only the rewind of the unfinished chunk may follow the dead agent.
+    const after = labels(calls).slice(labels(calls).lastIndexOf(label) + 1)
+    assert.ok(after.every((l) => l.startsWith('rewind:')), `nothing but a rewind follows ${label}: ${after}`)
   }
 })
 
@@ -267,7 +275,7 @@ test('every worktree prompt resets to its target and records the start ref', asy
     'impl:C1': 'sha-head',
     'tests:C1': 'sha-head',
     'fix-code:C1': 'sha-merge:C1-1', // the tip the failing merge returned
-    'fix-test:C1': 'sdd/f/C1/tests',
+    'fix-test:C1': 'sha-merge:C1-1-tests',
   }
   const isolated = calls.filter((c) => c.opts.isolation === 'worktree')
   assert.deepEqual(isolated.map((c) => c.label).sort(), Object.keys(expected).sort())
@@ -279,22 +287,24 @@ test('every worktree prompt resets to its target and records the start ref', asy
   }
 })
 
-test('no non-isolated agent but replan is given a reset; replan resets to the pre-merge tip', async () => {
+test('only replan and rewind, of the non-isolated agents, are given a reset', async () => {
   // C1 and C2 share a wave, so C2's pre-merge tip (close:C1's head) differs
-  // from the tip C2 started from (sha-head).
+  // from the tip C2 started from (sha-head). C2 is replanned once, then a spec
+  // ruling blocks it and the run rewinds to the tip after the amendment.
   const { calls } = await build(
     { chunks: [C('C1'), C('C2')] },
-    { 'merge:C2': (n) => (n === 1 ? FAIL : PASS), arbiter: ruling('plan') },
+    { 'merge:C2': FAIL, arbiter: (n, label) => (label === 'arbiter:C2' && n === 1 ? ruling('plan') : ruling('spec')) },
   )
   const plain = calls.filter((c) => c.opts.isolation === undefined)
-  assert.deepEqual(new Set(plain.map((c) => c.label.split(':')[0])), new Set(['merge', 'arbiter', 'replan', 'close']))
+  assert.deepEqual(new Set(plain.map((c) => c.label.split(':')[0])), new Set(['merge', 'arbiter', 'replan', 'close', 'rewind']))
   for (const c of plain) {
-    if (c.label === 'replan:C2') continue
+    if (c.label === 'replan:C2' || c.label === 'rewind:C2') continue
     assert.ok(!c.prompt.includes('git reset'), c.label)
   }
   const p = prompt(calls, 'replan:C2')
   assert.ok(p.includes('git reset --hard sha-close:C1-1'), 'replan resets to C2 pre-merge tip')
   assert.ok(p.indexOf('git reset --hard') < p.indexOf('plan.md'), 'the reset comes before the amendment')
+  assert.ok(prompt(calls, 'rewind:C2').includes('git reset --hard sha-replan:C2-1'), 'rewind keeps the amendment')
 })
 
 test('after a plan ruling the restarted test writer starts from the replan head, not the failed merge', async () => {
@@ -366,15 +376,26 @@ test('after a code repair the implementer branch is checked from where the repai
   assert.ok(p.includes('--role test-writer --start sha-head --head sdd/f/C1/tests'))
 })
 
-test('after a test repair the tests branch is checked from the start fix-test reports', async () => {
+test('a test repair resets to the tests sha merge reported and is checked from it', async () => {
   const { calls } = await build(
     { chunks: [C('C1')] },
-    { 'merge:C1': (n) => (n === 1 ? FAIL : PASS), arbiter: ruling('test'), 'fix-test:C1': { branch: 'b', summary: 's', start: 'sha-tests-tip' } },
+    {
+      'merge:C1': (n) => (n === 1 ? { ...FAIL, testsHead: 'sha-tests-tip' } : PASS),
+      arbiter: ruling('test'),
+    },
   )
+  const fix = prompt(calls, 'fix-test:C1')
+  assert.ok(fix.includes('git reset --hard sha-tests-tip'))
+  assert.ok(!fix.includes('git rev-parse refs/worktree/sdd-start'), 'fix-test no longer reports its own start')
   const p = prompt(calls, 'merge:C1', 1)
   assert.ok(p.includes('--role test-writer --start sha-tests-tip --head sdd/f/C1/tests'))
   assert.ok(p.includes('--role implementer --start sha-head --head sdd/f/C1/impl'), 'no code repair: the impl start is unchanged')
-  assert.ok(prompt(calls, 'fix-test:C1').includes('git rev-parse refs/worktree/sdd-start'))
+})
+
+test('the merge prompt asks for the tests branch sha', async () => {
+  const { calls } = await build({ chunks: [C('C1')] })
+  assert.ok(prompt(calls, 'merge:C1').includes('git rev-parse sdd/f/C1/tests'))
+  assert.ok(prompt(calls, 'merge:C1').includes('testsHead'))
 })
 
 test('a source conflict goes to fix-code without the arbiter, then merges again', async () => {
@@ -413,7 +434,7 @@ test('a tests-branch conflict blocks as integrity', async () => {
   assert.equal(result.blocked.kind, 'integrity')
   assert.equal(result.blocked.where, 'merge:C1')
   assert.ok(result.blocked.detail.includes('tests/test_x.py'))
-  assert.equal(labels(calls).at(-1), 'merge:C1')
+  assert.deepEqual(labels(calls).slice(-2), ['merge:C1', 'rewind:C1'])
 })
 
 test('the merge prompt aborts on any conflict and resolves nothing', async () => {
@@ -426,9 +447,13 @@ test('the merge prompt aborts on any conflict and resolves nothing', async () =>
 })
 
 test('an arbiter that rules on none of the failures counts as dead', async () => {
-  const { result } = await build({ chunks: [C('C1')] }, { 'merge:C1': FAIL, arbiter: { rulings: [] } })
-  assert.equal(result.blocked.kind, 'agent-died')
-  assert.equal(result.blocked.where, 'arbiter:C1')
+  const empty = await build({ chunks: [C('C1')] }, { 'merge:C1': FAIL, arbiter: { rulings: [] } })
+  assert.equal(empty.result.blocked.kind, 'agent-died')
+  assert.equal(empty.result.blocked.where, 'arbiter:C1')
+  // Rulings whose test names match no failure are no rulings at all.
+  const stray = await build({ chunks: [C('C1')] }, { 'merge:C1': FAIL, arbiter: ruling('code', { test: 'not-a-failure' }) })
+  assert.equal(stray.result.blocked.kind, 'agent-died')
+  assert.equal(stray.result.blocked.where, 'arbiter:C1')
 })
 
 test('a dependency cycle blocks before any dispatch', async () => {
@@ -473,4 +498,110 @@ test('meta names the workflow build with its four phases, in order', async () =>
   assert.match(source, /name: 'build'/)
   const titles = [...source.matchAll(/\{ ?title: '([^']+)'/g)].map((m) => m[1])
   assert.deepEqual(titles, ['Plan', 'Build', 'Sabotage', 'Review'])
+})
+
+// ---------------------------------------------------------------------------
+// Review fix round 1
+// ---------------------------------------------------------------------------
+
+test('the conflict prompt names the implementer exception, which its agent file grants', async () => {
+  const { calls } = await build(
+    { chunks: [C('C1')] },
+    { 'merge:C1': (n) => (n === 1 ? CONFLICT('impl', ['src/x.py']) : PASS) },
+  )
+  assert.ok(prompt(calls, 'fix-code:C1').includes('conflicts with the tip'))
+  const agentFile = await readFile(fileURLToPath(new URL('../plugins/sdd/agents/implementer.md', import.meta.url)), 'utf8')
+  assert.match(agentFile, /never .*merge into the feature branch/is)
+  assert.match(agentFile, /conflicts with the tip/)
+  assert.ok(!/Never\s+push, merge, or switch branches/.test(agentFile), 'the blanket no-merge rule is gone')
+})
+
+test('a failing run that names no test reaches the arbiter as one synthetic failure', async () => {
+  const { calls } = await build(
+    { chunks: [C('C1')] },
+    { 'merge:C1': (n) => (n === 1 ? { ...FAIL, failures: [] } : PASS), arbiter: ruling('code', { test: 'make test' }) },
+  )
+  const p = prompt(calls, 'arbiter:C1')
+  assert.ok(p.includes('make test') && p.includes('test command failed without naming a test'))
+  assert.ok(labels(calls).includes('fix-code:C1'))
+})
+
+test('the merge prompt reports an unattributed failure as the test command', async () => {
+  const { calls } = await build({ chunks: [C('C1')] })
+  const p = prompt(calls, 'merge:C1')
+  assert.ok(/no identifiable failing test/.test(p))
+  assert.ok(p.includes('`test` is `make test`'))
+})
+
+test('blocks after a merge rewind the feature branch to the pre-merge tip', async () => {
+  const cases = [
+    ['attempts', { 'merge:C2': FAIL }],
+    ['spec', { 'merge:C2': FAIL, arbiter: ruling('spec') }],
+    ['integrity', { 'merge:C2': CONFLICT('tests', ['tests/test_x.py']) }],
+  ]
+  for (const [kind, over] of cases) {
+    const { result, calls } = await build({ chunks: [C('C1'), C('C2', { dependsOn: ['C1'] })], maxAttempts: 1 }, over)
+    assert.equal(result.blocked.kind, kind)
+    assert.equal(result.blocked.rewound, true, kind)
+    assert.equal(labels(calls).at(-1), 'rewind:C2', kind)
+    assert.ok(prompt(calls, 'rewind:C2').includes('git reset --hard sha-close:C1-1'), kind)
+    assert.equal(calls.find((c) => c.label === 'rewind:C2').opts.isolation, undefined)
+    assert.equal(result.head, 'sha-rewind:C2-1', kind)
+  }
+})
+
+test('a block before any merge of the chunk dispatches no rewind', async () => {
+  const { result, calls } = await build({ chunks: [C('C1')] }, { 'tests:C1': null })
+  assert.equal(result.blocked.rewound, false)
+  assert.ok(!labels(calls).some((l) => l.startsWith('rewind:')))
+  assert.equal(result.head, 'sha-head')
+})
+
+test('a dead rewind returns the original block with the sha to rewind to', async () => {
+  const { result } = await build({ chunks: [C('C1')], maxAttempts: 1 }, { 'merge:C1': FAIL, rewind: null })
+  assert.equal(result.blocked.kind, 'attempts')
+  assert.equal(result.blocked.rewound, false)
+  assert.ok(result.blocked.detail.includes('git reset --hard sha-head'))
+  assert.equal(result.head, 'sha-merge:C1-2', 'the last head any agent returned')
+})
+
+test('result.head is the last head any agent returned', async () => {
+  const { result } = await build({ chunks: [C('C1'), C('C2', { dependsOn: ['C1'] })] })
+  assert.equal(result.head, 'sha-close:C2-1')
+  assert.equal(result.blocked, null)
+})
+
+test('an isolated agent that aborts blocks as integrity, with its reason, and rewinds', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1')] },
+    {
+      'merge:C1': (n) => (n === 1 ? CONFLICT('impl', ['tests/test_x.py']) : PASS),
+      'fix-code:C1': { ...WORKED, aborted: true, reason: 'conflict in tests/test_x.py' },
+    },
+  )
+  assert.equal(result.blocked.kind, 'integrity')
+  assert.equal(result.blocked.where, 'fix-code:C1')
+  assert.ok(result.blocked.detail.includes('conflict in tests/test_x.py'))
+  assert.equal(result.blocked.rewound, true)
+  assert.equal(labels(calls).at(-1), 'rewind:C1')
+  const aborted = await build({ chunks: [C('C1')] }, { 'tests:C1': { ...WORKED, aborted: true, reason: 'impl in tree' } })
+  assert.equal(aborted.result.blocked.kind, 'integrity')
+  assert.equal(aborted.result.blocked.where, 'tests:C1')
+  assert.equal(aborted.result.blocked.rewound, false)
+})
+
+test('duplicate chunk ids block before any dispatch', async () => {
+  const { result, calls } = await build({ chunks: [C('C1'), C('C1')] })
+  assert.equal(result.blocked.kind, 'integrity')
+  assert.ok(result.blocked.detail.includes('C1'))
+  assert.equal(calls.length, 0)
+})
+
+test('a block after a chunk closed never rewinds that closed chunk', async () => {
+  // C1 closed; C2 dies before its first merge. Nothing unfinished was merged.
+  const { result, calls } = await build({ chunks: [C('C1'), C('C2', { dependsOn: ['C1'] })] }, { 'impl:C2': null })
+  assert.equal(result.blocked.kind, 'agent-died')
+  assert.equal(result.blocked.rewound, false)
+  assert.ok(!labels(calls).some((l) => l.startsWith('rewind:')))
+  assert.equal(result.head, 'sha-close:C1-1')
 })
