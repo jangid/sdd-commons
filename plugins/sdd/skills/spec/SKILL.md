@@ -44,10 +44,11 @@ Read `docs/.sdd-version`.
   mutation_command = ""        # optional diff-scoped mutation tool; empty means none
   ```
 
-  Confirm with `git check-ignore -q .sdd/config.toml` that git will track it
-  (exit 1 means not ignored). Build agents work in fresh worktrees and the gate
-  and write hook read it from the checkout, so an ignored config silently
-  disables them. Then write `docs/.sdd-version` containing `5`. In an empty
+  Run `git check-ignore -q .sdd/config.toml` (exit 1 means not ignored). If
+  it is ignored, stop and tell the operator: the config must be tracked,
+  because the gate and write hook read it in every worktree; offer to add
+  `!.sdd/config.toml` to `.gitignore` (a rule ignoring `.sdd/` itself must
+  become `.sdd/*` for that to work). Then write `docs/.sdd-version` containing `5`. In an empty
   repository the stack and test framework are decisions for this first spec,
   and the build's first chunk sets up the test runner.
 

@@ -93,7 +93,24 @@ class SkillShapeTest(unittest.TestCase):
         self.assertLessEqual({"status", "spec-hash", "gate"}, named)
 
     def test_build_args_match_what_build_js_reads(self):
-        self.assertEqual(build_skill_arg_keys(), build_js_arg_keys())
+        # Every key build.js requires is passed; every key passed is one build.js
+        # reads. Optional keys (those with a default) may be omitted.
+        required, optional = build_js_arg_keys()
+        passed = build_skill_arg_keys()
+        self.assertLessEqual(required, passed, f"missing {required - passed}")
+        self.assertLessEqual(passed, required | optional, f"unread {passed - required - optional}")
+
+    def test_build_skill_refuses_before_it_replans(self):
+        # The re-plan is the only pre-launch step that changes the repository; it
+        # must come after every refusal, and delete exactly its two paths by name.
+        text = skill_text("build")
+        last_refusal = max(
+            text.index("not the default branch"),
+            text.index("working tree is clean"),
+            text.index("Workflow tool is available"),
+        )
+        self.assertLess(last_refusal, text.index("git rm"))
+        self.assertIn('git commit -m "chore(<feature>): re-plan" --', text)
 
     def test_build_skill_launches_the_workflow_by_name(self):
         text = skill_text("build")
@@ -160,13 +177,17 @@ def build_skill_arg_keys() -> set[str]:
     return set(re.findall(r"^\s*([A-Za-z]\w*):", block, re.MULTILINE))
 
 
-def build_js_arg_keys() -> set[str]:
-    """Every `args` key build.js reads: its required-key list and each `input.<key>`."""
+def build_js_arg_keys() -> tuple[set[str], set[str]]:
+    """`(required, optional)` `args` keys of build.js.
+
+    Required: the list its validation loop checks. Optional: every other
+    `input.<key>` it reads (each has a default or a null/empty meaning).
+    """
     js = (PLUGIN / "workflows" / "build.js").read_text()
-    required = re.search(r"for \(const key of \[([^\]]*)\]\)", js).group(1)
-    keys = set(re.findall(r"'(\w+)'", required))
-    keys |= set(re.findall(r"\binput\.(\w+)", js))
-    return keys
+    listed = re.search(r"for \(const key of \[([^\]]*)\]\)", js).group(1)
+    required = set(re.findall(r"'(\w+)'", listed))
+    optional = set(re.findall(r"\binput\.(\w+)", js)) - required
+    return required, optional
 
 
 if __name__ == "__main__":

@@ -13,27 +13,30 @@ needs Python 3.11+ (an `import tomllib` error means an older `python3`).
 
 ## Before launching
 
-Take the feature from the request or the branch name (ask if unclear). Refuse
-to start until each holds:
+Take the feature from the request or the branch name (ask if unclear). These
+refusals come first and change nothing; refuse unless each holds:
 
 1. **`docs/.sdd-version` is `5`.** Missing: point to `sdd:spec`, which sets the
    project up. An older number: point to `sdd:migrate`.
 2. **The spec is approved.** Run
-   `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" status <feature>`. On
-   `no-spec` or `spec-draft`, say which and point to `sdd:spec`; stop. On
-   `pass`, it is already built and gated: say so instead of rebuilding.
-3. **The plan is current.** On `plan-stale`, the spec changed after `plan.md`
-   was written (its `spec_sha256` no longer equals
-   `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" spec-hash <feature>`).
-   Do not build the old spec: ask whether to re-plan, and on yes delete
-   `plan.md` and `sabotage.json` in one commit (`chore(<feature>): re-plan`).
-4. **The branch is not the default branch** (the remote's `HEAD`, else `main`).
-5. **The working tree is clean** (`git status --porcelain` prints nothing).
+   `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" status <feature>`. Exit 2
+   (missing or invalid config, unreadable spec): relay its message, point to
+   `sdd:spec`. `no-spec` or `spec-draft`: say which, point to `sdd:spec`.
+   `pass`: it is already built and gated; say so instead of rebuilding.
+3. **The branch is not the default branch** (the remote's `HEAD`, else `main`).
+4. **The working tree is clean** (`git status --porcelain` prints nothing).
    When a chunk fails the workflow rewinds the branch with `git reset --hard`,
    which would destroy uncommitted work. The operator commits or sets it aside.
-6. **The Workflow tool is available.** If not, say so and stop.
+5. **The Workflow tool is available.**
 
-Resuming is the same launch: ticked chunks are passed as done and skipped.
+Only then, on `plan-stale`: the spec changed after `plan.md` was written (its
+`spec_sha256` no longer equals
+`python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" spec-hash <feature>`). Do not
+build the old spec: ask whether to re-plan. On yes, `git rm` exactly
+`docs/sdd/<feature>/plan.md` and `docs/sdd/<feature>/sabotage.json` (if it
+exists) and commit only those paths,
+`git commit -m "chore(<feature>): re-plan" -- <those paths>`. Resuming
+otherwise is the same launch: ticked chunks are passed as done and skipped.
 
 ## Launching
 
@@ -50,18 +53,16 @@ Workflow {name: "sdd:build", args: {
   testCommand:     "<test_command from .sdd/config.toml>",
   mutationCommand: "<mutation_command, or the empty string>",
   pluginRoot:      "${CLAUDE_PLUGIN_ROOT}",
-  chunks:          null,
-  maxAttempts:     3,
-  maxReviewRounds: 3
+  chunks:          null
 }}
 ```
 
 `chunks` is `null` with no `plan.md` (the workflow plans first); otherwise
 every plan chunk as `{id, title, acs, interface, paths, dependsOn, done}`, the
-three lists split on commas (`none` is empty), `done` true when ticked. The two
-limits are where the run stops and hands an item to the operator (repair rounds
-per chunk, survivor or finding; review rounds): keep 3 unless asked otherwise.
-If the named launch is refused, Read `${CLAUDE_PLUGIN_ROOT}/workflows/build.js`
+three lists split on commas (`none` is empty), `done` true when ticked. Add
+`maxAttempts` (repair rounds per chunk, survivor or finding) or
+`maxReviewRounds` only when the operator asks for a different limit; otherwise
+the workflow's defaults apply. If the named launch is refused, Read `${CLAUDE_PLUGIN_ROOT}/workflows/build.js`
 and pass its text as the inline `script` with the same `args`.
 
 ## After it returns
@@ -69,7 +70,8 @@ and pass its text as the inline `script` with the same `args`.
 If the run threw instead of returning a result, relay the error and stop.
 
 1. **Write `docs/sdd/<feature>/report.md`** afresh, replacing any earlier one:
-   - frontmatter `feature:`, `base:`, `head:` (the result's) and `status:` —
+   - frontmatter `feature:`, `base:` (the base you launched with; the result
+     carries only `head`), `head:` (the result's) and `status:` —
      the bare word `blocked` if the workflow returned blocked, whatever the
      gate later says (even a review that hit its round limit after landing
      fixes), else `fail`. Only the gate writes `pass`, and it keeps `blocked`
@@ -81,21 +83,19 @@ If the run threw instead of returning a result, relay the error and stop.
      the branch was rewound, and the next action — `spec`: amend the spec with
      `sdd:spec` and re-approve; `attempts`: read the detail, then re-run or
      amend; `integrity`: inspect the named paths; `agent-died`: re-run;
-   - `## Sabotage`: a table of the ledger entries (id, chunk, behaviour,
-     outcome, reason);
+   - `## Sabotage`: a table of entries (id, chunk, behaviour, outcome, reason);
    - `## Review`: the rounds, then the claim of every confirmed, dropped and
      unverified finding;
    - `## Changed existing tests`: a line saying the gate lists them below;
    - `## Equivalent sabotage edits` and `## Dropped and advisory findings`;
    - `## Known limits`: code landed by the review got no second sabotage pass;
+     after a re-plan, also that the earlier sabotage ledger was discarded;
    - `## Gate`, last, holding only a placeholder line.
 2. **Run the gate**:
    `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" gate <feature> --base <base>`.
-   It runs the full test command and checks coverage, test integrity and the
-   sabotage ledger, then rewrites the file's `status:`, `base:`, `head:` and
-   `## Gate` itself; `pass` only when every check passes, never over a
-   `blocked`. Any uncommitted path fails it except this feature's
-   `report.md`, so the file need not be committed first.
+   It runs the tests and checks coverage, test integrity and the ledger, then
+   rewrites `status:` (`pass` only if all pass, never over `blocked`), `base:`,
+   `head:` and `## Gate`. Any uncommitted path fails it except this file.
 3. **Commit** `docs/sdd/<feature>/report.md`, staged by name, as
    `chore(<feature>): gate`.
 
