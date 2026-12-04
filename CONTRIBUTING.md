@@ -110,4 +110,29 @@ never here.
 The results of each release's end-to-end run are recorded here, one entry per
 release: what was run, what was observed, and what was corrected.
 
-- 1.0: not yet run.
+- 1.0, run by the operator on 2026-12-04 with the plugin loaded by
+  `--plugin-dir` from the unmerged branch at `215094f`.
+  - **Build.** `/sdd:build discount` on a scratch copy of `tests/fixture-project/`,
+    branch `feature/discount`. The named workflow launched. One chunk covering
+    all three criteria merged on its first attempt (15 tests). 24 sabotage edits
+    were planted: 23 caught, 1 ruled equivalent (the `ValueError` message, which
+    the spec does not pin), 0 survived. One review round, no findings. The gate
+    passed all four checks and probed `tests/test_discount.py`; the build pushed
+    nothing and opened no pull request. Checked afterwards from outside the
+    session: `sddcheck.py status` reads `pass`, `ac-coverage` and `sabotage`
+    exit 0, and the suite passes. Two agent worktrees and the two `sdd/` chunk
+    branches were left behind, as README §Leftovers says they may be.
+  - **Migration.** `/sdd:migrate` in a marker-4 project with three cycles, on a
+    branch kept apart from its main line. It refused while unrelated untracked
+    files were present, noticed that `.gitignore` ignored `.sdd/` and that a
+    hook restricts branch names, told a passed earlier cycle apart from the one
+    in flight by `research_id:`, drafted one spec, left every old document
+    alone and committed by named paths without pushing.
+  - **Corrected.** The migration made a second commit changing a project test
+    and `CLAUDE.md` that pinned the old marker, against the skill's own rule
+    that it changes no tests. The skill now names such files and asks first.
+  - **Seen, not corrected.** The project's test command takes about 14 minutes.
+    The build runs it per merge and per sabotage edit, and the gate once per
+    probed test file, so a build there would take hours; 1.0 has no narrower
+    command for those runs. The migration's refusal on any untracked file is
+    stricter than it needs to be.
