@@ -434,7 +434,8 @@ def check_sabotage(root: Path, feature: str) -> list[str]:
     An entry is open when its outcome is `survived`, when it is `equivalent` with an
     empty (or blank) `reason`, or when the outcome is none of the four known values
     (an unrecognised outcome must not read as settled). A missing ledger yields the
-    single string `sabotage.json missing`. A ledger that is not valid JSON, has no
+    single string `sabotage.json missing` and an empty `entries` list the single
+    string `sabotage.json has no entries`. A ledger that is not valid JSON, has no
     `entries` list or holds a non-object entry is a configuration error (SddError).
     """
     path = _feature_dir(root, feature) / "sabotage.json"
@@ -447,6 +448,8 @@ def check_sabotage(root: Path, feature: str) -> list[str]:
     entries = data.get("entries") if isinstance(data, dict) else None
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         raise SddError(f"{path}: expected an object with an `entries` list of objects")
+    if not entries:
+        return ["sabotage.json has no entries"]  # nothing recorded is not "nothing survived"
     open_ids: list[str] = []
     for entry in entries:
         outcome = entry.get("outcome")
@@ -467,6 +470,28 @@ class GateResult:
     status: str  # "pass" only when every list in `checks` is empty, else "fail"
     checks: dict[str, list[str]]  # tests, coverage, integrity, sabotage
     allowed_test_changes: list[str]
+    base: str = ""  # the commit the feature branch left main at
+    head: str = ""  # full sha of HEAD the result was computed at
+
+
+def _dirty_paths(root: Path, feature: str) -> list[str]:
+    """Paths with uncommitted changes (untracked included), minus the feature's report.
+
+    The report is exempt because the gate writes it and the build skill writes it
+    just before running the gate. Parsed from `git status --porcelain -z`.
+    """
+    done = _git(root, "status", "--porcelain", "-z", "--untracked-files=all")
+    if done.returncode != 0:
+        raise SddError(f"git status failed in {root}: {done.stderr.decode().strip()}")
+    fields = done.stdout.decode("utf-8", errors="replace").split("\0")
+    exempt = f"docs/sdd/{feature}/report.md"
+    paths, i = [], 0
+    while i < len(fields) and fields[i]:
+        status, path = fields[i][:2], fields[i][3:]
+        i += 2 if "R" in status or "C" in status else 1  # a rename adds its old path
+        if path != exempt:
+            paths.append(path)
+    return paths
 
 
 def run_gate(root: Path, feature: str, base: str) -> GateResult:
@@ -474,7 +499,9 @@ def run_gate(root: Path, feature: str, base: str) -> GateResult:
 
     The tests check runs `test_command` through the shell at `root`, output captured;
     a non-zero exit reports `exit <code>` (127 when the shell cannot find the command).
-    The integrity check is `check_history` over `base..HEAD`.
+    The integrity check is `check_history` over `base..HEAD` plus one finding per
+    uncommitted path: the other checks read the working tree, so the tree must be
+    exactly what HEAD holds for the history check to speak for it.
     """
     cfg = load_config(root)
     spec = load_spec(root, feature)
@@ -483,6 +510,9 @@ def run_gate(root: Path, feature: str, base: str) -> GateResult:
     except OSError as exc:
         raise SddError(f"cannot run the test command: {exc}") from None
     integrity, allowed = check_history(root, cfg, spec, base, "HEAD")
+    integrity += [
+        f"working tree has uncommitted changes: {p}" for p in _dirty_paths(root, feature)
+    ]
     checks = {
         "tests": [f"exit {done.returncode}"] if done.returncode != 0 else [],
         "coverage": check_ac_coverage(root, cfg, spec),
@@ -490,7 +520,8 @@ def run_gate(root: Path, feature: str, base: str) -> GateResult:
         "sabotage": check_sabotage(root, feature),
     }
     status = "pass" if not any(checks.values()) else "fail"
-    return GateResult(status, checks, allowed)
+    head = _require_commit(root, "HEAD")
+    return GateResult(status, checks, allowed, base, head)
 
 
 def _gate_section(result: GateResult) -> str:
@@ -511,16 +542,41 @@ def _gate_section(result: GateResult) -> str:
 
 
 def write_gate(root: Path, feature: str, result: GateResult) -> None:
-    """Record `result` in the feature's `report.md`: the `status:` line and `## Gate`.
+    """Record `result` in the feature's `report.md`: `status:`, `base:`, `head:`, `## Gate`.
 
     Creates a minimal report when none exists. A report already `blocked` stays
     `blocked` (a gate pass must not erase a recorded block) but still gets the section.
     The section is replaced in place when present, else appended, so the call is
-    idempotent.
+    idempotent. `base:`/`head:` are written when the result carries them, tying a
+    `pass` to the commit it was computed at.
     """
+    fields = {"base": result.base, "head": result.head}
+    _update_report(root, feature, result.status, _gate_section(result), fields)
+
+
+def write_gate_error(root: Path, feature: str, message: str) -> None:
+    """After a gate that could not run: an existing report becomes `fail` with the error.
+
+    Writes nothing when the feature has no report, so a typo cannot create files.
+    """
+    if (_feature_dir(root, feature) / "report.md").is_file():
+        _update_report(root, feature, "fail", f"## Gate\n\nerror: {message}\n", {})
+
+
+def report_status(root: Path, feature: str) -> str:
+    """The `status:` currently written in the feature's report ('' when none)."""
+    path = _feature_dir(root, feature) / "report.md"
+    return _frontmatter(_read_text(path)).get("status", "") if path.is_file() else ""
+
+
+def _update_report(
+    root: Path, feature: str, status: str, section: str, fields: dict[str, str]
+) -> None:
+    """Set frontmatter `status` (and non-empty `fields`) and replace the `## Gate` section."""
     path = _feature_dir(root, feature) / "report.md"
     text = _read_text(path) if path.is_file() else f"---\nfeature: {feature}\n---\n"
-    status = "blocked" if _frontmatter(text).get("status") == "blocked" else result.status
+    if _frontmatter(text).get("status") == "blocked":
+        status = "blocked"
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         lines = ["---", f"feature: {feature}", "---", ""] + lines  # no frontmatter yet
@@ -528,20 +584,24 @@ def write_gate(root: Path, feature: str, result: GateResult) -> None:
     if end is None:  # unterminated frontmatter: close it right after the opening line
         lines.insert(1, "---")
         end = 1
-    for i in range(1, end):
-        if lines[i].partition(":")[0].strip() == "status":
-            lines[i] = f"status: {status}"
-            break
-    else:
-        lines.insert(end, f"status: {status}")
+    for key, value in {"status": status, **{k: v for k, v in fields.items() if v}}.items():
+        for i in range(1, end):
+            if lines[i].partition(":")[0].strip() == key:
+                lines[i] = f"{key}: {value}"
+                break
+        else:
+            lines.insert(end, f"{key}: {value}")
+            end += 1
     # Cut the old Gate section (up to the next `## ` heading), remembering where it sat.
     start = next((i for i, ln in enumerate(lines) if ln.strip() == "## Gate"), None)
     tail: list[str] = []
     if start is not None:
-        stop = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+        stop = next(
+            (i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines)
+        )
         tail = lines[stop:]
         lines = lines[:start]
-    body = "\n".join(lines).rstrip("\n") + "\n\n" + _gate_section(result)
+    body = "\n".join(lines).rstrip("\n") + "\n\n" + section
     if tail:
         body += "\n" + "\n".join(tail).rstrip("\n") + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -615,12 +675,25 @@ def main(argv: list[str] | None = None) -> int:
                 print(entry_id)
             return 1 if open_ids else 0
         elif args.command == "gate":
-            result = run_gate(args.root, args.feature, args.base)
+            try:
+                result = run_gate(args.root, args.feature, args.base)
+            except SddError as exc:
+                # Never leave an earlier `status: pass` standing after a failed run.
+                try:
+                    write_gate_error(args.root, args.feature, str(exc))
+                except SddError:
+                    pass  # the original error is the one to report
+                raise
             write_gate(args.root, args.feature, result)
             for name, findings in result.checks.items():
                 print(f"{name}: {'pass' if not findings else f'FAIL ({len(findings)})'}")
-            print(f"gate: {result.status}")
-            return 0 if result.status == "pass" else 1
+            # The report's own status is the authority: a recorded block outranks a pass.
+            written = report_status(args.root, args.feature)
+            if result.status == "pass" and written != "pass":
+                print(f"gate: {written} (checks pass; the report is marked {written})")
+            else:
+                print(f"gate: {result.status}")
+            return 0 if written == "pass" else 1
     except SddError as exc:
         print(f"sddcheck: {exc}", file=sys.stderr)
         return 2

@@ -28,8 +28,9 @@ class GateBase(unittest.TestCase):
 
     def passing(self):
         """Make all four checks hold: a test naming the AC, a settled ledger, command true."""
-        commit(self.repo, "test(f): cover", {"tests/test_f.py": "# AC-f-1\n"})
         write_ledger(self.repo, "f", CAUGHT)
+        # One commit carries the test, the spec and the ledger: the gate wants a clean tree.
+        commit(self.repo, "test(f): cover", {"tests/test_f.py": "# AC-f-1\n"})
 
     def report(self):
         return (self.repo / "docs/sdd/f/report.md").read_text()
@@ -46,6 +47,10 @@ class SabotageTests(GateBase):
     def test_blank_reason_and_unknown_outcome_are_open(self):
         write_ledger(self.repo, "f", [("C1-1", "equivalent", "  "), ("C1-2", "pending", "")])
         self.assertEqual(check_sabotage(self.repo, "f"), ["C1-1", "C1-2"])
+
+    def test_empty_ledger_is_a_finding(self):
+        write_ledger(self.repo, "f", [])
+        self.assertEqual(check_sabotage(self.repo, "f"), ["sabotage.json has no entries"])
 
     def test_missing_file(self):
         self.assertEqual(check_sabotage(self.repo, "f"), ["sabotage.json missing"])
@@ -86,8 +91,8 @@ class RunGateTests(GateBase):
             self.assertEqual(run_gate(self.repo, "f", self.base).checks["tests"], expected)
 
     def test_reports_every_failing_check_not_only_the_first(self):
-        set_test_command(self.repo, "false")
         write_ledger(self.repo, "f", [("C1-1", "survived", "")])
+        set_test_command(self.repo, "false")  # also commits the spec and ledger
         r = run_gate(self.repo, "f", self.base)
         failing = sorted(k for k, v in r.checks.items() if v)
         self.assertEqual((r.status, failing), ("fail", ["coverage", "sabotage", "tests"]))
@@ -103,6 +108,39 @@ class RunGateTests(GateBase):
         commit(self.repo, "test(f): update", {"tests/test_app.py": "new\n"})
         r = run_gate(self.repo, "f", self.base)
         self.assertEqual(len(r.allowed_test_changes), 1)
+
+    def test_modified_tracked_test_fails_integrity(self):
+        self.passing()
+        (self.repo / "tests/test_app.py").write_text("weakened, uncommitted\n")
+        r = run_gate(self.repo, "f", self.base)
+        self.assertEqual(r.status, "fail")
+        self.assertEqual(
+            r.checks["integrity"],
+            ["working tree has uncommitted changes: tests/test_app.py"],
+        )
+
+    def test_untracked_file_fails_integrity(self):
+        self.passing()
+        (self.repo / "scratch.txt").write_text("x\n")
+        r = run_gate(self.repo, "f", self.base)
+        self.assertEqual(
+            r.checks["integrity"], ["working tree has uncommitted changes: scratch.txt"]
+        )
+
+    def test_the_features_own_report_does_not_dirty_the_tree(self):
+        self.passing()
+        report = self.repo / "docs/sdd/f/report.md"
+        report.write_text("---\nfeature: f\n---\n")  # untracked
+        self.assertEqual(run_gate(self.repo, "f", self.base).status, "pass")
+        commit(self.repo, "chore: report", {})
+        report.write_text("---\nfeature: f\nstatus: fail\n---\n")  # modified
+        self.assertEqual(run_gate(self.repo, "f", self.base).status, "pass")
+
+    def test_gate_twice_in_a_row_passes_both_times(self):
+        self.passing()
+        for _ in range(2):
+            self.assertEqual(run_gate(self.repo, "f", self.base).status, "pass")
+            write_gate(self.repo, "f", run_gate(self.repo, "f", self.base))
 
     def test_test_output_is_captured(self):
         self.passing()
@@ -121,6 +159,18 @@ class WriteGateTests(GateBase):
         self.assertEqual(text.count("## Gate"), 1)
         for name in self.CLEAN:
             self.assertIn(f"- {name}: pass", text)
+
+    def test_records_base_and_head(self):
+        result = GateResult("pass", dict(self.CLEAN), [], base="b" * 40, head="h" * 40)
+        write_gate(self.repo, "f", result)
+        write_gate(self.repo, "f", result)  # replaced, not duplicated
+        text = self.report()
+        self.assertEqual((text.count("base: " + "b" * 40), text.count("head: " + "h" * 40)), (1, 1))
+
+    def test_run_gate_result_carries_base_and_head(self):
+        self.passing()
+        r = run_gate(self.repo, "f", self.base)
+        self.assertEqual((r.base, r.head), (self.base, git(self.repo, "rev-parse", "HEAD")))
 
     def test_lists_findings_and_allowed_changes(self):
         checks = {**self.CLEAN, "coverage": ["AC-f-1", "AC-f-2"]}
@@ -179,9 +229,45 @@ class GateCliTests(GateBase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("tests: FAIL (1)", r.stdout)
         self.assertIn("status: fail", self.report())
+        # A second failing check must be reported alongside the first.
+        write_ledger(self.repo, "f", [("C1-1", "survived", "")])
+        commit(self.repo, "chore: ledger", {})
+        r = self.gate()
+        self.assertIn("tests: FAIL (1)", r.stdout)
+        self.assertIn("sabotage: FAIL (1)", r.stdout)
         r = run_cli("--root", self.repo, "gate", "missing", "--base", self.base)
         self.assertEqual(r.returncode, 2)
         self.assertFalse((self.repo / "docs/sdd/missing").exists())
+
+    def test_blocked_report_is_not_a_pass(self):
+        self.passing()
+        (self.repo / "docs/sdd/f/report.md").write_text(
+            "---\nfeature: f\nstatus: blocked\n---\n\n## Summary\n\nstuck\n"
+        )
+        r = self.gate()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("gate: blocked (checks pass; the report is marked blocked)", r.stdout)
+        self.assertNotIn("gate: pass", r.stdout)
+
+    def test_error_marks_an_existing_report_failed(self):
+        self.passing()
+        self.assertEqual(self.gate().returncode, 0)
+        self.assertIn("status: pass", self.report())
+        (self.repo / "docs/sdd/f/sabotage.json").write_text("{not json")
+        commit(self.repo, "chore: break ledger", {})
+        r = self.gate()
+        self.assertEqual(r.returncode, 2)
+        text = self.report()
+        self.assertIn("status: fail", text)
+        self.assertNotIn("status: pass", text)
+        self.assertEqual(text.count("## Gate"), 1)
+        self.assertIn("invalid JSON", text)
+
+    def test_error_without_a_report_writes_nothing(self):
+        self.passing()
+        r = run_cli("--root", self.repo, "gate", "f", "--base", "no-such-ref")
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse((self.repo / "docs/sdd/f/report.md").exists())
 
     def test_running_twice_leaves_one_section(self):
         self.passing()
