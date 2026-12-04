@@ -1,0 +1,118 @@
+"""Shared test helpers: build throwaway repositories in the on-disk formats."""
+from __future__ import annotations
+
+import hashlib
+import subprocess
+from pathlib import Path
+
+# The example .sdd/config.toml from the formats document, with a no-op test command.
+DEFAULT_CONFIG = {
+    "test_command": "true",
+    "source_globs": ["src/**"],
+    "test_globs": ["tests/**"],
+    "mutation_command": "",
+}
+
+
+def git(repo: Path, *args: str) -> str:
+    """Run a git command in `repo` and return its stripped stdout (raises on failure)."""
+    out = subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+    )
+    return out.stdout.strip()
+
+
+def _toml(config: dict) -> str:
+    """Render the flat config dict as TOML (strings and lists of strings only)."""
+    lines = []
+    for key, val in config.items():
+        if isinstance(val, list):
+            val = "[" + ", ".join(f'"{v}"' for v in val) + "]"
+        else:
+            val = f'"{val}"'
+        lines.append(f"{key} = {val}")
+    return "\n".join(lines) + "\n"
+
+
+def _write(repo: Path, rel: str, text: str) -> Path:
+    """Write `text` to `repo/rel`, creating parent directories."""
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def make_repo(tmp: Path, config: dict | None = DEFAULT_CONFIG) -> Path:
+    """Create a git repo in `tmp` with one commit: src/app.py, tests/test_app.py, config."""
+    tmp.mkdir(parents=True, exist_ok=True)
+    git(tmp, "init", "-q", "-b", "main")
+    # Local identity, no signing, no hooks: the developer's global git config is irrelevant.
+    git(tmp, "config", "user.name", "Test")
+    git(tmp, "config", "user.email", "test@example.com")
+    git(tmp, "config", "commit.gpgsign", "false")
+    git(tmp, "config", "tag.gpgsign", "false")
+    git(tmp, "config", "core.hooksPath", "/dev/null")
+    _write(tmp, "src/app.py", "def app():\n    return 1\n")
+    _write(tmp, "tests/test_app.py", "def test_app():\n    assert True\n")
+    if config is not None:
+        _write(tmp, ".sdd/config.toml", _toml(config))
+    git(tmp, "add", "-A")
+    git(tmp, "commit", "-q", "-m", "chore: initial commit")
+    return tmp
+
+
+def write_spec(
+    repo: Path, feature: str, acs: int = 2, status: str = "approved", changes: str = "None."
+) -> Path:
+    """Write docs/sdd/<feature>/spec.md with `acs` criteria and a changes section."""
+    items = "\n".join(
+        f"- **AC-{feature}-{n}** Behaviour {n} holds." for n in range(1, acs + 1)
+    )
+    text = (
+        f"---\nfeature: {feature}\nstatus: {status}\n---\n\n"
+        f"# {feature}\n\n## Acceptance criteria\n\n{items}\n\n"
+        f"## Behaviour that changes\n\n{changes}\n"
+    )
+    return _write(repo, f"docs/sdd/{feature}/spec.md", text)
+
+
+def write_plan(
+    repo: Path, feature: str, chunks: int = 2, ticked: int = 0, spec_sha: str | None = None
+) -> Path:
+    """Write docs/sdd/<feature>/plan.md; the first `ticked` chunks are checked off.
+
+    `spec_sha=None` hashes the spec on disk (so the spec must exist); base is HEAD.
+    """
+    if spec_sha is None:
+        spec = repo / f"docs/sdd/{feature}/spec.md"
+        spec_sha = hashlib.sha256(spec.read_bytes()).hexdigest()
+    base = git(repo, "rev-parse", "HEAD")
+    body = []
+    for n in range(1, chunks + 1):
+        mark = "x" if n <= ticked else " "
+        dep = "none" if n == 1 else f"C{n - 1}"
+        body.append(
+            f"- [{mark}] **C{n}** — Chunk {n}\n"
+            f"  AC: AC-{feature}-{n}\n"
+            f"  Interface: none\n"
+            f"  Paths: src/c{n}.py, tests/test_c{n}.py\n"
+            f"  Depends on: {dep}"
+        )
+    text = (
+        f"---\nfeature: {feature}\nspec_sha256: {spec_sha}\nbase: {base}\n---\n\n"
+        + "\n".join(body)
+        + "\n"
+    )
+    return _write(repo, f"docs/sdd/{feature}/plan.md", text)
+
+
+def commit(repo: Path, subject: str, files: dict[str, str | None]) -> str:
+    """Write (or delete, for None) `files`, commit with `subject`, return the new sha."""
+    for rel, text in files.items():
+        if text is None:
+            (repo / rel).unlink()
+        else:
+            _write(repo, rel, text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", subject)
+    return git(repo, "rev-parse", "HEAD")
