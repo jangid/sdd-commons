@@ -2,7 +2,7 @@
 # file hygiene. Every hook runs once over the whole repository.
 exclude: |
   (?x)^(
-      docs/superpowers/    # vendored third-party corpus, not this repository's text to normalise
+      docs/superpowers/    # this project's own 1.0 design, plan and notes, left out of the hygiene hooks
     | \.claude/            # editor settings, sandbox-denied for writing: the hygiene hooks fail on opening them for writing, not on their content
   )
 

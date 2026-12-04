@@ -31,8 +31,10 @@ documents where they are.
   `workflows/baseline.js` is the optional sabotage baseline of `migrate`;
   `hooks/write_guard.py` is a best-effort `PreToolUse` guard on test writes.
 - **Gate**: `tools/sddcheck.py` runs four checks: the test command passes,
-  every `AC-<feature>-<n>` is named by a test, no existing test is weakened,
-  no sabotage edit survives.
+  every `AC-<feature>-<n>` is named by a test the test command runs, no
+  existing test is weakened, no sabotage edit survives. It reads only an
+  approved spec with a current, fully ticked plan, and refuses a project that
+  is not its repository's root.
 - **Removed tools**: `gc.py`, `skill-lint.py`, `telemetry.py`, `eval.py`,
   `scope-check-selftest.py` and the tool fixtures. `sddcheck.py` is the only
   tool.

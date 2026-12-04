@@ -6,8 +6,9 @@ Spec-Driven Development for Claude Code, packaged as the `sdd` plugin (1.0.0).
 
 You and Claude agree on one spec for a feature. You approve it. Then
 `/sdd:build` builds the feature without you: an implementer writes the code, a
-separate test writer writes the tests from the spec without seeing the code, and
-a saboteur plants small breakages to check the tests notice. The cycle leaves
+separate test writer writes the tests from the spec in a worktree that does not
+contain the code (its instructions forbid looking for it elsewhere), and a
+saboteur plants small breakages to check the tests notice. The cycle leaves
 tests in your project's own test tree, which run under your own test command by
 hand or in CI. Nothing from SDD is needed to run them.
 
@@ -19,7 +20,15 @@ request. `/sdd:build` never pushes and never opens a pull request; you do.
 - Claude Code with the Workflow tool enabled. Without it `/sdd:build` says so
   and stops; there is no fallback.
 - Python 3.11 or later (`python3`) for the gate script `tools/sddcheck.py`.
-- git. The project must be the root of its git repository.
+- git. The project must be the root of its git repository; `sddcheck.py`
+  refuses a project in a subdirectory.
+- A test command that passes in a fresh git worktree. Agents work in new
+  worktrees, which hold only tracked files: dependencies that are untracked
+  (`.venv`, `node_modules`) need either a setup step the test command performs
+  itself or a tracked path.
+- For an unattended run, session permissions that let the agents run their git
+  commands and the test command without asking. An agent waiting on a prompt
+  nobody answers stalls or dies, and the build stops `blocked`.
 
 ## Install
 
@@ -54,6 +63,42 @@ When it finishes, read `docs/sdd/<feature>/report.md`, push the branch and open
 the pull request yourself. `/sdd:status` shows where each feature stands and what
 to run next.
 
+## When a build stops
+
+`report.md`'s `status:` says how it ended; `/sdd:status` names the next step.
+
+- **`blocked`**: the workflow stopped on something an unattended run may not
+  settle, and rewound the branch to before the unfinished chunk. The
+  `## Blocked` section gives the kind:
+  - `spec`: the spec is silent or ambiguous; its question is in the detail.
+    Amend the spec with `/sdd:spec`, approve it again, re-run `/sdd:build`.
+  - `attempts`: a chunk or review finding still fails after its repair rounds.
+    Read the detail; amend the spec or re-run.
+  - `integrity`: a branch broke its role's rules, a merge of tests conflicted,
+    or the tests fail before any sabotage edit. Inspect the named paths.
+  - `agent-died`: an agent returned nothing (often a permission prompt nobody
+    answered). Fix the cause and re-run.
+- **`fail`**: the workflow finished but the gate did not pass; its findings are
+  in `## Gate`. A gate failure is not repaired automatically.
+  - Surviving sabotage edits (check 4): an edit no test caught after its kill
+    rounds is recorded `survived`. If it cannot change any result the spec
+    cares about, set its entry to `equivalent` with a reason; otherwise write a
+    test that catches it, commit it as `test(<feature>):` and set the entry to
+    `test-added`. Commit, then re-run the gate.
+  - Coverage (check 2): a criterion no run test names, or a file that names
+    criteria but that the test command never runs. Add or rename the test,
+    then re-run the gate.
+  - Tests or integrity: fix the cause the finding names, then re-run the gate.
+
+`/sdd:build` also refuses to start when a run that died mid-chunk left its
+merges on the branch; it prints the `git reset --hard` that removes them, for
+you to run.
+
+**Leftovers.** Agent worktrees under `.claude/worktrees/` and branches
+`sdd/<feature>/…` accumulate across runs. List and remove them with
+`git worktree list`, `git worktree remove <path>` (then `git worktree prune`),
+`git branch --list 'sdd/*'` and `git branch -D <branch>`.
+
 ## Migrate an existing project
 
 A project with 0.x documents (`docs/.sdd-version` below `5`, or none but
@@ -76,8 +121,11 @@ python3 <plugin>/tools/sddcheck.py gate <feature> --base <sha>
 repository, or the install directory) and `<sha>` is the commit the feature
 branch left `main` at (`base:` in `plan.md`). Run from the project root, with the
 `.sdd/config.toml` committed. The other subcommands (`status`, `spec-hash`,
-`ac-coverage`, `test-integrity`, `sabotage`) are listed by `--help`. CI runs
-checks only; it does not run agents.
+`ac-coverage`, `test-integrity`, `sabotage`, `unfinished`) are listed by `--help`. CI runs
+checks only; it does not run agents. The gate also checks it is reading an
+approved spec with a current, fully ticked plan, and briefly overwrites each
+test file that names a criterion (restoring it byte for byte) to prove the test
+command runs it.
 
 ## Components
 
@@ -116,6 +164,14 @@ is what enforces the rule.
 - A project in a subdirectory of a larger git repository is not supported.
 - Code landed by the review gets no second sabotage pass.
 - A re-plan cannot change chunk dependencies.
+- The history check attributes commits by subject: it trusts that a commit
+  starting `test(` is the test writer's.
+- `## Behaviour that changes` licenses changes to existing tests for the whole
+  feature, not per listed behaviour.
+- Test configuration outside the test globs (`conftest.py`, `pyproject.toml`, a
+  Makefile target) is not protected by the integrity check.
+- A `pass` is not re-checked against later commits; re-run the gate after any.
+- A gate failure on coverage is not repaired automatically.
 - Launching the workflows by name from an installed plugin, and migrating a
   real project, are verified by the manual end-to-end run in `CONTRIBUTING.md`.
 

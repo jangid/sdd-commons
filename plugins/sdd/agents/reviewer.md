@@ -30,7 +30,9 @@ the spec requires (cite the criterion or the passage), and the result the code
 actually produces. Say whether you observed the actual result by running it or
 derived it by reading. Each finding is handed to a test writer who tries to
 turn it into a failing test; a finding without a concrete input cannot be
-checked and is dropped, so make the input specific enough to type in.
+checked and is dropped, so make the input specific enough to type in. That
+test writer must not see the implementation, so describe only input, expected
+result and actual result: never quote code, name a line or sketch the fix.
 
 **Everything else** is advisory: naming, structure, duplication, clarity,
 risks you cannot pin to an input. Report it plainly. It goes to the operator

@@ -52,12 +52,19 @@ checks, rewrites `status:` in `report.md`, and exits 0 only on `pass`. It, not t
 workflow's own account, is the authority.
 
 1. The project's test command exits 0.
-2. Every `AC-<feature>-<n>` in the spec is named by at least one test.
+2. Every `AC-<feature>-<n>` in the spec is named by at least one test that the
+   test command runs (a collection probe overwrites each naming file in turn,
+   expects the command to fail, and restores it).
 3. No test file that existed at the base is modified or deleted, except by a
-   test-writer commit for a behaviour listed under `## Behaviour that changes`.
+   test-writer commit for a behaviour listed under `## Behaviour that changes`;
+   a test the implementer added and no `test(` commit touched stays its own.
    Subjects attribute commits: `feat(<f>):`/`fix(<f>):` implementer, `test(<f>):`
-   test writer.
-4. `sabotage.json` has no entry left `survived`.
+   test writer. The spec must be approved and `plan.md` current and fully ticked.
+4. `sabotage.json` has no entry left `survived`, and an entry for every ticked
+   chunk. A survivor no kill round caught is recorded, not a block.
+
+Every subcommand refuses a project that is not its repository's root;
+`unfinished` finds chunk work a dead run left after the last plan or close commit.
 
 The write hook (`PreToolUse` on `Write|Edit|NotebookEdit`) stops a test writer
 writing outside the test globs and an implementer editing an existing test. It
@@ -116,4 +123,8 @@ Run `pre-commit install` once. Quote the Node glob (the bare directory form
 fails). Launching the workflows by name from an installed plugin, and a real
 migration, are checked by the manual run in `CONTRIBUTING.md`, not the gate.
 Known limits: a project must be its git repository's root; review-landed code
-gets no second sabotage pass; a re-plan cannot change chunk dependencies.
+gets no second sabotage pass; a re-plan cannot change chunk dependencies; the
+history check trusts the `test(` prefix; `## Behaviour that changes` licenses
+test changes feature-wide; test configuration outside the test globs is not
+protected; a `pass` is not re-checked against later commits; a coverage
+failure is not repaired automatically (README §Known limits).

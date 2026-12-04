@@ -440,6 +440,11 @@ not settle:
 
 **Row applied:** `sdd:build` reads the file and passes inline `script`.
 
+> Note (2026-12-04, after the final review): the shipped `sdd:build` launches
+> the workflow by name (`sdd:build`) first, and reads the file and passes inline
+> `script` only as the fallback when the named launch is refused. The results
+> above are unchanged.
+
 **S3 — does not hold.** A first run in the single-commit scratch repository
 could not tell the session HEAD from the default-branch tip or the first commit
 (they were one SHA), so S3 was re-measured in a repository shaped like a real

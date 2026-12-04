@@ -79,9 +79,11 @@ It passes when all of these hold in the scratch copy:
 - `git diff <initial sha>..HEAD --stat -- tests/test_pricing.py` is empty;
 - `docs/sdd/discount/sabotage.json` has at least one entry and none `survived`.
 
-Then check the tests have teeth: change the boundary comparison in
-`src/pricing.py` from `>=` to `>`, run the test command, and expect at least one
-failure. Revert the change.
+Then check the tests have teeth: break the threshold comparison in
+`src/pricing.py` so that `total` exactly at the threshold is excluded, whatever
+form the build wrote it in (`>=` becomes `>`, `<` becomes `<=`, a reversed
+operand order likewise), run the test command, and expect at least one failure.
+Revert the change.
 
 **Migrate a real project.** Clone a project with a marker-4 layout into a
 scratch directory (`git clone <project> <scratch>/<name>`; never run this in the
