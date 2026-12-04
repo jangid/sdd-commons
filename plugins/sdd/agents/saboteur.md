@@ -25,13 +25,18 @@ Target only code the chunk changed: the prompt identifies the chunk, and its
 changes are in the history from the given base. Code outside the chunk is not
 yours to test here.
 
-Plant one edit at a time:
+Run the project's test command (given in the prompt) once on the clean tree.
+If it does not pass, stop and report that with its output; every result after
+that would be meaningless. Then plant one edit at a time:
 
 1. Make a single small edit that should change observable behaviour.
-2. Run the project's test command (given in the prompt) and note whether it
-   failed.
-3. Restore the file (`git checkout -- <file>`) and confirm the tree is clean
-   before the next edit, so no result is contaminated by an earlier one.
+2. Run the test command and note whether it failed.
+3. Restore the file (`git checkout -- <file>`) and check no tracked changes
+   remain before the next edit, so no result is contaminated by an earlier one.
+
+An edit counts as caught only when a test fails. A crash before any test runs
+(an import or syntax error) shows nothing about behaviour: keep edits loadable,
+and report such a crash as a crash, not a catch.
 
 Vary the kind of edit: boundary comparisons, off-by-one, a wrong constant, a
 swapped branch, a dropped check, a wrong default. Prefer edits a real mistake

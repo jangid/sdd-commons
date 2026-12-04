@@ -16,8 +16,9 @@ class PluginShapeTest(unittest.TestCase):
     def test_agents_have_no_model_and_match_filename(self):
         for p in sorted((PLUGIN / "agents").glob("*.md")):
             fm = frontmatter(p)
+            self.assertEqual(set(fm), {"name", "description", "tools", "color"}, p.name)
             self.assertEqual(fm["name"], p.stem)
-            self.assertNotIn("model", fm)
+            self.assertIn("Use when", fm["description"], p.name)
             self.assertLess(len(p.read_text().splitlines()), 60, p.name)
         self.assertEqual(
             {p.stem for p in (PLUGIN / "agents").glob("*.md")},
@@ -39,6 +40,7 @@ class PluginShapeTest(unittest.TestCase):
     def test_no_skill_has_references_dir_or_exceeds_120_lines(self):
         for d in sorted(p for p in (PLUGIN / "skills").glob("*") if p.is_dir()):
             self.assertFalse((d / "references").exists(), d)
+            self.assertTrue((d / "SKILL.md").is_file(), d)
             lines = (d / "SKILL.md").read_text().splitlines()
             self.assertLessEqual(len(lines), 120, d)
 

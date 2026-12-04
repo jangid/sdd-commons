@@ -16,7 +16,9 @@ Look at what the code does on the inputs the spec cares about, including the
 ones at the edges and the ones it should refuse; at what happens when things
 fail; at whether the tests would notice if the behaviour were wrong. Run code
 or tests if it helps you see what actually happens, but change nothing in the
-tree: you are reading, not fixing.
+tree and never switch branches: you are reading, not fixing. Run code only at
+the tip you were given; if your checkout is not at that tip, reason from the
+diff and do not report the result as observed.
 
 ## What to report
 

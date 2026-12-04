@@ -47,12 +47,12 @@ only for a behaviour the spec lists under `## Behaviour that changes`.
 
 A repair job gives you a spec citation or a behaviour description ("for input X
 the suite does not notice result Y where the spec requires Z"). Write the test
-that pins the spec's behaviour for that input. Another agent runs it against
-the code.
+that pins the spec's behaviour for that input; another agent runs it.
 
 ## Finish
 
-Commit with a subject starting `test(<feature>):`, then
+Where it is possible without the implementation, check each test file at least
+parses or collects, so a failure later means behaviour, not a typo. Commit with a subject starting `test(<feature>):`, then
 `git branch -f <branch named in the prompt> HEAD`. Never push, merge, or switch
 branches. Report the facts the schema asks for: the commit sha, each test with
 the criterion it covers, criteria you could not test and why, and any existing
