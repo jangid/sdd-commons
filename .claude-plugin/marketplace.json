@@ -11,6 +11,7 @@
       "description": "Spec-Driven Development: nine phase skills, an orchestration driver, and three harness agents.",
       "skills": [
         "./skills/build",
+        "./skills/migrate",
         "./skills/spec",
         "./skills/status"
       ],

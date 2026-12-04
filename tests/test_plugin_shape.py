@@ -60,10 +60,10 @@ class PluginShapeTest(unittest.TestCase):
 
 
 class SkillShapeTest(unittest.TestCase):
-    """The three operator skills: their frontmatter, and every name they drive is real."""
+    """The four operator skills: their frontmatter, and every name they drive is real."""
 
-    def test_the_three_skills_exist(self):
-        self.assertEqual({d.name for d in skill_dirs()}, {"spec", "build", "status"})
+    def test_the_four_skills_exist(self):
+        self.assertEqual({d.name for d in skill_dirs()}, {"spec", "build", "status", "migrate"})
 
     def test_skill_frontmatter_is_name_and_description_only(self):
         for d in skill_dirs():
@@ -95,8 +95,8 @@ class SkillShapeTest(unittest.TestCase):
     def test_build_args_match_what_build_js_reads(self):
         # Every key build.js requires is passed; every key passed is one build.js
         # reads. Optional keys (those with a default) may be omitted.
-        required, optional = build_js_arg_keys()
-        passed = build_skill_arg_keys()
+        required, optional = workflow_arg_keys("build")
+        passed = skill_arg_keys("build")
         self.assertLessEqual(required, passed, f"missing {required - passed}")
         self.assertLessEqual(passed, required | optional, f"unread {passed - required - optional}")
 
@@ -130,6 +130,46 @@ class SkillShapeTest(unittest.TestCase):
 
     def test_build_skill_names_the_result_file(self):
         self.assertIn("docs/sdd/<feature>/report.md", skill_text("build"))
+
+    def test_migrate_writes_marker_last(self):
+        # The marker is what says "migrated": a run interrupted before it must
+        # read as unmigrated, so every required step comes before it, and only
+        # the optional baseline after it (design §8.1).
+        steps = migrate_steps()
+        numbers = [n for n, _, _ in steps]
+        self.assertEqual(numbers, list(range(1, len(steps) + 1)), "steps are numbered 1..n")
+        self.assertGreaterEqual(len(steps), 5)
+        *required, marker, baseline = steps
+        self.assertIn("docs/.sdd-version", marker[1])
+        self.assertIn("chore(sdd): migrate to marker 5", marker[2])
+        self.assertIn("baseline", baseline[1].lower())
+        self.assertIn("optional", baseline[1].lower())
+        for _, title, body in required:
+            self.assertNotIn(".sdd-version", title + body, f"step {title!r} writes the marker early")
+
+    def test_migrate_launches_the_baseline_by_name(self):
+        text = skill_text("migrate")
+        self.assertIn('name: "sdd:baseline"', text)
+        self.assertNotIn("scriptPath", text)
+
+    def test_migrate_args_match_what_baseline_js_reads(self):
+        required, optional = workflow_arg_keys("baseline")
+        passed = skill_arg_keys("migrate")
+        self.assertLessEqual(required, passed, f"missing {required - passed}")
+        self.assertLessEqual(passed, required | optional, f"unread {passed - required - optional}")
+
+    def test_migrate_never_deletes_old_documents_or_pushes(self):
+        text = skill_text("migrate")
+        for forbidden in ("rm -r", "git rm", "git push"):
+            self.assertNotIn(forbidden, text)
+        self.assertIn("never pushes", text)
+
+    def test_migrate_refuses_before_it_writes(self):
+        # Refusals change nothing, so all of them come before the first step.
+        text = skill_text("migrate")
+        first_step = text.index("### 1.")
+        for refusal in ("already migrated", "not a git repository", "uncommitted"):
+            self.assertLess(text.index(refusal), first_step, refusal)
 
     def test_spec_skill_states_the_token_format(self):
         text = skill_text("spec")
@@ -166,24 +206,38 @@ def sddcheck_subcommands() -> set[str]:
     return set(sub.choices)
 
 
-def build_skill_arg_keys() -> set[str]:
-    """The keys of the `args` object in the build skill's Workflow launch block.
+def migrate_steps() -> list[tuple[int, str, str]]:
+    """The migrate skill's numbered steps as `(number, title, body)`, in order.
+
+    A step is a `### <n>. <title>` heading; its body runs to the next heading.
+    """
+    text = skill_text("migrate")
+    parts = re.split(r"^(### (\d+)\. .+)$", text, flags=re.MULTILINE)
+    # re.split yields [before, heading, number, body, heading, number, body, ...].
+    return [
+        (int(parts[i + 1]), parts[i].removeprefix(f"### {parts[i + 1]}. "), parts[i + 2].split("\n## ")[0])
+        for i in range(1, len(parts), 3)
+    ]
+
+
+def skill_arg_keys(skill: str) -> set[str]:
+    """The keys of the `args` object in a skill's Workflow launch block.
 
     The block runs from `args: {` to the closing `}}`; each key opens its own line.
     """
-    text = skill_text("build")
+    text = skill_text(skill)
     start = text.index("args: {")
     block = text[start + len("args: {") : text.index("}}", start)]
     return set(re.findall(r"^\s*([A-Za-z]\w*):", block, re.MULTILINE))
 
 
-def build_js_arg_keys() -> tuple[set[str], set[str]]:
-    """`(required, optional)` `args` keys of build.js.
+def workflow_arg_keys(name: str) -> tuple[set[str], set[str]]:
+    """`(required, optional)` `args` keys of `workflows/<name>.js`.
 
     Required: the list its validation loop checks. Optional: every other
     `input.<key>` it reads (each has a default or a null/empty meaning).
     """
-    js = (PLUGIN / "workflows" / "build.js").read_text()
+    js = (PLUGIN / "workflows" / f"{name}.js").read_text()
     listed = re.search(r"for \(const key of \[([^\]]*)\]\)", js).group(1)
     required = set(re.findall(r"'(\w+)'", listed))
     optional = set(re.findall(r"\binput\.(\w+)", js)) - required
