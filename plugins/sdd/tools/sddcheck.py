@@ -66,6 +66,8 @@ class Config:
     source_globs: list[str]
     test_globs: list[str]
     mutation_command: str
+    # Optional narrower command for the sabotage runs; "" means use `test_command`.
+    focused_test_command: str = ""
 
 
 def load_config(root: Path) -> Config:
@@ -85,11 +87,17 @@ def load_config(root: Path) -> Config:
         value = data.get(key, [])
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise SddError(f"{path}: `{key}` must be a list of strings")
+    # The focused command is run over a list of test files, so it must say where
+    # they go; without the placeholder it would silently run something else.
+    focused = str(data.get("focused_test_command", ""))
+    if focused and "{files}" not in focused:
+        raise SddError(f"{path}: `focused_test_command` must contain `{{files}}`")
     return Config(
         test_command=str(data["test_command"]),
         source_globs=list(data.get("source_globs", [])),
         test_globs=list(data["test_globs"]),
         mutation_command=str(data.get("mutation_command", "")),
+        focused_test_command=focused,
     )
 
 

@@ -58,6 +58,18 @@ class ModelTests(unittest.TestCase):
         cfg = load_config(repo)
         self.assertEqual((cfg.source_globs, cfg.mutation_command), ([], ""))
 
+    def test_focused_test_command_is_optional_and_needs_its_placeholder(self):
+        repo = make_repo(self.tmp)
+        self.assertEqual(load_config(repo).focused_test_command, "")
+        base = 'test_command = "x"\ntest_globs = ["t/**"]\n'
+        (repo / ".sdd/config.toml").write_text(base + 'focused_test_command = "pytest {files}"\n')
+        self.assertEqual(load_config(repo).focused_test_command, "pytest {files}")
+        # Without the placeholder the command would run something other than the
+        # files it is given, so the config is refused.
+        (repo / ".sdd/config.toml").write_text(base + 'focused_test_command = "pytest tests"\n')
+        with self.assertRaises(SddError):
+            load_config(repo)
+
     def test_is_test_path(self):
         cfg = load_config(make_repo(self.tmp))
         self.assertTrue(is_test_path(cfg, "tests/unit/deep/test_x.py"))

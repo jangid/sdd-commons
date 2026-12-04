@@ -210,6 +210,13 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("## Acceptance criteria", text)
         self.assertIn("## Behaviour that changes", text)
 
+    def test_focused_test_command_reaches_the_workflow_from_the_config(self):
+        # The setting is offered where the config is written and passed on by
+        # the build skill; otherwise the workflow never sees it.
+        self.assertIn("focused_test_command", skill_text("spec"))
+        self.assertIn("focused_test_command", skill_text("migrate"))
+        self.assertIn('focusedTestCommand: "<focused_test_command', skill_text("build"))
+
     def test_spec_skill_splits_a_larger_idea_into_a_feature_map(self):
         # An input holding several features is split, confirmed by the operator
         # and recorded before any spec is written; one feature is specced per run.

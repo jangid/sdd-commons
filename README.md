@@ -1,6 +1,6 @@
 # sdd-commons
 
-Spec-Driven Development for Claude Code, packaged as the `sdd` plugin (1.1.0).
+Spec-Driven Development for Claude Code, packaged as the `sdd` plugin (1.2.0).
 
 ## What it is
 
@@ -104,6 +104,21 @@ alone never cause the refusal.
 Run the gate with a long timeout (ten minutes): it runs the test command once
 per test file that names a criterion. If it is killed anyway, it first printed
 the `git checkout -- <paths>` that restores any test file it was overwriting.
+
+**A slow test suite.** The build runs your test command after every merge and
+once per planted sabotage edit, often twenty or more per chunk. If the command
+takes minutes, set `focused_test_command` in `.sdd/config.toml` to a command
+that runs only the test files it is given, with `{files}` where they go:
+
+```toml
+focused_test_command = "pytest {files}"
+```
+
+The sabotage runs then use it over the feature's own test files. Merges,
+repairs and the gate, including its per-file probe, still use the whole
+`test_command`. An edit only an unrelated test would have noticed is reported
+as not caught, so the build may add a test the whole suite did not need; it
+never hides a gap. Left empty, nothing changes.
 
 **Leftovers.** Agent worktrees under `.claude/worktrees/` and branches
 `sdd/<feature>/…` accumulate across runs. List and remove them with

@@ -36,9 +36,9 @@ If it exists, keep it. Otherwise detect what the repository declares (Makefile
 `test` target, `package.json` scripts, `pyproject.toml`, `pytest.ini`,
 `tox.ini`, `Cargo.toml`, `go.mod`, the source and test dirs), preferring its own
 entry point (`make test` over a bare `pytest`: it carries the environment
-setup). Ask the operator to confirm or correct the test command and globs, then
-write `test_command`, `source_globs`, `test_globs` and `mutation_command` (`""`
-for none; globs as TOML lists). Run `git check-ignore -q .sdd/config.toml` even
+setup). Ask the operator to confirm or correct the command and globs, then write
+`test_command`, `source_globs`, `test_globs`, `mutation_command` and, for a slow
+suite, `focused_test_command` (`""` for none; globs as TOML lists). Run `git check-ignore -q .sdd/config.toml` even
 when the file already existed (exit 1: not ignored). If ignored, stop: the gate
 and hook read it in every worktree; offer to add `!.sdd/config.toml` to
 `.gitignore`, turning a rule `.sdd/` into `.sdd/*` so the exception applies.

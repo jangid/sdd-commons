@@ -850,6 +850,33 @@ test('mutation command is passed to the saboteur only when configured', async ()
   assert.ok(prompt(on.calls, 'sabotage:C1').includes('mutmut run --diff'))
 })
 
+test('a focused test command replaces the whole one in the sabotage runs only', async () => {
+  // Off: the saboteur and the kill verifier run the whole command.
+  const off = await build({ chunks: [C('C1')] }, { sabotage: { baselinePassed: true, baselineOutput: '', edits: [E('B1', false)] } })
+  assert.ok(prompt(off.calls, 'sabotage:C1').includes('Test command: `make test`'))
+  assert.ok(!prompt(off.calls, 'sabotage:C1').includes('{files}'))
+  // On: both run the focused command over the feature's test files, found
+  // from the feature base, and are told not to run the whole command.
+  const on = await build(
+    { chunks: [C('C1')], focusedTestCommand: 'pytest {files}' },
+    { sabotage: { baselinePassed: true, baselineOutput: '', edits: [E('B1', false)] } },
+  )
+  for (const label of ['sabotage:C1', 'verify-kill:C1:C1-1']) {
+    const p = prompt(on.calls, label)
+    assert.ok(p.includes('`pytest {files}`'), label)
+    assert.ok(p.includes('git diff --name-only sha-base..'), label)
+    assert.ok(p.includes('test_globs'), label)
+    assert.ok(p.includes('do not run it'), label)
+  }
+  // Merges still run the whole command, never the focused one.
+  assert.ok(prompt(on.calls, 'merge:C1').includes('make test'))
+  assert.ok(!prompt(on.calls, 'merge:C1').includes('pytest'))
+})
+
+test('a focused test command without the {files} placeholder is refused', async () => {
+  await assert.rejects(() => build({ chunks: [C('C1')], focusedTestCommand: 'pytest tests/unit' }), /focusedTestCommand must contain \{files\}/)
+})
+
 test('the saboteur is told the tests, the chunk diff to compute and its role', async () => {
   const { calls } = await build({ chunks: [C('C1'), C('C2')] })
   const c = calls.find((x) => x.label === 'sabotage:C2')

@@ -53,6 +53,12 @@ export const meta = {
 //                        main at, and the feature-branch tip when the run starts
 //   testCommand          the project's whole test command
 //   mutationCommand      the project's diff-scoped mutation command, or ''
+//   focusedTestCommand   optional: a command with a `{files}` placeholder that
+//                        runs only the test files it is given. The sabotage
+//                        runs use it over the feature's own test files, so a
+//                        slow whole-suite command is not paid once per planted
+//                        edit. '' (the default): they use testCommand. Merges,
+//                        repairs and the gate always use testCommand.
 //   pluginRoot           the installed plugin's directory (for sddcheck.py)
 //   chunks               null to plan, else [{id, title, acs, interface, paths,
 //                        dependsOn, done}]
@@ -107,6 +113,10 @@ for (const key of ['feature', 'base', 'head', 'testCommand', 'pluginRoot']) {
   if (typeof input[key] !== 'string' || input[key] === '') {
     throw new Error(`build: args.${key} is required`)
   }
+}
+const FOCUSED = input.focusedTestCommand ?? ''
+if (typeof FOCUSED !== 'string' || (FOCUSED !== '' && !FOCUSED.includes('{files}'))) {
+  throw new Error('build: args.focusedTestCommand must contain {files}')
 }
 const FEATURE = input.feature
 const MAX_ATTEMPTS = input.maxAttempts ?? 3
@@ -1254,6 +1264,15 @@ Commit both files together with the subject \`chore(${FEATURE}): close ${chunk.i
 Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
 }
 
+// The command a sabotage agent runs after each planted edit. With a focused
+// command it is run over every test file the feature has added or changed so
+// far, not the whole suite: an edit that only an unrelated test would notice is
+// then reported as not caught, which costs an extra test, never a missed gap.
+function sabotageCommand() {
+  if (!FOCUSED) return `Test command: \`${input.testCommand}\`.`
+  return `Test command for this job: \`${FOCUSED}\`, with \`{files}\` replaced by the feature's test files, space-separated: the paths \`git diff --name-only ${input.base}..${tip}\` lists that match \`test_globs\` in .sdd/config.toml and still exist. Work that list out once and use the same command for every run. The project's whole test command (\`${input.testCommand}\`) has already passed on this tree; do not run it.`
+}
+
 function sabotagePrompt(chunk) {
   const mutation = input.mutationCommand
     ? `
@@ -1273,7 +1292,7 @@ The chunk's changed files are those this command lists:
 
 leaving out test files (\`test_globs\` in .sdd/config.toml) and everything under docs/sdd/. Plant edits only in the remaining source files.
 
-Test command: \`${input.testCommand}\`. Run it once on the clean tree first. Report \`baselinePassed\`: true only if it exits 0. If it does not, put its last lines in \`baselineOutput\`, plant nothing and return no edits; otherwise \`baselineOutput\` may be empty.
+${sabotageCommand()} Run it once on the clean tree first. Report \`baselinePassed\`: true only if it exits 0. If it does not, put its last lines in \`baselineOutput\`, plant nothing and return no edits; otherwise \`baselineOutput\` may be empty.
 ${mutation}
 Return every edit you planted in \`edits\`, each as {behaviour, caught, crashed}: \`behaviour\` gives the input, the wrong result the edit produces and the right result the spec requires, never quoting code or naming the line; \`caught\` is true only if a test failed; \`crashed\` is true if the suite failed before any test ran (an import or syntax error), which shows nothing about behaviour, with \`caught\` false. Commit nothing, publish no branch, and leave the tree clean.`
 }
@@ -1316,9 +1335,9 @@ Your tree is the feature branch of the sdd feature \`${FEATURE}\` (spec: ${specP
 
     ${e.behaviour}
 
-First run \`${input.testCommand}\` once on the clean tree. Report \`baselinePassed\`: true only if it exits 0; if it does not, plant nothing and return \`caught: false\`.
+${sabotageCommand()} First run it once on the clean tree. Report \`baselinePassed\`: true only if it exits 0; if it does not, plant nothing and return \`caught: false\`.
 
-The chunk's source files are among those \`git diff --name-only ${chunk.preMerge}..${tip}\` lists. Plant that one change again, and only it, then run \`${input.testCommand}\`, then restore the file (\`git checkout -- <file>\`) and check no tracked changes remain.
+The chunk's source files are among those \`git diff --name-only ${chunk.preMerge}..${tip}\` lists. Plant that one change again, and only it, then run the same command again, then restore the file (\`git checkout -- <file>\`) and check no tracked changes remain.
 
 Return \`caught\`: true only if a test failed with the change in place. A crash before any test runs is not a catch. Commit nothing and publish no branch.`
 }

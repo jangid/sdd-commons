@@ -25,19 +25,19 @@ Read `docs/.sdd-version`. The project must be the root of its git repository
 - **It says `5`.** Set up; create `.sdd/config.toml` as below if it is missing.
 - **It holds an older number.** The project still uses the 0.x layout. Stop and
   point the operator to `sdd:migrate`; write no spec beside the old corpus.
-- **There is no marker** (and no `.sdd/config.toml`). This is a project's first
-  sdd feature, and setting it up is part of this conversation. Detect the test
-  command and where source and tests live — a Makefile `test` target,
-  `package.json` scripts, `pyproject.toml` or `pytest.ini`, `Cargo.toml`,
-  `go.mod` and the existing test directories are the usual tells — then
-  propose what you found and ask the operator to confirm or correct the test
-  command and the test globs. Write `.sdd/config.toml` in this shape:
+- **There is no marker** (and no `.sdd/config.toml`). This is the project's
+  first sdd feature; set it up now. Detect the test command and where source
+  and tests live — a Makefile `test` target, `package.json` scripts,
+  `pyproject.toml` or `pytest.ini`, `Cargo.toml`, `go.mod` and the existing
+  test directories are the usual tells — then propose what you found and ask
+  the operator to confirm or correct it. Write `.sdd/config.toml` in this shape:
 
   ```toml
   test_command = "make test"
   source_globs = ["src/**"]
   test_globs = ["tests/**"]
   mutation_command = ""        # optional diff-scoped mutation tool; empty means none
+  focused_test_command = ""    # optional, for a slow suite: e.g. "pytest {files}"
   ```
 
   Run `git check-ignore -q .sdd/config.toml` (exit 1: not ignored). If ignored,
