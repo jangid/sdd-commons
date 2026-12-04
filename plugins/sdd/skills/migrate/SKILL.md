@@ -5,8 +5,8 @@ description: Moves a project from the 0.x sdd layout (markers 1 to 4, or 0.x doc
 
 # Migrating to marker 5
 
-This never deletes or rewrites an old document, never touches code or tests,
-and never pushes. Below, the migration's own outputs are exactly:
+This never deletes or rewrites an old document, never pushes, and changes code
+or tests only as step 4 allows. Below, the migration's own outputs are exactly:
 `.sdd/config.toml`; step 1's `.gitignore` edits (the `!.sdd/config.toml` rule,
 and a rule `.sdd/` turned into `.sdd/*`); each draft `docs/sdd/<feature>/spec.md`;
 and `docs/.sdd-version`.
@@ -15,21 +15,20 @@ and `docs/.sdd-version`.
 
 These refusals come first and change nothing; refuse unless each holds:
 
-1. **A git repository.** If `git rev-parse --is-inside-work-tree` fails, this is
-   not a git repository: stop.
+1. **A git repository.** If `git rev-parse --is-inside-work-tree` fails, stop:
+   not a git repository.
 2. **Not migrated yet.** If `docs/.sdd-version` holds a committed `5`, stop: it
    is already migrated (the operator may still ask for step 5 alone). An
    uncommitted `5` is an earlier run that stopped before its commit: carry on.
 3. **The old layout is there.** With no marker and none of `docs/requirements/`,
    `docs/ws/`, `docs/handoff/` or `docs/plan.md`, it has no 0.x documents: stop
    and point to `sdd:spec`, which sets a new project up.
-4. **No uncommitted work of the operator's.**
-   `git status --porcelain --untracked-files=all` may list only
-   the migration's own outputs (an interrupted run's). Anything else: stop;
-   their work must not be mixed into the migration's one reviewable commit.
+4. **No uncommitted work of the operator's.** `git status --porcelain
+   --untracked-files=all` may list only the migration's own outputs (an
+   interrupted run's). Anything else: stop; it must not mix into the one commit.
 
-The old marker only picks where step 3 reads (none to `3`: flat; `4`: per
-workstream). Each step keeps output that already exists, so a re-run resumes.
+The old marker picks where step 3 reads (none to `3`: flat; `4`: per workstream).
+Each step keeps output that already exists, so a re-run resumes.
 
 ### 1. Write `.sdd/config.toml`
 
@@ -47,8 +46,7 @@ and hook read it in every worktree; offer to add `!.sdd/config.toml` to
 ### 2. Leave the old documents where they are
 
 `docs/requirements/`, `docs/spec/`, `docs/research/`, `docs/ws/`, `docs/handoff/`,
-`docs/plan.md`, `docs/plan-history/` and `docs/verification.md` stay as they
-are: they are the project's history, and the new layout does not read them.
+`docs/plan.md`, `docs/plan-history/`, `docs/verification.md`: history, never read.
 
 ### 3. Draft a spec for each cycle in flight
 
@@ -89,6 +87,8 @@ The operator finishes each draft with `sdd:spec`; say which got one, and why.
 Last, so an interrupted run reads as unmigrated. Write `5`, then stage by name
 every uncommitted path of the migration's own outputs, whichever run wrote it:
 `git commit -m "chore(sdd): migrate to marker 5" -- <those paths>`.
+A project test or instruction file may pin the old marker and now be wrong:
+name each and ask before changing it; an agreed change is its own later commit.
 
 ### 5. Offer the baseline (optional)
 
