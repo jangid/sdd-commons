@@ -11,13 +11,17 @@ Rules, applied in order; the first that matches wins:
   2. `.sdd/config.toml` missing or unreadable at the repository root -> allow.
   3. The path lies outside the repository at `cwd` -> allow.
   4. test-writer, path is not a test path -> deny.
-  5. implementer, path is a test path that exists at the agent's start commit -> deny
-     (it may add test files but not change existing ones).
-  6. Otherwise -> allow.
+  5. implementer, path under `.sdd/` or `docs/sdd/` (the run's own record) -> deny.
+  6. implementer, path is a test path that exists at the agent's start commit -> deny
+     (it may add test files but not change existing ones), unless the implementer
+     owns it: it did not exist at the feature base and no `test(` commit touched it.
+  7. Otherwise -> allow.
 
 The start commit is `refs/worktree/sdd-start`, which each agent sets as its first
 step (`git update-ref refs/worktree/sdd-start HEAD`; refs/worktree/* is private to
 each worktree). When the ref is absent the hook uses HEAD, which is stricter.
+The feature base is `refs/worktree/sdd-base`, set in the same first step; when it is
+absent no test counts as the implementer's own, as before the rule existed.
 
 This hook is best-effort. It installs in every project that has the plugin, so
 anything it does not positively recognise is allowed, and any internal error is an
@@ -40,6 +44,7 @@ TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
 ALLOW = ("allow", "")
 ROLES = ("implementer", "test-writer")
 START_REF = "refs/worktree/sdd-start"
+BASE_REF = "refs/worktree/sdd-base"
 
 
 def role_of(agent_type: str | None) -> str | None:
@@ -79,6 +84,11 @@ def _start_commit(cwd: str) -> str:
     return start or "HEAD"
 
 
+def _base_commit(cwd: str) -> str | None:
+    """The feature base the agent recorded (`refs/worktree/sdd-base`), or None."""
+    return _git(cwd, "rev-parse", "--verify", "--quiet", f"{BASE_REF}^{{commit}}")
+
+
 def _exists_at(cwd: str, start: str, rel: str) -> bool:
     """True when `rel` exists in the tree of commit `start`."""
     return _git(cwd, "cat-file", "-e", f"{start}:{rel}") is not None
@@ -92,7 +102,7 @@ def _decide(payload: dict) -> tuple[str, str]:
     # Import only now, so calls with no role never load it; a failed import is an allow
     # (decide catches it).
     sys.path.insert(0, str(TOOLS_DIR))
-    from sddcheck import SddError, is_test_path, load_config
+    from sddcheck import SddError, implementer_owns, is_sdd_state, is_test_path, load_config
 
     cwd = payload.get("cwd")
     if not isinstance(cwd, str) or not cwd:
@@ -118,8 +128,14 @@ def _decide(payload: dict) -> tuple[str, str]:
         if not is_test_path(cfg, rel):
             return "deny", f"test-writer may write only under: {', '.join(cfg.test_globs)}"
         return ALLOW
+    if is_sdd_state(rel):
+        return "deny", f"implementer may not change SDD state: {rel}"
     if is_test_path(cfg, rel) and _exists_at(cwd, _start_commit(cwd), rel):
-        return "deny", f"implementer may add test files but not change existing ones: {rel}"
+        base = _base_commit(cwd)
+        # A test the implementer added in an earlier job is still its own (the gate's
+        # rule, `implementer_owns`); without the base ref nothing can say so: deny.
+        if base is None or not implementer_owns(root, base, "HEAD", rel):
+            return "deny", f"implementer may add test files but not change existing ones: {rel}"
     return ALLOW
 
 

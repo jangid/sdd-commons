@@ -139,6 +139,31 @@ class WriteGuardTest(unittest.TestCase):
         commit(repo, "test(x): add", {"tests/test_mine.py": "def test_mine():\n    pass\n"})
         self.assertEqual(decide(payload(repo, "sdd:implementer", "tests/test_mine.py"))[0], "deny")
 
+    def test_implementer_may_edit_its_own_test_from_an_earlier_job(self):
+        """With refs/worktree/sdd-base: a test added after the base by an implementer
+        commit, and never touched by a test( commit, stays the implementer's."""
+        repo = make_repo(self.tmp)
+        base = git(repo, "rev-parse", "HEAD")
+        commit(repo, "feat(f): add", {"tests/test_impl.py": "a\n"})
+        commit(repo, "feat(f): add more", {"tests/test_shared.py": "a\n"})
+        commit(repo, "test(f): extend", {"tests/test_shared.py": "a\nb\n"})
+        wt = Path(self._d2.name) / "wt"
+        git(repo, "worktree", "add", "-q", "-b", "agent", str(wt))
+        git(wt, "update-ref", "refs/worktree/sdd-start", "HEAD")
+        # No base ref yet: everything at the start commit is protected, as before.
+        self.assertEqual(decide(payload(wt, "sdd:implementer", "tests/test_impl.py"))[0], "deny")
+        git(wt, "update-ref", "refs/worktree/sdd-base", base)
+        self.assertEqual(decide(payload(wt, "sdd:implementer", "tests/test_impl.py"))[0], "allow")
+        self.assertEqual(decide(payload(wt, "sdd:implementer", "tests/test_shared.py"))[0], "deny")
+        self.assertEqual(decide(payload(wt, "sdd:implementer", "tests/test_app.py"))[0], "deny")
+
+    def test_implementer_may_not_write_sdd_state(self):
+        repo = make_repo(self.tmp)
+        for rel in ("docs/sdd/f/sabotage.json", "docs/sdd/f/plan.md", ".sdd/config.toml"):
+            verdict, reason = decide(payload(repo, "sdd:implementer", rel))
+            self.assertEqual(verdict, "deny", rel)
+            self.assertEqual(reason, f"implementer may not change SDD state: {rel}")
+
     def test_symlinked_cwd_prefix_mismatch(self):
         """cwd reached through a symlink while file_path is the real path (macOS /private)."""
         repo = make_repo(self.tmp)

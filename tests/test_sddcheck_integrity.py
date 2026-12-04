@@ -88,6 +88,17 @@ class BranchTests(IntegrityBase):
         with self.assertRaises(SddError):
             check_branch(self.repo, self.cfg, "reviewer", self.start, "HEAD")
 
+    def test_implementer_may_not_change_sdd_state(self):
+        # The spec, plan, ledger and config are the operator's and the run's, never
+        # the implementer's: a changed ledger could close a survivor.
+        commit(self.repo, "feat(f): x", {
+            "docs/sdd/f/sabotage.json": "{}\n", ".sdd/config.toml": 'test_command = "true"\n',
+        })
+        self.assertEqual(self.branch("implementer"), [
+            ".sdd/config.toml is SDD state (the implementer may not change it)",
+            "docs/sdd/f/sabotage.json is SDD state (the implementer may not change it)",
+        ])
+
     def test_cli(self):
         commit(self.repo, "feat(f): y", {"tests/test_app.py": "weakened\n"})
         base = ["--root", self.repo, "test-integrity", "--start", self.start, "--head", "HEAD"]
@@ -100,6 +111,67 @@ class BranchTests(IntegrityBase):
         self.assertEqual(r.returncode, 2)
 
 
+class OwnershipTests(IntegrityBase):
+    """With --base (and, for the test writer, --feature) each role may change only
+    the tests it owns: the test writer not a test that existed at the base unless the
+    spec lists behaviour that changes; the implementer a test it added itself."""
+
+    def setUp(self):
+        super().setUp()
+        self.base = self.start  # tests/test_app.py existed here
+
+    def owned(self, role, changes="None.", start=None):
+        write_spec(self.repo, "f", changes=changes)
+        return check_branch(
+            self.repo, self.cfg, role, start or self.start, "HEAD", feature="f", base=self.base
+        )
+
+    def test_test_writer_may_not_change_a_test_from_before_the_feature(self):
+        commit(self.repo, "test(f): extend", {"tests/test_app.py": "def test_more(): pass\n"})
+        line = "tests/test_app.py existed at the feature base (the spec lists no behaviour that changes)"
+        self.assertEqual(self.owned("test-writer"), [line])
+        self.assertEqual(self.owned("test-writer", changes="- app returns 2"), [])
+        # Without --feature and --base the per-branch check stays as it was.
+        self.assertEqual(self.branch("test-writer"), [])
+
+    def test_test_writer_deleting_or_renaming_a_base_test_is_a_finding(self):
+        git(self.repo, "mv", "tests/test_app.py", "tests/test_moved.py")
+        git(self.repo, "commit", "-q", "-m", "test(f): move")
+        self.assertEqual(len(self.owned("test-writer")), 1)
+
+    def test_test_writer_may_change_tests_written_during_the_feature(self):
+        start = commit(self.repo, "test(f): add", {"tests/test_new.py": "a\n"})
+        commit(self.repo, "test(f): fix", {"tests/test_new.py": "b\n"})
+        self.assertEqual(self.owned("test-writer", start=start), [])
+
+    def test_implementer_may_change_a_test_it_added(self):
+        start = commit(self.repo, "feat(f): add", {"tests/test_impl.py": "a\n"})
+        commit(self.repo, "fix(f): tweak", {"tests/test_impl.py": "b\n"})
+        self.assertEqual(self.owned("implementer", start=start), [])
+        # Without --base the file existed at start, so it is still a finding.
+        self.assertEqual(
+            check_branch(self.repo, self.cfg, "implementer", start, "HEAD"), ["tests/test_impl.py"]
+        )
+
+    def test_implementer_may_not_change_a_test_the_test_writer_touched(self):
+        commit(self.repo, "feat(f): add", {"tests/test_impl.py": "a\n"})
+        start = commit(self.repo, "test(f): extend", {"tests/test_impl.py": "a\nb\n"})
+        commit(self.repo, "fix(f): weaken", {"tests/test_impl.py": "a\n"})
+        self.assertEqual(self.owned("implementer", start=start), ["tests/test_impl.py"])
+
+    def test_implementer_may_not_change_a_test_from_the_base(self):
+        commit(self.repo, "fix(f): weaken", {"tests/test_app.py": "weak\n"})
+        self.assertEqual(self.owned("implementer"), ["tests/test_app.py"])
+
+    def test_cli_takes_feature_and_base(self):
+        write_spec(self.repo, "f")
+        commit(self.repo, "test(f): extend", {"tests/test_app.py": "more\n"})
+        r = run_cli("--root", self.repo, "test-integrity", "--role", "test-writer",
+                    "--start", self.start, "--head", "HEAD", "--feature", "f", "--base", self.base)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("tests/test_app.py existed at the feature base", r.stdout)
+
+
 class HistoryTests(IntegrityBase):
     def history(self, changes):
         return check_history(self.repo, self.cfg, self.spec(changes), self.start, "HEAD")
@@ -108,6 +180,19 @@ class HistoryTests(IntegrityBase):
         commit(self.repo, "test(f): add", {"tests/test_new.py": "a\n"})
         sha = commit(self.repo, "fix(f): tweak", {"tests/test_new.py": "b\n"})
         self.assertEqual(self.history("None."), ([f"{sha[:7]} tests/test_new.py"], []))
+
+    def test_implementer_may_change_its_own_test(self):
+        # Added by an implementer commit after the base, never touched by a test( commit.
+        commit(self.repo, "feat(f): add", {"tests/test_impl.py": "a\n"})
+        commit(self.repo, "fix(f): tweak", {"tests/test_impl.py": "b\n"})
+        commit(self.repo, "fix(f): drop", {"tests/test_impl.py": None})
+        self.assertEqual(self.history("None."), ([], []))
+
+    def test_implementer_change_to_a_test_the_test_writer_touched_is_a_violation(self):
+        commit(self.repo, "feat(f): add", {"tests/test_impl.py": "a\n"})
+        commit(self.repo, "test(f): extend", {"tests/test_impl.py": "a\nb\n"})
+        sha = commit(self.repo, "fix(f): weaken", {"tests/test_impl.py": "a\n"})
+        self.assertEqual(self.history("None."), ([f"{sha[:7]} tests/test_impl.py"], []))
 
     def test_test_commit_on_base_test_needs_declared_change(self):
         sha = commit(self.repo, "test(f): update", {"tests/test_app.py": "new expectation\n"})

@@ -13,13 +13,11 @@ interface the plan says, rather than what seems convenient.
 
 ## First, on every job
 
-Your worktree does not start where the run is. Before anything else:
-
-1. `git reset --hard <sha or branch>`, exactly as your prompt gives it.
-2. `git update-ref refs/worktree/sdd-start HEAD`. The write-guard hook reads
-   this ref to know which test files existed when you started.
-
-If it gives neither, stop and report that: an unknown base cannot be merged.
+Your worktree does not start where the run is. Before anything else, run the
+`git reset --hard` and `git update-ref` commands your prompt opens with, exactly
+as given: the write-guard hook reads those refs to know which test files existed
+when you started and at the feature's base. If the prompt gives no reset
+target, stop and report that: an unknown base cannot be merged.
 
 ## What to write
 
@@ -36,9 +34,10 @@ conventions of the surrounding code. You write:
   a token in yours.
 
 Never modify or delete a test file that existed at your start commit (the hook
-denies it; the gate catches it through the shell). Never edit `spec.md` or
-`plan.md`: if the interface cannot work or the spec leaves a choice open, say
-so in your report. A repair job gives you a ruling or a behaviour description
+denies it; the gate catches it through the shell), except one you added in an
+earlier job of this feature that the test writer has never committed to: that
+one is yours to change. Never edit anything under `docs/sdd/` or `.sdd/`: if the
+interface cannot work or the spec leaves a choice open, say so in your report. A repair job gives you a ruling or a behaviour description
 ("for input X the result is Y where the spec requires Z"); make it hold.
 
 ## Finish

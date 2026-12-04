@@ -6,6 +6,7 @@ Usage:
     sddcheck.py [--root DIR] spec-hash FEATURE  print the sha256 of the feature's spec.md
     sddcheck.py [--root DIR] ac-coverage FEATURE  print each criterion id no test names (exit 1 if any)
     sddcheck.py [--root DIR] test-integrity --role ROLE --start SHA --head REF
+                                              [--feature FEATURE] [--base SHA]
                                               print each path ROLE may not change (exit 1 if any)
     sddcheck.py [--root DIR] sabotage FEATURE   print each open sabotage-ledger id (exit 1 if any)
     sddcheck.py [--root DIR] gate FEATURE --base SHA
@@ -429,36 +430,113 @@ def _names_ac(root: Path, commit: str, rel: str) -> bool:
     return bool(_ANY_AC_RE.search(done.stdout.decode("utf-8", errors="ignore")))
 
 
-def check_branch(root: Path, cfg: Config, role: str, start: str, head: str) -> list[str]:
+def is_sdd_state(rel: str) -> bool:
+    """True for paths the build's agents may not change: `.sdd/` and `docs/sdd/`.
+
+    The config, spec, plan, ledger and report are the operator's or the run's own
+    record; an implementer that edited them could, say, close a survivor in the ledger.
+    """
+    return rel.startswith((".sdd/", "docs/sdd/"))
+
+
+def _exists_at(root: Path, commit: str, rel: str) -> bool:
+    """Whether `rel` is in the tree of `commit`."""
+    return _git(root, "cat-file", "-e", f"{commit}:{rel}").returncode == 0
+
+
+def _test_commit_paths(root: Path, base: str, head: str) -> set[str]:
+    """Every path a non-merge `test(` commit in `base..head` added, changed or removed.
+
+    The test writer's commits are told apart by that subject prefix (the history check
+    trusts it the same way). Both sides of a rename count as touched.
+    """
+    revs = _git(root, "rev-list", "--no-merges", "--format=%s", f"{base}..{head}")
+    if revs.returncode != 0:
+        raise SddError(f"git rev-list failed in {root}: {revs.stderr.decode().strip()}")
+    touched: set[str] = set()
+    lines = revs.stdout.decode("utf-8", errors="replace").splitlines()
+    # `--format` output alternates a `commit <sha>` line with the subject line.
+    for header, subject in zip(lines[::2], lines[1::2]):
+        if subject.startswith("test("):
+            sha = header.split()[1]
+            for _, paths in _name_status(root, f"{sha}^", sha):
+                touched.update(paths)
+    return touched
+
+
+def implementer_owns(root: Path, base: str, head: str, rel: str) -> bool:
+    """Whether the test path `rel` is the implementer's own, so it may change it.
+
+    A test that did not exist at the feature `base` and that no `test(` commit in
+    `base..head` has touched was added by the implementer itself: nobody else can
+    change it (the test writer's tree may never contain it), so barring the
+    implementer too would freeze it for good.
+    """
+    return not _exists_at(root, base, rel) and rel not in _test_commit_paths(root, base, head)
+
+
+def check_branch(
+    root: Path,
+    cfg: Config,
+    role: str,
+    start: str,
+    head: str,
+    feature: str | None = None,
+    base: str | None = None,
+) -> list[str]:
     """Gate check 3, branch form: what `role` changed that it may not, in `start..head`.
 
     implementer: test paths that existed at `start` and were modified, deleted or
-    renamed (a rename reports the old path; added tests are fine). Also, every test
+    renamed (a rename reports the old path; added tests are fine), except, when
+    `base` is given, tests the implementer owns (`implementer_owns`). Also, every test
     path added or modified whose content at `head` names any `AC-<feature>-<n>`
     token, reported as "<path> names an acceptance criterion (only the test
     writer's tests may)": a test written beside the code must not be what covers
-    a criterion.
+    a criterion. And every changed path under `.sdd/` or `docs/sdd/` (`is_sdd_state`).
     test-writer: every changed path that is not a test path (both sides of a rename).
+    When `feature` and `base` are both given, also every test path that existed at
+    `base` and was modified, deleted or renamed, unless the feature's spec declares
+    behaviour that changes: the rule `check_history` applies, checked here per branch
+    so the run can still repair it rather than fail at the gate.
     `head` must descend from `start`; otherwise the single finding says so, because
     the diff would then include unrelated work. Unknown refs or roles raise SddError.
     """
     if role not in ("implementer", "test-writer"):
         raise SddError(f"unknown role {role!r} (implementer | test-writer)")
     start_sha, head_sha = _require_commit(root, start), _require_commit(root, head)
+    base_sha = _require_commit(root, base) if base else None
     if _git(root, "merge-base", "--is-ancestor", start_sha, head_sha).returncode != 0:
         return [f"{head} does not descend from {start}"]
+    # Only the test writer with both arguments is held to the base rule.
+    spec = load_spec(root, feature) if role == "test-writer" and feature and base_sha else None
     found: set[str] = set()
     for status, paths in _name_status(root, start_sha, head_sha):
+        old, new = paths[0], paths[-1]  # equal unless renamed or copied
         if role == "implementer":
             # Anything but an add touches a path that existed at start (old path first).
-            if status != "A" and is_test_path(cfg, paths[0]):
-                found.add(paths[0])
+            if status != "A" and is_test_path(cfg, old):
+                if base_sha is None or not implementer_owns(root, base_sha, head_sha, old):
+                    found.add(old)
             # The path as it stands at head (a rename's new side); deletions have none.
-            new = paths[-1]
             if status != "D" and is_test_path(cfg, new) and _names_ac(root, head_sha, new):
                 found.add(f"{new} names an acceptance criterion (only the test writer's tests may)")
+            found.update(
+                f"{p} is SDD state (the implementer may not change it)"
+                for p in paths
+                if is_sdd_state(p)
+            )
         else:
             found.update(p for p in paths if not is_test_path(cfg, p))
+            if (
+                spec is not None
+                and not spec.changes_behaviour
+                and status != "A"
+                and is_test_path(cfg, old)
+                and _exists_at(root, base_sha, old)
+            ):
+                found.add(
+                    f"{old} existed at the feature base (the spec lists no behaviour that changes)"
+                )
     return sorted(found)
 
 
@@ -468,7 +546,9 @@ def check_history(
     """Gate check 3, history form: `(violations, allowed)` over the commits of `base..head`.
 
     A non-merge commit whose subject does not start `test(` that modifies, deletes or
-    renames a test path is a violation; a `test(` commit doing so to a path that
+    renames a test path is a violation, unless the path did not exist at `base` and no
+    `test(` commit in the range touches it (the implementer's own test, see
+    `implementer_owns`); a `test(` commit doing so to a path that
     existed at `base` is allowed when the spec declares changing behaviour, else a
     violation. Entries read `<sha7> <path>` (old path for renames).
     A merge commit is checked on its result: any test path whose merged content
@@ -485,6 +565,10 @@ def check_history(
         raise SddError(f"git rev-list failed in {root}: {revs.stderr.decode().strip()}")
     violations: list[str] = []
     allowed: list[str] = []
+    # Paths any test( commit touched, for the implementer-owned rule below. Over the
+    # whole range, not "so far": a test the test writer has extended is never again
+    # the implementer's alone, whichever came first.
+    test_touched = _test_commit_paths(root, base_sha, head_sha)
     for line in revs.stdout.decode().splitlines():
         sha, *parents = line.split()
         if len(parents) > 1:
@@ -503,9 +587,13 @@ def check_history(
             if status == "A" or not is_test_path(cfg, old):
                 continue
             entry = f"{sha[:7]} {old}"
+            existed_at_base = _exists_at(root, base_sha, old)
             if not is_test_commit:
-                violations.append(entry)
-            elif _git(root, "cat-file", "-e", f"{base_sha}:{old}").returncode != 0:
+                # The implementer's own test (added after the base, never touched by a
+                # test( commit) is the one test a non-test commit may change.
+                if existed_at_base or old in test_touched:
+                    violations.append(entry)
+            elif not existed_at_base:
                 continue  # the test-writer's own earlier test, not an existing one
             elif spec.changes_behaviour:
                 allowed.append(entry)
@@ -794,6 +882,12 @@ def _build_parser() -> argparse.ArgumentParser:
     integrity.add_argument("--role", required=True, help="implementer | test-writer")
     integrity.add_argument("--start", required=True, help="commit the branch started from")
     integrity.add_argument("--head", required=True, help="branch tip to check")
+    integrity.add_argument(
+        "--feature", help="with --base: hold a test writer to the spec's changing behaviour"
+    )
+    integrity.add_argument(
+        "--base", help="commit the feature branch left main at (decides who owns each test)"
+    )
     sabotage = sub.add_parser("sabotage", help="print each open sabotage-ledger id")
     sabotage.add_argument("feature")
     gate = sub.add_parser(
@@ -825,7 +919,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(ac)
             return 1 if missing else 0
         elif args.command == "test-integrity":
-            found = check_branch(args.root, cfg, args.role, args.start, args.head)
+            found = check_branch(
+                args.root, cfg, args.role, args.start, args.head, args.feature, args.base
+            )
             for line in found:
                 print(line)
             return 1 if found else 0

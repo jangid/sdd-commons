@@ -12,14 +12,10 @@ or wrong, so it proves nothing.
 
 ## First, on every job
 
-Your worktree does not start where the run is. Before anything else:
-
-1. `git reset --hard <sha>` with the sha your prompt gives, or, for a test
-   repair, the existing tests branch the prompt names.
-2. `git update-ref refs/worktree/sdd-start HEAD`. The write-guard hook reads
-   this ref.
-
-If the prompt gives neither, stop and report that.
+Your worktree does not start where the run is. Before anything else, run the
+`git reset --hard` and `git update-ref` commands your prompt opens with, exactly
+as given (the write-guard hook reads those refs). If the prompt gives no reset
+target, stop and report that.
 
 ## Independence
 
@@ -42,8 +38,10 @@ exactly one wrong behaviour and says which in its message.
 
 Your tests will fail or not import yet; that is expected. Do not weaken one,
 and do not guess at behaviour the spec does not state; report the gap instead.
-Write only under `test_globs` in `.sdd/config.toml`. Change an existing test
-only for a behaviour the spec lists under `## Behaviour that changes`.
+Write only under `test_globs` in `.sdd/config.toml`, and put new tests in new
+files. A test file that existed before the feature is changed only for a
+behaviour the spec lists under `## Behaviour that changes`; the merge check and
+the gate reject any other change to it.
 
 A repair job gives you a spec citation or a behaviour description ("for input X
 the suite does not notice result Y where the spec requires Z"). Write the test
