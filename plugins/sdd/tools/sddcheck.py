@@ -4,6 +4,7 @@
 Usage:
     sddcheck.py [--root DIR] status [FEATURE]   one `<feature>\\t<phase>` line per feature
     sddcheck.py [--root DIR] spec-hash FEATURE  print the sha256 of the feature's spec.md
+    sddcheck.py [--root DIR] ac-coverage FEATURE  print each criterion id no test names (exit 1 if any)
     sddcheck.py --help
 
 `--root` is the repository root (default: the current directory). Every subcommand
@@ -18,15 +19,15 @@ Phases, in the order they are decided (first match wins):
     no-spec, spec-draft, spec-approved, plan-stale, building, built,
     then the report's own status (pass | fail | blocked).
 
-The file has three bounded sections: PARSING (on-disk formats -> dataclasses),
-PHASE (what state a feature is in) and CLI. Gate checks are added between
-PHASE and CLI.
+The file has four bounded sections: PARSING (on-disk formats -> dataclasses),
+PHASE (what state a feature is in), GATE CHECKS and CLI.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import re
+import subprocess
 import sys
 import tomllib
 from dataclasses import dataclass
@@ -259,6 +260,50 @@ def feature_phase(root: Path, feature: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# GATE CHECKS
+# ---------------------------------------------------------------------------
+
+
+def _tracked_files(root: Path) -> list[str]:
+    """Repo-relative paths of every file git tracks (`git ls-files -z`)."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            check=True,
+            capture_output=True,
+        ).stdout
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise SddError(f"cannot list tracked files in {root}: {exc}") from None
+    return [p for p in out.decode("utf-8", errors="replace").split("\0") if p]
+
+
+def check_ac_coverage(root: Path, cfg: Config, spec: Spec) -> list[str]:
+    """Gate check 2: the spec's criterion ids that no tracked test file names.
+
+    Matching rule: only tracked files matching `test_globs` count (so a token in
+    source, docs or an untracked scratch file never satisfies a criterion). A token
+    matches only when neither neighbouring character is a letter, digit or hyphen,
+    so `AC-auth-1` is not found inside `AC-auth-10`, `AC-auth-v2-1` or `XAC-auth-1`.
+    Files are read as UTF-8 with undecodable bytes ignored. Returns the missing ids
+    in spec order.
+    """
+    found = ""
+    for rel in _tracked_files(root):
+        path = root / rel
+        if not is_test_path(cfg, rel) or not path.is_file():
+            continue  # not a test, or tracked but deleted/replaced by a directory
+        try:
+            found += path.read_text(encoding="utf-8", errors="ignore") + "\n"
+        except OSError:
+            continue  # an unreadable test file names nothing
+    return [
+        ac
+        for ac in spec.ac_ids
+        if not re.search(rf"(?<![A-Za-z0-9-]){re.escape(ac)}(?![A-Za-z0-9-])", found)
+    ]
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -275,6 +320,10 @@ def _build_parser() -> argparse.ArgumentParser:
     status.add_argument("feature", nargs="?")
     spec_hash = sub.add_parser("spec-hash", help="print the sha256 of a feature's spec.md")
     spec_hash.add_argument("feature")
+    coverage = sub.add_parser(
+        "ac-coverage", help="print each acceptance-criterion id that no test names"
+    )
+    coverage.add_argument("feature")
     return parser
 
 
@@ -292,6 +341,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{feature}\t{feature_phase(args.root, feature)}")
         elif args.command == "spec-hash":
             print(load_spec(args.root, args.feature).sha256)
+        elif args.command == "ac-coverage":
+            cfg = load_config(args.root)
+            missing = check_ac_coverage(args.root, cfg, load_spec(args.root, args.feature))
+            for ac in missing:
+                print(ac)
+            return 1 if missing else 0
     except SddError as exc:
         print(f"sddcheck: {exc}", file=sys.stderr)
         return 2
