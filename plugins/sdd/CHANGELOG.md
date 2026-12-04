@@ -5,6 +5,16 @@ plugin's source root, so a consumer's install delivers it). All notable
 changes to the plugin are listed here. Versions follow semver as read from
 `plugins/sdd/.claude-plugin/plugin.json`.
 
+## 1.1.0 — 2026-12-05
+
+- `/sdd:spec` splits an idea or document that holds several features before
+  writing any spec: it proposes the features in build order, asks the operator
+  to confirm the list, records it in `docs/sdd/features.md` (feature, scope,
+  the part of the source it covers, dependencies) and then specs one feature.
+- `/sdd:status` lists mapped features that have no spec yet.
+- `/sdd:migrate` asks before changing a project test or instruction file that
+  pins the old marker.
+
 ## 1.0.0 — 2026-12-04 (breaking)
 
 SDD is rewritten in place around a two-command cycle: `/sdd:spec` to an approved

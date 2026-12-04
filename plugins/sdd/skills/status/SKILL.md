@@ -35,6 +35,11 @@ For each feature, say its phase in plain words and the one next command:
 | `fail` | The gate found a problem | Read the `## Gate` section of `report.md`; fix the cause, or re-run `sdd:build` |
 | `blocked` | The build stopped on something it may not settle; this outranks every phase above, so chunks may be unticked or the spec mid-amendment | Read the report's `## Blocked` section and act on its next step (a `spec` question: amend and re-approve with `sdd:spec`); then `sdd:build` |
 
+If `docs/sdd/features.md` exists, it is the map of a larger idea: also list
+each feature in its table that has no `docs/sdd/<feature>/spec.md` as not
+started, next `sdd:spec`, and name any feature it depends on that is not yet
+`pass`.
+
 For `building`, the chunk count is useful: count the ticked and unticked
 `- [ ] **C<n>**` lines in `docs/sdd/<feature>/plan.md`. For `blocked` and
 `fail`, quote the one line of the report that names the cause, so the
