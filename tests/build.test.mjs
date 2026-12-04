@@ -1212,3 +1212,75 @@ test('a runner reporting fails on a test that did not run confirms nothing', asy
   assert.deepEqual(result.review.unverified.map((f) => f.id), ['R1-1'])
   assert.ok(!labels(calls).some((l) => l.startsWith('finding-fix:')))
 })
+
+// ---------------------------------------------------------------------------
+// Review fix round 1 (Task 10)
+// ---------------------------------------------------------------------------
+
+test('each finding test goes in a new file of its own, named after the finding', async () => {
+  const { calls } = await build(
+    { chunks: [C('C1')] },
+    { review: firstRound([F('CLAIM-1'), F('CLAIM-2')]), 'finding-run:R1-2': (n) => (n === 1 ? NOT_LOADED : RAN(true)) },
+  )
+  for (const [id, file] of [['R1-1', 'r1_1'], ['R1-2', 'r1_2']]) {
+    const p = prompt(calls, `finding-test:${id}`)
+    assert.ok(p.includes(file), `${id} names ${file}`)
+    assert.match(p, /one new test file/)
+    assert.match(p, /test_globs/)
+    assert.match(p, /[Cc]hange no existing file/)
+  }
+  const retry = prompt(calls, 'finding-test:R1-2', 1)
+  assert.match(retry, /same file/)
+  assert.ok(retry.includes('r1_2'))
+})
+
+test('kill tests of one chunk are written one after another, each from the refreshed tests sha', async () => {
+  // Two survivors of C1: the second kill test starts from the tests sha the
+  // merge of the first one reported, never from the sha the first started from.
+  const { calls } = await build({ chunks: [C('C1')] }, { sabotage: SAB(E('B1', false), E('B2', false)) })
+  assert.ok(prompt(calls, 'kill-test:C1:C1-1').includes('git reset --hard sha-merge:C1-1-tests'))
+  assert.ok(prompt(calls, 'kill-test:C1:C1-2').includes('git reset --hard sha-merge:C1-2-tests'))
+  assert.ok(index(calls, 'verify-kill:C1:C1-1') < index(calls, 'kill-test:C1:C1-2'))
+})
+
+test('the finding runner judges a missing name against the plan and the spec', async () => {
+  const { calls } = await build({ chunks: [C('C1')] }, { review: firstRound([F('CLAIM-1')]) })
+  const p = prompt(calls, 'finding-run:R1-1')
+  assert.ok(p.includes('docs/sdd/f/spec.md') && p.includes('docs/sdd/f/plan.md'))
+  assert.match(p, /Interface:/)
+  assert.match(p, /invented/)
+})
+
+test('a fix whose merge conflicted is told the tree holds only the test', async () => {
+  const conflicted = await build(
+    { chunks: [C('C1')] },
+    { review: firstRound([F('CLAIM-1')]), 'suite:1:R1-1': (n) => (n === 1 ? CONFLICT('impl', ['src/x.py']) : PASS) },
+  )
+  const p = prompt(conflicted.calls, 'finding-fix:R1-1', 1)
+  assert.ok(p.includes('src/x.py'))
+  assert.ok(!p.includes('merged with your earlier fix'))
+  assert.match(p, /holds the confirming test .* but not your earlier fix/s)
+  const failed = await build(
+    { chunks: [C('C1')] },
+    { review: firstRound([F('CLAIM-1')]), 'suite:1:R1-1': (n) => (n === 1 ? FAIL : PASS) },
+  )
+  assert.ok(prompt(failed.calls, 'finding-fix:R1-1', 1).includes('merged with your earlier fix'))
+})
+
+test('survivors on a block other than kill exhaustion say why they are open', async () => {
+  const killing = await build(
+    { chunks: [C('C1')] },
+    { sabotage: SAB(E('B1', false), E('B2', false)), 'kill-test:C1:C1-1': null },
+  )
+  assert.deepEqual(killing.result.sabotage.map((e) => [e.id, e.outcome, e.reason]), [
+    ['C1-1', 'survived', 'kill interrupted by a block'],
+    ['C1-2', 'survived', 'not attempted: the run stopped at C1-1'],
+  ])
+  const classify = await build({ chunks: [C('C1')] }, { sabotage: SAB(E('B1', false)), classify: null })
+  assert.match(classify.result.sabotage[0].reason, /^not attempted/)
+})
+
+test('the header lists suite among the agents that commit on the feature branch', async () => {
+  const source = await readFile(BUILD, 'utf8')
+  assert.ok(source.includes('(plan, merge, suite, replan, close, rewind)'))
+})

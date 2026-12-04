@@ -76,7 +76,7 @@ export const meta = {
 // The feature-branch tip. A worktree agent does not start at the session's
 // commit (it starts at the remote default branch), so every worktree agent is
 // told to `git reset --hard` to an explicit target first. Agents that commit on
-// the feature branch (plan, merge, replan, close, rewind) run without isolation in the
+// the feature branch (plan, merge, suite, replan, close, rewind) run without isolation in the
 // session's checkout and each returns the new tip as `head`; the latest one is
 // the tip from then on. Of those, only `replan` and `rewind` are told to
 // reset: each rewinds the feature branch to the tip before the chunk's merges.
@@ -613,7 +613,14 @@ async function sabotage(chunk, entry) {
   const survivors = entries.filter((e) => e.outcome === 'survived')
   if (survivors.length === 0) return entries
 
-  const {rulings} = await dispatch(`classify:${chunk.id}`, classifyPrompt(chunk, survivors), {phase: 'Sabotage', schema: CLASSIFY})
+  // Every survivor still open when a block ends the run says why, for the report.
+  let rulings
+  try {
+    ;({rulings} = await dispatch(`classify:${chunk.id}`, classifyPrompt(chunk, survivors), {phase: 'Sabotage', schema: CLASSIFY}))
+  } catch (err) {
+    for (const e of survivors) e.reason = 'not attempted: the run stopped before any kill'
+    throw err
+  }
   // Only an equivalent ruling with a reason settles a survivor (the gate keeps
   // a reasonless one open); a survivor without a ruling stays real.
   for (const r of rulings) {
@@ -627,7 +634,14 @@ async function sabotage(chunk, entry) {
   // Each kill round merges onto the feature branch, so survivors go one at a time.
   const real = survivors.filter((e) => e.outcome === 'survived')
   for (const [i, e] of real.entries()) {
-    const killed = await kill(chunk, e, entry)
+    let killed
+    try {
+      killed = await kill(chunk, e, entry)
+    } catch (err) {
+      e.reason = 'kill interrupted by a block'
+      for (const rest of real.slice(i + 1)) rest.reason = `not attempted: the run stopped at ${e.id}`
+      throw err
+    }
     if (killed === null) return null
     if (killed) {
       e.outcome = 'test-added'
@@ -647,6 +661,10 @@ async function sabotage(chunk, entry) {
  * or null when a plan ruling redid the chunk during a merge.
  */
 async function kill(chunk, e, entry) {
+  // Kill tests never share a reset sha: survivors are killed one at a time and
+  // every round starts from the tests sha the previous merge reported, which
+  // already holds every earlier kill test. Two kill-test branches therefore
+  // never diverge from one commit, and cannot conflict with each other.
   const suffix = `${chunk.id}:${e.id}`
   for (let round = 1; round <= MAX_ATTEMPTS; round++) {
     chunk.testsStart = chunk.testsHead
@@ -1279,9 +1297,14 @@ If nothing is wrong, return an empty \`findings\` list.`
 }
 
 function findingTestPrompt(finding, testsStart, retry) {
+  // Every finding test of a round is written concurrently, often from the same
+  // chunk's tests sha, and is merged onto a tip that may have moved since; a
+  // file of its own keeps two such branches from conflicting with each other
+  // or with later chunks' edits to a shared test file.
+  const file = finding.id.toLowerCase().replace(/-/g, '_')
   // A retry is told only that its test did not load: no output, no source.
   const again = retry
-    ? '\nYour previous test for this did not load: it errored before it ran. Write it again so that it is collected and runs.\n'
+    ? `\nYour previous test for this did not load: it errored before it ran. Rewrite that same file (the one whose name carries \`${file}\`) so that the test is collected and runs.\n`
     : ''
   return `${resetTo(testsStart)}
 A reviewer of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}) reports that the code does not do what the spec requires:
@@ -1289,7 +1312,9 @@ A reviewer of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planP
 ${describeFinding(finding)}
 
 ${again}
-Your tree does not hold the code this is about. Write a test that pins the behaviour the spec requires for this input, so that it fails if the report is right and passes if the code already does what the spec requires. Commit with a subject starting \`test(${FEATURE}):\`, then publish with:
+Your tree does not hold the code this is about. Write a test that pins the behaviour the spec requires for this input, so that it fails if the report is right and passes if the code already does what the spec requires.
+
+Put it in one new test file of its own whose name carries \`${file}\` (for example \`test_${file}\` with the project's usual extension), in a place the project's \`test_globs\` (in .sdd/config.toml) collect. Change no existing file. Commit with a subject starting \`test(${FEATURE}):\`, then publish with:
 
     git branch -f ${findingBranch(finding, 'tests')} HEAD
 
@@ -1301,7 +1326,7 @@ ${abortNote()}`
 function findingRunPrompt(finding) {
   const branch = findingBranch(finding, 'tests')
   return `${resetTo(tip)}
-Run one new test against the feature branch of the sdd feature \`${FEATURE}\`. In your worktree, merge the branch that holds it:
+Run one new test against the feature branch of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). In your worktree, merge the branch that holds it:
 
     git merge --no-ff -m "chore(${FEATURE}): try ${finding.id} test" ${branch}
 
@@ -1309,16 +1334,21 @@ If the merge conflicts, run \`git merge --abort\` and return \`conflict: true\` 
 
 Return \`branch\` (${branch}), \`conflict: false\`, \`ran\` and \`fails\`:
 - \`ran: true\` only if the new test was collected and executed. A test that errors before it runs (a syntax error, a missing fixture, a wrong path) is \`ran: false\`, with \`fails: false\`.
-- A test that runs and fails, including because it calls something that does not exist yet, is \`ran: true, fails: true\`. A test that runs and passes is \`ran: true, fails: false\`.`
+- A test that runs and fails is \`ran: true, fails: true\`. That includes a test that fails because it calls a name that does not exist yet, but only when that name appears on an \`Interface:\` line of the plan or in the spec. A name the test writer invented is \`ran: false\`.
+- A test that runs and passes is \`ran: true, fails: false\`.`
 }
 
 function findingFixPrompt(finding, unit, failed) {
   const tests = branchName(unit, 'tests')
-  const bring = failed
-    ? `Your tree already holds the confirming test from ${tests}, merged with your earlier fix. That merge then failed:
+  // After an implementation conflict the merge of the fix was aborted, so the
+  // tree holds the test alone; after failing tests it holds both.
+  const bring = failed?.conflict
+    ? `Your tree already holds the confirming test from ${tests} (it was merged), but not your earlier fix: merging ${branchName(unit, 'impl')} conflicted in: ${failed.conflictPaths.join(', ')}. Make the fix again on this tree.`
+    : failed
+      ? `Your tree already holds the confirming test from ${tests}, merged with your earlier fix. The test command then failed:
 
-${failed.conflict ? `conflict merging ${branchName(unit, 'impl')} in: ${failed.conflictPaths.join(', ')}` : failed.failures.map((x) => `- ${x.test}: ${x.message}`).join('\n')}`
-    : `The test that confirmed it is on ${tests}. To run it, bring it into your tree without committing it:
+${failed.failures.map((x) => `- ${x.test}: ${x.message}`).join('\n')}`
+      : `The test that confirmed it is on ${tests}. To run it, bring it into your tree without committing it:
 
     git diff HEAD...${tests} | git apply
 
