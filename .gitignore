@@ -17,6 +17,8 @@ Thumbs.db
 node_modules/
 dist/
 build/
+# ...but the sdd:build skill directory is source, not build output.
+!plugins/sdd/skills/build/
 
 # Rust
 target/

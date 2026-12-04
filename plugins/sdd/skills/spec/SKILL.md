@@ -1,0 +1,109 @@
+---
+name: spec
+description: Takes a feature idea through conversation with the operator to one approved spec at docs/sdd/<feature>/spec.md, whose numbered acceptance criteria are what the build's tests are written from; also sets up a project that has never used sdd. Use when starting a new feature, or when amending a spec that a build blocked on or that the operator wants to change. Do not use for a bug fix or small tweak that needs no spec, to build an approved spec (use sdd:build), or to report progress (use sdd:status).
+---
+
+# Writing a feature spec
+
+You and the operator are converging on one file: `docs/sdd/<feature>/spec.md`.
+When the operator approves it, `sdd:build` runs unattended from it. Nobody in
+that run can ask what was meant: the planner, the implementer and the test
+writer each read only this text, and the test writer never sees the code.
+Anything the spec leaves open is either guessed or, if the run notices, ends
+the build `blocked` with a question for the operator. Time spent here is the
+cheapest time in the whole cycle.
+
+Run this as a conversation, not a form. Use plan mode, ask questions, read the
+codebase, search the web — whatever gets the two of you to a clear shared
+picture. Record what you learn that the build will need (an API's real
+behaviour, a constraint in the existing code, a decision and why) in the spec
+itself, under a research or notes section; there is no separate research
+stage.
+
+## Before the first word of the spec
+
+Read `docs/.sdd-version`.
+
+- **It says `5`.** The project is set up; check `.sdd/config.toml` exists and
+  create it as below if it does not.
+- **It holds an older number.** The project still uses the 0.x layout. Stop and
+  point the operator to `sdd:migrate`; do not write a spec beside the old
+  corpus.
+- **There is no marker** (and no `.sdd/config.toml`). This is a project's first
+  sdd feature, and setting it up is part of this conversation. Detect the test
+  command and where source and tests live — a Makefile `test` target,
+  `package.json` scripts, `pyproject.toml` or `pytest.ini`, `Cargo.toml`,
+  `go.mod` and the existing test directories are the usual tells — then
+  propose what you found and ask the operator to confirm or correct the test
+  command and the test globs. Write `.sdd/config.toml` in this shape:
+
+  ```toml
+  test_command = "make test"
+  source_globs = ["src/**"]
+  test_globs = ["tests/**"]
+  mutation_command = ""        # optional diff-scoped mutation tool; empty means none
+  ```
+
+  Confirm with `git check-ignore -q .sdd/config.toml` that git will track it
+  (exit 1 means not ignored). Build agents work in fresh worktrees and the gate
+  and write hook read it from the checkout, so an ignored config silently
+  disables them. Then write `docs/.sdd-version` containing `5`. In an empty
+  repository the stack and test framework are decisions for this first spec,
+  and the build's first chunk sets up the test runner.
+
+The test globs matter: they decide which files the test writer may write, and
+which existing files count as tests the implementer may not touch.
+
+Pick the feature name with the operator: lowercase words joined by single
+hyphens (`recipe-loop`), matching `[a-z0-9]+(-[a-z0-9]+)*`. One feature, one
+directory, one branch. If the session is on the default branch, create and
+switch to a branch named after the feature before committing anything; the
+build refuses to run on the default branch.
+
+## What the spec says
+
+The layout is in `references/spec-template.md`. Intent and non-goals come
+first because they bound everything after; the acceptance criteria are the
+centre.
+
+**Acceptance criteria.** Each is a list item beginning `**AC-<feature>-<n>**`
+(for example `**AC-recipe-loop-3**`), numbered from 1. That token is how the
+gate proves coverage: every criterion must be named by at least one test, and
+the feature name in it stops a later feature's tests from satisfying this
+one. Each criterion states behaviour observable from outside the code, with at
+least one concrete input and its expected result, written so a test could fail
+on it. Push back on a criterion no test could check — "the code is clean",
+"it should be fast" with no number, "handles errors gracefully" — and work
+with the operator until it names what a caller would see. Ask about the
+boundaries and the failures: empty input, the largest input, the malformed
+one, the dependency that is down. The test writer works only from this text,
+so behaviour the spec does not state is behaviour no test will hold.
+
+**Behaviour that changes.** List every existing behaviour this feature
+deliberately alters, or write the single word `None.` under the heading
+`## Behaviour that changes`. During the build, existing tests may change only
+where this section says so, and only by the test writer. Leave out a
+behaviour the feature does alter and the build will hit tests that defend the
+old behaviour and cannot change them: it ends blocked, and the spec has to be
+amended and approved again. Read the code the feature touches and ask
+specifically about this section.
+
+## Approval
+
+The spec is written with `status: draft`. When it is complete, show the
+operator the acceptance criteria and the behaviour-that-changes section and
+ask plainly whether they approve it. Only on a clear yes set `status:
+approved`; anything short of that stays draft. Then commit the spec — with
+`.sdd/config.toml` and `docs/.sdd-version` if you created them — staging those
+paths by name, with a subject like `docs(<feature>): approve spec`.
+
+Approval is the first of the two human gates; the build does not second-guess
+it, and no build run ever edits the spec.
+
+**Editing an approved spec** sets it back to `status: draft` until the
+operator approves it again. Its hash then no longer matches the one recorded
+in any existing `plan.md`, so the next `sdd:build` will ask whether to re-plan.
+This is the normal route after a build blocks with a `spec` question: amend
+the spec to answer it, re-approve, and run `sdd:build` again.
+
+When the spec is committed, tell the operator the next step is `sdd:build`.
