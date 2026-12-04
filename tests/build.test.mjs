@@ -59,12 +59,13 @@ const DEFAULTS = {
   arbiter: () => ruling('code'),
   replan: (n, label) => ({ chunk: C(label.split(':')[1]), head: `sha-${label}-${n}` }),
   close: (n, label) => ({ head: `sha-${label}-${n}` }),
-  rewind: (n, label) => ({ head: `sha-${label}-${n}` }),
+  // A rewind reports the sha it was told to reset to, as a working one would.
+  rewind: (n, label, prompt) => ({ head: prompt.match(/git reset --hard (\S+)/)[1] }),
 }
 
 /**
  * An agent stub. `over` maps an exact label ('merge:C1') or a label prefix
- * ('merge') to a result, or to a function of (call count, label). A value of
+ * ('merge') to a result, or to a function of (call count, label, prompt). A value of
  * `null` simulates an agent that died. A merge result lacking `head` or
  * `testsHead` gets `sha-merge:<C>-<n>` and `sha-merge:<C>-<n>-tests`, so tests
  * need only state what matters to them.
@@ -76,7 +77,7 @@ function stub(over) {
     const prefix = label.split(':')[0]
     const n = (counts[label] = (counts[label] ?? 0) + 1)
     const v = label in over ? over[label] : prefix in over ? over[prefix] : DEFAULTS[prefix]
-    const result = typeof v === 'function' ? v(n, label) : v
+    const result = typeof v === 'function' ? v(n, label, prompt) : v
     if (prefix === 'merge' && result) {
       return { head: `sha-${label}-${n}`, testsHead: `sha-${label}-${n}-tests`, ...result }
     }
@@ -546,7 +547,7 @@ test('blocks after a merge rewind the feature branch to the pre-merge tip', asyn
     assert.equal(labels(calls).at(-1), 'rewind:C2', kind)
     assert.ok(prompt(calls, 'rewind:C2').includes('git reset --hard sha-close:C1-1'), kind)
     assert.equal(calls.find((c) => c.label === 'rewind:C2').opts.isolation, undefined)
-    assert.equal(result.head, 'sha-rewind:C2-1', kind)
+    assert.equal(result.head, 'sha-close:C1-1', kind) // the head the rewind reported
   }
 })
 
@@ -604,4 +605,24 @@ test('a block after a chunk closed never rewinds that closed chunk', async () =>
   assert.equal(result.blocked.rewound, false)
   assert.ok(!labels(calls).some((l) => l.startsWith('rewind:')))
   assert.equal(result.head, 'sha-close:C1-1')
+})
+
+// ---------------------------------------------------------------------------
+// Carried fixes (Task 10)
+// ---------------------------------------------------------------------------
+
+test('a rewind that reports a head other than the one asked for counts as not rewound', async () => {
+  const { result } = await build({ chunks: [C('C1')], maxAttempts: 1 }, { 'merge:C1': FAIL, rewind: { head: 'sha-elsewhere' } })
+  assert.equal(result.blocked.kind, 'attempts')
+  assert.equal(result.blocked.rewound, false)
+  assert.ok(result.blocked.detail.includes('sha-elsewhere'), 'the reported head is named')
+  assert.ok(result.blocked.detail.includes('git reset --hard sha-head'), 'the operator gets the command')
+  assert.equal(result.head, 'sha-merge:C1-2', 'an untrusted rewind does not move the tip')
+})
+
+test('a merge that reports no tests-branch sha blocks as agent-died', async () => {
+  const { result, calls } = await build({ chunks: [C('C1')] }, { 'merge:C1': { ...FAIL, testsHead: '' }, arbiter: ruling('test') })
+  assert.equal(result.blocked.kind, 'agent-died')
+  assert.equal(result.blocked.where, 'merge:C1')
+  assert.ok(!labels(calls).some((l) => l.startsWith('fix-test:')), 'no repair is reset to an empty target')
 })

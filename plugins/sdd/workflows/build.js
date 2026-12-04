@@ -338,6 +338,11 @@ async function merge(chunk) {
   if (result.integrityViolations.length > 0) {
     throw new Blocked('integrity', label, result.integrityViolations.join('\n'))
   }
+  // Every later test repair is reset to this sha; without it there is no
+  // target, so the merge did not do its job.
+  if (result.testsHead === '') {
+    throw new Blocked('agent-died', label, `the merge reported no sha for ${branchName(chunk, 'tests')}`)
+  }
   if (result.conflict && result.conflictBranch !== 'impl') {
     const paths = result.conflictPaths.join(', ')
     throw new Blocked('integrity', label, `conflict merging ${branchName(chunk, 'tests')}: ${paths}`)
@@ -464,8 +469,15 @@ async function rewind(block) {
   } catch {
     result = null
   }
+  const command = `git reset --hard ${chunk.preMerge}`
   if (result === null || result === undefined) {
-    block.detail += `\nThe feature branch still holds ${chunk.id}'s unfinished work; rewind it with: git reset --hard ${chunk.preMerge}`
+    block.detail += `\nThe feature branch still holds ${chunk.id}'s unfinished work; rewind it with: ${command}`
+    return false
+  }
+  // A rewind that ended anywhere but the sha it was given did not do its job;
+  // the tip stays the last one trusted, and the operator gets the command.
+  if (result.head !== chunk.preMerge) {
+    block.detail += `\nThe rewind reported the feature branch at ${result.head}, not ${chunk.preMerge}; check it and rewind it with: ${command}`
     return false
   }
   tip = result.head
@@ -550,12 +562,12 @@ function branchName(chunk, kind) {
   return `sdd/${FEATURE}/${chunk.id}/${kind}`
 }
 
-/** The two commands every worktree agent runs first (design §12, decision 1). */
 /** How a worktree agent stops when it cannot do the job within its role. */
 function abortNote() {
   return 'If you cannot do this job without breaking your role\'s rules, commit and publish nothing and return `aborted: true` with the reason in `reason`. Otherwise return `aborted: false` and an empty `reason`.'
 }
 
+/** The two commands every worktree agent runs first (design §12, decision 1). */
 function resetTo(target) {
   return [
     'Before anything else, run exactly these two commands in your worktree:',
