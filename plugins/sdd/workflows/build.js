@@ -69,7 +69,7 @@ export const meta = {
 //                                       ledger entries of the chunks this run
 //                                       closed, plus, on a block, those of the
 //                                       unfinished chunk
-//    review: {rounds, confirmed, dropped, advisory}}
+//    review: {rounds, confirmed, dropped, unverified, advisory}}
 //                                       rounds run, and the findings of each
 //                                       kind as {id, kind, chunk, claim, behaviour}
 //
@@ -227,10 +227,11 @@ const CLASSIFY = {
   },
   required: ['rulings'],
 }
+// As for SABOTAGE: a catch on a suite that already fails is no catch.
 const VERIFY = {
   type: 'object',
-  properties: {caught: {type: 'boolean'}},
-  required: ['caught'],
+  properties: {baselinePassed: {type: 'boolean'}, caught: {type: 'boolean'}},
+  required: ['baselinePassed', 'caught'],
 }
 // Every chunk's tests-branch sha ('' when the branch does not exist).
 const REFS = {
@@ -267,13 +268,13 @@ const REVIEW = {
   },
   required: ['findings'],
 }
-// The finding runner's report: whether the finding's test fails on the tip,
-// the tests branch it merged, and whether that merge conflicted (then nothing
-// ran, so `fails` means nothing).
+// The finding runner's report: whether the finding's test was collected and
+// executed (`ran`), whether it then failed on the tip, the tests branch it
+// merged, and whether that merge conflicted. `fails` means nothing unless `ran`.
 const RUN = {
   type: 'object',
-  properties: {fails: {type: 'boolean'}, branch: {type: 'string'}, conflict: {type: 'boolean'}},
-  required: ['fails', 'branch', 'conflict'],
+  properties: {fails: {type: 'boolean'}, ran: {type: 'boolean'}, branch: {type: 'string'}, conflict: {type: 'boolean'}},
+  required: ['fails', 'ran', 'branch', 'conflict'],
 }
 
 // --- Blocking ---------------------------------------------------------------
@@ -653,9 +654,13 @@ async function kill(chunk, e, entry) {
       {label: `kill-test:${suffix}`, prompt: killTestPrompt(chunk, e, round), agentType: 'sdd:test-writer', schema: WORK, phase: 'Sabotage'},
     ])
     if (await settle(chunk, await merge(chunk), entry)) return null
+    const label = `verify-kill:${suffix}`
     const [check] = await dispatchIsolated([
-      {label: `verify-kill:${suffix}`, prompt: verifyKillPrompt(chunk, e), agentType: 'sdd:saboteur', schema: VERIFY, phase: 'Sabotage'},
+      {label, prompt: verifyKillPrompt(chunk, e), agentType: 'sdd:saboteur', schema: VERIFY, phase: 'Sabotage'},
     ])
+    if (!check.baselinePassed) {
+      throw new Blocked('integrity', label, 'the test command fails on the clean tree before the edit is planted again')
+    }
     if (check.caught) return true
   }
   return false
@@ -698,7 +703,10 @@ async function review(chunks) {
     // Advisory findings go to the operator and are never acted on.
     reviewLog.advisory.push(...numbered.filter((f) => f.kind === 'advisory'))
     const tested = await testFindings(numbered.filter((f) => f.kind === 'behaviour'), testsShas)
-    reviewLog.dropped.push(...tested.filter((t) => !t.fails).map((t) => t.finding))
+    // A finding whose test never loaded is unverified: not fixed, and, like a
+    // dropped one, neither keeps the review going nor may be raised again.
+    reviewLog.unverified.push(...tested.filter((t) => !t.ran).map((t) => t.finding))
+    reviewLog.dropped.push(...tested.filter((t) => t.ran && !t.fails).map((t) => t.finding))
     const confirmed = tested.filter((t) => t.fails)
     reviewLog.confirmed.push(...confirmed.map((t) => t.finding))
     if (confirmed.length === 0) return
@@ -713,40 +721,54 @@ async function review(chunks) {
 
 /**
  * Turn each behavioural finding into a test from a tree without the code it
- * concerns, and run that test on the tip. Returns [{finding, testsStart, fails}]
- * in finding order. A dead or aborted agent blocks once every finding's
- * pipeline has finished, for the first finding (in order) that had one.
+ * concerns, and run that test on the tip. A test that did not load is written
+ * once more, told only that it did not load. Returns [{finding, testsStart,
+ * ran, fails}] in finding order. A dead or aborted agent blocks once every
+ * finding's pipeline has finished, for the first finding (in order) that had one.
  */
 async function testFindings(findings, testsShas) {
-  // `pipeline` turns a throw into null, so each stage returns its problem as
-  // a Blocked value and the throw happens afterwards.
+  // Both return a Blocked value instead of throwing: `pipeline` turns a throw
+  // into null, so the throw happens after the pipeline.
+  const write = async (f, testsStart, retry) => {
+    const label = `finding-test:${f.id}`
+    const work = await attempt(label, findingTestPrompt(f, testsStart, retry), {
+      phase: 'Review',
+      schema: WORK,
+      agentType: 'sdd:test-writer',
+      isolation: 'worktree',
+    })
+    if (work === null) return new Blocked('agent-died', label, 'the agent returned no result')
+    if (work.aborted) return new Blocked('integrity', label, work.reason || 'the agent aborted without a reason')
+    return null
+  }
+  const run = async (f) => {
+    const label = `finding-run:${f.id}`
+    const result = await attempt(label, findingRunPrompt(f), {phase: 'Review', schema: RUN, isolation: 'worktree'})
+    if (result === null) return new Blocked('agent-died', label, 'the agent returned no result')
+    if (result.conflict) return new Blocked('integrity', label, `merging ${findingBranch(f, 'tests')} onto ${tip} conflicted`)
+    return result
+  }
   const outcomes = await pipeline(
     findings,
     async (f) => {
-      const label = `finding-test:${f.id}`
       // The named chunk's tests sha holds nothing of its implementation; an
       // unknown chunk or a missing branch falls back to the base, which holds
       // nothing of the feature.
       const testsStart = testsShas.get(f.chunk) || input.base
-      const work = await attempt(label, findingTestPrompt(f, testsStart), {
-        phase: 'Review',
-        schema: WORK,
-        agentType: 'sdd:test-writer',
-        isolation: 'worktree',
-      })
-      if (work === null) return {finding: f, blocked: new Blocked('agent-died', label, 'the agent returned no result')}
-      if (work.aborted) return {finding: f, blocked: new Blocked('integrity', label, work.reason || 'the agent aborted without a reason')}
-      return {finding: f, testsStart}
+      return {finding: f, testsStart, blocked: await write(f, testsStart, false)}
     },
     async (prev) => {
       if (prev.blocked) return prev
-      const label = `finding-run:${prev.finding.id}`
-      const run = await attempt(label, findingRunPrompt(prev.finding), {phase: 'Review', schema: RUN, isolation: 'worktree'})
-      if (run === null) return {...prev, blocked: new Blocked('agent-died', label, 'the agent returned no result')}
-      if (run.conflict) {
-        return {...prev, blocked: new Blocked('integrity', label, `merging ${findingBranch(prev.finding, 'tests')} onto ${tip} conflicted`)}
+      let result = await run(prev.finding)
+      // A test that never ran says nothing about the code, so it neither
+      // drops nor confirms the finding: it gets one more try.
+      if (!(result instanceof Blocked) && !result.ran) {
+        const blocked = await write(prev.finding, prev.testsStart, true)
+        if (blocked) return {...prev, blocked}
+        result = await run(prev.finding)
       }
-      return {...prev, fails: run.fails}
+      if (result instanceof Blocked) return {...prev, blocked: result}
+      return {...prev, ran: result.ran, fails: result.ran && result.fails}
     },
   )
   outcomes.forEach((o, i) => {
@@ -827,7 +849,7 @@ async function rewind(block) {
 // The sabotage ledger entries of every chunk this run closed.
 const ledger = []
 // The review's counts and findings, filled in as the review runs.
-const reviewLog = {rounds: 0, confirmed: [], dropped: [], advisory: []}
+const reviewLog = {rounds: 0, confirmed: [], dropped: [], unverified: [], advisory: []}
 
 try {
   phase('Plan')
@@ -1213,6 +1235,8 @@ Your tree is the feature branch of the sdd feature \`${FEATURE}\` (spec: ${specP
 
     ${e.behaviour}
 
+First run \`${input.testCommand}\` once on the clean tree. Report \`baselinePassed\`: true only if it exits 0; if it does not, plant nothing and return \`caught: false\`.
+
 The chunk's source files are among those \`git diff --name-only ${chunk.preMerge}..${tip}\` lists. Plant that one change again, and only it, then run \`${input.testCommand}\`, then restore the file (\`git checkout -- <file>\`) and check no tracked changes remain.
 
 Return \`caught\`: true only if a test failed with the change in place. A crash before any test runs is not a catch. Commit nothing and publish no branch.`
@@ -1231,6 +1255,7 @@ function reviewPrompt(round) {
   const earlier = [
     ...reviewLog.confirmed.map((f) => `- ${f.id} (confirmed by a failing test, then fixed): ${f.claim}`),
     ...reviewLog.dropped.map((f) => `- ${f.id} (dropped: a test showed the code already does what the spec requires): ${f.claim}`),
+    ...reviewLog.unverified.map((f) => `- ${f.id} (unverified: no test for it would load; the operator will read it): ${f.claim}`),
   ]
   const settled =
     round > 1 && earlier.length > 0
@@ -1253,12 +1278,17 @@ ${settled}
 If nothing is wrong, return an empty \`findings\` list.`
 }
 
-function findingTestPrompt(finding, testsStart) {
+function findingTestPrompt(finding, testsStart, retry) {
+  // A retry is told only that its test did not load: no output, no source.
+  const again = retry
+    ? '\nYour previous test for this did not load: it errored before it ran. Write it again so that it is collected and runs.\n'
+    : ''
   return `${resetTo(testsStart)}
 A reviewer of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}) reports that the code does not do what the spec requires:
 
 ${describeFinding(finding)}
 
+${again}
 Your tree does not hold the code this is about. Write a test that pins the behaviour the spec requires for this input, so that it fails if the report is right and passes if the code already does what the spec requires. Commit with a subject starting \`test(${FEATURE}):\`, then publish with:
 
     git branch -f ${findingBranch(finding, 'tests')} HEAD
@@ -1277,7 +1307,9 @@ Run one new test against the feature branch of the sdd feature \`${FEATURE}\`. I
 
 If the merge conflicts, run \`git merge --abort\` and return \`conflict: true\` and \`fails: false\`. Otherwise list the test files that branch added or changed (\`git diff --name-only HEAD^1 HEAD\`) and run only those tests, the way \`${input.testCommand}\` runs tests. Change no file.
 
-Return \`branch\` (${branch}), \`conflict: false\`, and \`fails\`: true only if the new test ran and failed on an assertion. A test that does not import, collect or compile has not shown anything about the code: report \`fails: false\`.`
+Return \`branch\` (${branch}), \`conflict: false\`, \`ran\` and \`fails\`:
+- \`ran: true\` only if the new test was collected and executed. A test that errors before it runs (a syntax error, a missing fixture, a wrong path) is \`ran: false\`, with \`fails: false\`.
+- A test that runs and fails, including because it calls something that does not exist yet, is \`ran: true, fails: true\`. A test that runs and passes is \`ran: true, fails: false\`.`
 }
 
 function findingFixPrompt(finding, unit, failed) {

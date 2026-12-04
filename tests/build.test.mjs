@@ -52,7 +52,7 @@ const SAB = (...edits) => ({ baselinePassed: true, baselineOutput: '', edits })
 const E = (behaviour, caught) => ({ id: 'agent-id', behaviour, caught })
 /** A cold-review finding. */
 const F = (claim, over = {}) => ({ id: 'agent-id', kind: 'behaviour', chunk: 'C1', claim, behaviour: `${claim}-BEHAVIOUR`, ...over })
-const REVIEW_EMPTY = { rounds: 1, confirmed: [], dropped: [], advisory: [] }
+const REVIEW_EMPTY = { rounds: 1, confirmed: [], dropped: [], unverified: [], advisory: [] }
 /** A reviewer that reports `findings` in round 1 and nothing afterwards. */
 const firstRound = (findings) => (n, label) => ({ findings: label === 'review:1' ? findings : [] })
 
@@ -74,11 +74,11 @@ const DEFAULTS = {
   sabotage: () => SAB(E('B-CAUGHT', true)),
   classify: () => ({ rulings: [] }),
   'kill-test': () => WORKED,
-  'verify-kill': () => ({ caught: true }),
+  'verify-kill': () => ({ baselinePassed: true, caught: true }),
   refs: () => ({ refs: [] }),
   review: () => ({ findings: [] }),
   'finding-test': () => WORKED,
-  'finding-run': () => ({ fails: true, branch: 'b', conflict: false }),
+  'finding-run': () => ({ fails: true, ran: true, branch: 'b', conflict: false }),
   'finding-fix': () => WORKED,
   suite: () => PASS,
 }
@@ -724,7 +724,7 @@ test('the kill test is given the behaviour only, never what the saboteur saw or 
 test('survivor that is never killed blocks the run as survived, and the entries are returned', async () => {
   const { result, calls } = await build(
     { chunks: [C('C1')], maxAttempts: 2 },
-    { sabotage: SAB(E('B-CAUGHT', true), E('B1', false), E('B2', false)), 'verify-kill': { caught: false } },
+    { sabotage: SAB(E('B-CAUGHT', true), E('B1', false), E('B2', false)), 'verify-kill': { baselinePassed: true, caught: false } },
   )
   assert.equal(result.status, 'blocked')
   assert.equal(result.blocked.kind, 'attempts')
@@ -742,7 +742,7 @@ test('survivor that is never killed blocks the run as survived, and the entries 
 test('a second kill round says the earlier test did not catch the edit', async () => {
   const { calls } = await build(
     { chunks: [C('C1')] },
-    { sabotage: SAB(E('B1', false)), 'verify-kill:C1:C1-1': (n) => ({ caught: n === 2 }) },
+    { sabotage: SAB(E('B1', false)), 'verify-kill:C1:C1-1': (n) => ({ baselinePassed: true, caught: n === 2 }) },
   )
   assert.ok(!prompt(calls, 'kill-test:C1:C1-1', 0).includes('did not catch'))
   assert.ok(prompt(calls, 'kill-test:C1:C1-1', 1).includes('did not catch'))
@@ -861,7 +861,7 @@ test('review stops after a round that confirms nothing', async () => {
 test('finding whose test passes on current code is dropped', async () => {
   const { result, calls } = await build(
     { chunks: [C('C1')] },
-    { review: { findings: [F('CLAIM-1')] }, 'finding-run': { fails: false, branch: 'b', conflict: false } },
+    { review: { findings: [F('CLAIM-1')] }, 'finding-run': { fails: false, ran: true, branch: 'b', conflict: false } },
   )
   assert.equal(result.status, 'built')
   assert.equal(result.review.rounds, 1)
@@ -983,7 +983,7 @@ test('from round 2 the reviewer is told which claims are settled', async () => {
     { chunks: [C('C1')] },
     {
       review: firstRound([F('CLAIM-CONFIRMED'), F('CLAIM-DROPPED')]),
-      'finding-run:R1-2': { fails: false, branch: 'b', conflict: false },
+      'finding-run:R1-2': { fails: false, ran: true, branch: 'b', conflict: false },
     },
   )
   const first = prompt(calls, 'review:1')
@@ -1011,7 +1011,7 @@ test('an aborted finding test writer or a conflicting run blocks as integrity', 
   const aborted = await build({ chunks: [C('C1')] }, { ...over, 'finding-test': { ...WORKED, aborted: true, reason: 'WHY' } })
   assert.equal(aborted.result.blocked.kind, 'integrity')
   assert.equal(aborted.result.blocked.where, 'finding-test:R1-1')
-  const conflict = await build({ chunks: [C('C1')] }, { ...over, 'finding-run': { fails: false, branch: 'b', conflict: true } })
+  const conflict = await build({ chunks: [C('C1')] }, { ...over, 'finding-run': { fails: false, ran: false, branch: 'b', conflict: true } })
   assert.equal(conflict.result.blocked.kind, 'integrity')
   assert.equal(conflict.result.blocked.where, 'finding-run:R1-1')
 })
@@ -1104,4 +1104,111 @@ test('nothing sets model, and only review rounds set effort', async () => {
   const withEffort = calls.filter((c) => 'effort' in c.opts)
   assert.deepEqual(withEffort.map((c) => c.label), ['review:1', 'review:2'])
   assert.ok(withEffort.every((c) => c.opts.effort === 'high'))
+})
+
+// ---------------------------------------------------------------------------
+// Pre-review rulings (Task 10)
+// ---------------------------------------------------------------------------
+
+const RAN = (fails) => ({ fails, ran: true, branch: 'b', conflict: false })
+const NOT_LOADED = { fails: false, ran: false, branch: 'b', conflict: false }
+
+test('a finding test that does not load is written once more, and confirms when the retry fails', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1')] },
+    { review: firstRound([F('CLAIM-1')]), 'finding-run:R1-1': (n) => (n === 1 ? NOT_LOADED : RAN(true)) },
+  )
+  assert.equal(result.status, 'built')
+  assert.deepEqual(labels(calls).filter((l) => l.endsWith(':R1-1')).slice(0, 4), [
+    'finding-test:R1-1',
+    'finding-run:R1-1',
+    'finding-test:R1-1',
+    'finding-run:R1-1',
+  ])
+  assert.ok(labels(calls).includes('finding-fix:R1-1'))
+  assert.deepEqual(result.review.confirmed.map((f) => f.id), ['R1-1'])
+  assert.deepEqual(result.review.unverified, [])
+})
+
+test('a finding test that does not load twice leaves the finding unverified, unfixed and reported', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1')] },
+    { review: firstRound([F('CLAIM-1')]), 'finding-run': NOT_LOADED },
+  )
+  assert.equal(result.status, 'built')
+  assert.equal(labels(calls).filter((l) => l === 'finding-test:R1-1').length, 2, 'one retry only')
+  assert.equal(labels(calls).filter((l) => l === 'finding-run:R1-1').length, 2)
+  assert.ok(!labels(calls).some((l) => l.startsWith('finding-fix:')))
+  assert.deepEqual(result.review.unverified.map((f) => [f.id, f.claim]), [['R1-1', 'CLAIM-1']])
+  assert.deepEqual(result.review.confirmed, [])
+  assert.deepEqual(result.review.dropped, [])
+})
+
+test('the retry prompt says only that the previous test did not load', async () => {
+  const { calls } = await build(
+    { chunks: [C('C1')] },
+    {
+      review: firstRound([F('CLAIM-1')]),
+      'finding-test:R1-1': { ...WORKED, summary: 'SECRET-TRACE from the first test' },
+      'finding-run:R1-1': (n) => (n === 1 ? NOT_LOADED : RAN(false)),
+    },
+  )
+  const first = prompt(calls, 'finding-test:R1-1', 0)
+  const retry = prompt(calls, 'finding-test:R1-1', 1)
+  assert.ok(!/did not load/.test(first))
+  assert.ok(/did not load/.test(retry))
+  assert.ok(!retry.includes('SECRET-TRACE'))
+  assert.ok(retry.includes('CLAIM-1') && retry.includes('git reset --hard sha-base'))
+})
+
+test('the finding-run prompt defines ran', async () => {
+  const { calls } = await build({ chunks: [C('C1')] }, { review: firstRound([F('CLAIM-1')]) })
+  const p = prompt(calls, 'finding-run:R1-1')
+  assert.match(p, /`ran: false`/)
+  assert.match(p, /syntax error/)
+  assert.match(p, /does not exist yet/)
+})
+
+test('a round whose findings all end unverified stops the review', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1')] },
+    { review: { findings: [F('CLAIM-1')] }, 'finding-run': NOT_LOADED },
+  )
+  assert.equal(result.status, 'built')
+  assert.equal(result.review.rounds, 1)
+  assert.ok(!labels(calls).includes('review:2'))
+})
+
+test('an unverified claim is settled for later rounds', async () => {
+  const { calls } = await build(
+    { chunks: [C('C1')] },
+    { review: firstRound([F('CLAIM-CONFIRMED'), F('CLAIM-UNLOADABLE')]), 'finding-run:R1-2': NOT_LOADED },
+  )
+  const second = prompt(calls, 'review:2')
+  assert.ok(second.includes('CLAIM-UNLOADABLE'))
+  assert.ok(second.includes('CLAIM-CONFIRMED'))
+})
+
+test('verify-kill on a failing baseline blocks as integrity', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1')] },
+    { sabotage: SAB(E('B1', false)), 'verify-kill': { baselinePassed: false, caught: true } },
+  )
+  assert.equal(result.blocked.kind, 'integrity')
+  assert.equal(result.blocked.where, 'verify-kill:C1:C1-1')
+  assert.notEqual(result.sabotage[0].outcome, 'test-added')
+  assert.equal(labels(calls).filter((l) => l.startsWith('verify-kill:')).length, 1)
+  assert.equal(labels(calls).at(-1), 'rewind:C1')
+  assert.ok(/clean tree/.test(prompt(calls, 'verify-kill:C1:C1-1')))
+  assert.ok(prompt(calls, 'verify-kill:C1:C1-1').includes('baselinePassed'))
+})
+
+test('a runner reporting fails on a test that did not run confirms nothing', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1')] },
+    { review: firstRound([F('CLAIM-1')]), 'finding-run': { ...NOT_LOADED, fails: true } },
+  )
+  assert.deepEqual(result.review.confirmed, [])
+  assert.deepEqual(result.review.unverified.map((f) => f.id), ['R1-1'])
+  assert.ok(!labels(calls).some((l) => l.startsWith('finding-fix:')))
 })
