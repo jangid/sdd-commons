@@ -30,10 +30,21 @@ export const meta = {
 //             merges them (resolving nothing: a conflict aborts) and runs the
 //             test command; a conflict in the implementation goes back to the
 //             implementer, a conflict in the tests blocks, failing tests go to
-//             the arbiter and its rulings are repaired; finally `close:<C>`
-//             ticks the chunk in plan.md.
-//   Sabotage  (added by the next task) the saboteur and its repairs.
-//   Review    (added by the next task) the cold review loop.
+//             the arbiter and its rulings are repaired; then the chunk's
+//             sabotage check runs; finally `close:<C>` ticks the chunk in
+//             plan.md and records its sabotage ledger entries in one commit.
+//   Sabotage  Per chunk, after its merge passes and before it closes:
+//             `sabotage:<C>` plants edits in the chunk's code; survivors go to
+//             `classify:<C>` (equivalent, with a reason, or real); each real
+//             survivor gets a blind `kill-test:<C>:<id>`, merged by `merge:<C>`
+//             (a failing merge takes the arbiter path above) and re-planted by
+//             `verify-kill:<C>:<id>`, up to `maxAttempts` rounds.
+//   Review    After the last chunk: `refs` finds every chunk's tests sha, then
+//             rounds of `review:<r>`; each behavioural finding is turned into a
+//             test by `finding-test:<id>` and run by `finding-run:<id>`; a test
+//             that fails confirms the finding, which `finding-fix:<id>` fixes
+//             and `suite:<r>:<id>` merges and tests. A round confirming nothing
+//             ends the review.
 //
 // Arguments (`args`):
 //   feature, base, head  the feature name, the commit the feature branch left
@@ -43,7 +54,9 @@ export const meta = {
 //   pluginRoot           the installed plugin's directory (for sddcheck.py)
 //   chunks               null to plan, else [{id, title, acs, interface, paths,
 //                        dependsOn, done}]
-//   maxAttempts          repair rounds allowed per chunk (default 3)
+//   maxAttempts          repair rounds allowed per chunk, kill rounds per
+//                        sabotage survivor, and repair rounds per confirmed
+//                        review finding (default 3)
 //   maxReviewRounds      cold-review rounds allowed (default 3)
 //
 // Returns:
@@ -52,8 +65,13 @@ export const meta = {
 //    blocked: null | {kind: 'spec' | 'attempts' | 'agent-died' | 'integrity',
 //                     where, detail, rewound},
 //    chunks: [{id, attempts}],          one entry per chunk this run worked on
-//    sabotage: [entry],                 sabotage ledger entries (next task)
+//    sabotage: [{id, chunk, behaviour, outcome, reason}],
+//                                       ledger entries of the chunks this run
+//                                       closed, plus, on a block, those of the
+//                                       unfinished chunk
 //    review: {rounds, confirmed, dropped, advisory}}
+//                                       rounds run, and the findings of each
+//                                       kind as {id, kind, chunk, claim, behaviour}
 //
 // The feature-branch tip. A worktree agent does not start at the session's
 // commit (it starts at the remote default branch), so every worktree agent is
@@ -66,7 +84,9 @@ export const meta = {
 // A blocked run leaves the feature branch at the last point no unfinished
 // chunk had touched: when the block comes after the chunk's first merge was
 // attempted, `rewind:<C>` resets the branch to that chunk's `preMerge` before
-// the script returns (`blocked.rewound` says whether it happened).
+// the script returns (`blocked.rewound` says whether it happened). A review
+// finding is landed the same way: a block after its first `suite` merge
+// rewinds (`rewind:<id>`) to the tip before that finding's merges.
 // ---------------------------------------------------------------------------
 
 const input = args ?? {}
@@ -174,12 +194,94 @@ const HEAD = {
   properties: {head: {type: 'string'}},
   required: ['head'],
 }
+// The saboteur's report. Edit ids are assigned by the script (`<C>-<n>`, in
+// report order), not by the agent. A baseline that does not pass makes every
+// edit's result meaningless, so the run never records edits from such a report.
+const SABOTAGE = {
+  type: 'object',
+  properties: {
+    baselinePassed: {type: 'boolean'},
+    baselineOutput: {type: 'string'},
+    edits: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {behaviour: {type: 'string'}, caught: {type: 'boolean'}},
+        required: ['behaviour', 'caught'],
+      },
+    },
+  },
+  required: ['baselinePassed', 'baselineOutput', 'edits'],
+}
+const CLASSIFY = {
+  type: 'object',
+  properties: {
+    rulings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {id: {type: 'string'}, equivalent: {type: 'boolean'}, reason: {type: 'string'}},
+        required: ['id', 'equivalent', 'reason'],
+      },
+    },
+  },
+  required: ['rulings'],
+}
+const VERIFY = {
+  type: 'object',
+  properties: {caught: {type: 'boolean'}},
+  required: ['caught'],
+}
+// Every chunk's tests-branch sha ('' when the branch does not exist).
+const REFS = {
+  type: 'object',
+  properties: {
+    refs: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {chunk: {type: 'string'}, sha: {type: 'string'}},
+        required: ['chunk', 'sha'],
+      },
+    },
+  },
+  required: ['refs'],
+}
+// Finding ids are assigned by the script (`R<r>-<n>`), not by the reviewer.
+const REVIEW = {
+  type: 'object',
+  properties: {
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          kind: {type: 'string', enum: ['behaviour', 'advisory']},
+          chunk: {type: 'string'},
+          claim: {type: 'string'},
+          behaviour: {type: 'string'},
+        },
+        required: ['kind', 'chunk', 'claim', 'behaviour'],
+      },
+    },
+  },
+  required: ['findings'],
+}
+// The finding runner's report: whether the finding's test fails on the tip,
+// the tests branch it merged, and whether that merge conflicted (then nothing
+// ran, so `fails` means nothing).
+const RUN = {
+  type: 'object',
+  properties: {fails: {type: 'boolean'}, branch: {type: 'string'}, conflict: {type: 'boolean'}},
+  required: ['fails', 'branch', 'conflict'],
+}
 
 // --- Blocking ---------------------------------------------------------------
 
 // Thrown anywhere below to end the run; caught once, at the bottom of the
 // main flow, and turned into the `blocked` result. Nothing is dispatched after
-// it is thrown, because every dispatch below is awaited in sequence.
+// it is thrown, because every dispatch below is awaited in sequence (concurrent
+// agents are awaited together first, and only then checked).
 class Blocked extends Error {
   constructor(kind, where, detail) {
     super(`${kind} at ${where}: ${detail}`)
@@ -189,9 +291,9 @@ class Blocked extends Error {
   }
 }
 
-// The chunk being landed once its first merge has been attempted, until it
-// closes: a block while this is set leaves that chunk's work on the feature
-// branch, so the run rewinds to its `preMerge` before returning.
+// The chunk (or review finding) being landed once its first merge has been
+// attempted, until it closes: a block while this is set leaves its work on the
+// feature branch, so the run rewinds to its `preMerge` before returning.
 let landing = null
 
 /** Run one agent; a dead agent (null) or a throwing call blocks the run. */
@@ -270,8 +372,8 @@ function onCycle(pending) {
 // `implStart` and `testsStart` are kept per chunk: both are the chunk's start
 // after a dispatch from the tip; `implStart` becomes the tip a `fix-code` was
 // dispatched from; `testsStart` becomes the tests-branch sha the last merge
-// reported (`testsHead`), which is also what a `fix-test` is reset to. Neither
-// is ever taken from the agent being checked.
+// reported (`testsHead`), which is also what a `fix-test` or a `kill-test` is
+// reset to. Neither is ever taken from the agent being checked.
 //
 // `preMerge` is the tip immediately before a chunk's first merge (and again
 // before the first merge after a replan). Merges run one chunk at a time and a
@@ -280,6 +382,10 @@ function onCycle(pending) {
 // alone; a replan rewinds the feature branch to it, so the redone chunk starts
 // from a tree without its failed work, and a block rewinds to it, so a resumed
 // run does the same.
+//
+// A review finding is landed through the same merge, as a "unit" with the
+// same fields as a chunk (`id`, `implStart`, `testsStart`, `testsHead`,
+// `preMerge`) plus `branches` and `noun`, which a chunk takes by default.
 
 /**
  * Run worktree agents concurrently. A dead one blocks the run as agent-died,
@@ -291,7 +397,7 @@ async function dispatchIsolated(jobs) {
   // checked afterwards, in dispatch order, so the first dead label is reported.
   const results = await parallel(
     jobs.map((j) => () =>
-      agent(j.prompt, {label: j.label, phase: 'Build', schema: j.schema, agentType: j.agentType, isolation: 'worktree'}),
+      agent(j.prompt, {label: j.label, phase: j.phase ?? 'Build', schema: j.schema, agentType: j.agentType, isolation: 'worktree'}),
     ),
   )
   results.forEach((r, i) => {
@@ -325,27 +431,27 @@ async function dispatchWork(group) {
 }
 
 /**
- * Run `merge:<C>` and adopt the tip it returns. Blocks on any integrity
- * finding, and on a conflict while merging the tests branch: that branch holds
- * only the test writer's tests on top of the chunk start, so a conflict there
- * means another branch touched those test paths.
+ * Run a merge of `unit` (a chunk, or a review finding) and adopt the tip it
+ * returns. Blocks on any integrity finding, and on a conflict while merging the
+ * tests branch: that branch holds only the test writer's tests on top of the
+ * commit it was reset to, so a conflict there means another branch touched
+ * those test paths.
  */
-async function merge(chunk) {
-  const label = `merge:${chunk.id}`
-  const result = await dispatch(label, mergePrompt(chunk), {phase: 'Build', schema: MERGE})
+async function merge(unit, label = `merge:${unit.id}`) {
+  const result = await dispatch(label, mergePrompt(unit), {phase: 'Build', schema: MERGE})
   tip = result.head
-  chunk.testsHead = result.testsHead
+  unit.testsHead = result.testsHead
   if (result.integrityViolations.length > 0) {
     throw new Blocked('integrity', label, result.integrityViolations.join('\n'))
   }
   // Every later test repair is reset to this sha; without it there is no
   // target, so the merge did not do its job.
   if (result.testsHead === '') {
-    throw new Blocked('agent-died', label, `the merge reported no sha for ${branchName(chunk, 'tests')}`)
+    throw new Blocked('agent-died', label, `the merge reported no sha for ${branchName(unit, 'tests')}`)
   }
   if (result.conflict && result.conflictBranch !== 'impl') {
     const paths = result.conflictPaths.join(', ')
-    throw new Blocked('integrity', label, `conflict merging ${branchName(chunk, 'tests')}: ${paths}`)
+    throw new Blocked('integrity', label, `conflict merging ${branchName(unit, 'tests')}: ${paths}`)
   }
   // A failing run that names no test (a compile, import or collection error,
   // the likely result of two agents reading one interface differently) still
@@ -357,16 +463,14 @@ async function merge(chunk) {
 }
 
 /**
- * Land one chunk whose implementer and test writer have run: merge, repair
- * until the merge is clean and the tests pass or the attempts run out, then
- * close. Returns nothing; any failure it cannot settle throws Blocked.
+ * Repair a chunk until its merge `result` is clean and the tests pass, or the
+ * attempts run out. Every round counts against the chunk's log `entry`,
+ * whichever merge failed (the chunk's first, or one after a kill test), so a
+ * chunk's repairs are bounded by `maxAttempts` in total. Returns whether a
+ * plan ruling redid the chunk; any failure it cannot settle throws Blocked.
  */
-async function land(chunk) {
-  const entry = {id: chunk.id, attempts: 0}
-  chunkLog.push(entry)
-  chunk.preMerge = tip
-  landing = chunk
-  let result = await merge(chunk)
+async function settle(chunk, result, entry) {
+  let replanned = false
   while (result.conflict || !result.testsPass) {
     // `maxAttempts` counts repair rounds, so the check comes before a round
     // starts: with a limit of 2, two repair rounds run and a third failing
@@ -429,6 +533,7 @@ async function land(chunk) {
       // a later replan or a block rewinds to it rather than discarding the
       // amendment.
       chunk.preMerge = tip
+      replanned = true
       await dispatchWork([chunk])
       result = await merge(chunk)
       continue
@@ -450,57 +555,279 @@ async function land(chunk) {
     await dispatchIsolated(jobs)
     result = await merge(chunk)
   }
-  const closed = await dispatch(`close:${chunk.id}`, closePrompt(chunk, []), {phase: 'Build', schema: HEAD})
-  tip = closed.head
-  landing = null // closed: nothing of this chunk is left to undo
+  return replanned
 }
 
 /**
- * After a block, rewind the feature branch past the unfinished chunk's work.
+ * Land one chunk whose implementer and test writer have run: merge and repair
+ * until the tests pass, run its sabotage check, then close it with its ledger
+ * entries. Returns nothing; any failure it cannot settle throws Blocked.
+ */
+async function land(chunk) {
+  const entry = {id: chunk.id, attempts: 0}
+  chunkLog.push(entry)
+  chunk.preMerge = tip
+  landing = chunk
+  await settle(chunk, await merge(chunk), entry)
+  // A plan ruling during the check redoes the chunk, discarding the code the
+  // check was about, so the check starts again on the new code. Each redo
+  // costs the chunk one repair round, so this loop ends.
+  let entries = await sabotage(chunk, entry)
+  while (entries === null) entries = await sabotage(chunk, entry)
+  const closed = await dispatch(`close:${chunk.id}`, closePrompt(chunk, entries), {phase: 'Build', schema: HEAD})
+  tip = closed.head
+  ledger.push(...entries)
+  landing = null // closed: nothing of this chunk is left to undo
+}
+
+// --- Sabotage ---------------------------------------------------------------
+
+/**
+ * The sabotage check of one merged chunk whose tests pass. Returns the chunk's
+ * ledger entries, or null when a plan ruling redid the chunk while a kill test
+ * was being merged (the caller runs the check again). The entries are also
+ * kept on `chunk.ledger`, so a blocked run can still report them.
+ */
+async function sabotage(chunk, entry) {
+  const label = `sabotage:${chunk.id}`
+  chunk.ledger = []
+  const [report] = await dispatchIsolated([
+    {label, prompt: sabotagePrompt(chunk), agentType: 'sdd:saboteur', schema: SABOTAGE, phase: 'Sabotage'},
+  ])
+  if (!report.baselinePassed) {
+    throw new Blocked('integrity', label, `the test command fails on the merged chunk before any edit:\n${report.baselineOutput}`)
+  }
+  // The gate rejects an empty ledger, and a chunk with no source change for
+  // the saboteur to edit should not exist as a chunk.
+  if (report.edits.length === 0) throw new Blocked('integrity', label, 'saboteur planted no edits')
+
+  const entries = report.edits.map((e, i) => ({
+    id: `${chunk.id}-${i + 1}`,
+    chunk: chunk.id,
+    behaviour: e.behaviour,
+    outcome: e.caught ? 'caught' : 'survived',
+    reason: '',
+  }))
+  chunk.ledger = entries
+  const survivors = entries.filter((e) => e.outcome === 'survived')
+  if (survivors.length === 0) return entries
+
+  const {rulings} = await dispatch(`classify:${chunk.id}`, classifyPrompt(chunk, survivors), {phase: 'Sabotage', schema: CLASSIFY})
+  // Only an equivalent ruling with a reason settles a survivor (the gate keeps
+  // a reasonless one open); a survivor without a ruling stays real.
+  for (const r of rulings) {
+    const e = survivors.find((s) => s.id === r.id)
+    if (e && r.equivalent && r.reason.trim() !== '') {
+      e.outcome = 'equivalent'
+      e.reason = r.reason
+    }
+  }
+
+  // Each kill round merges onto the feature branch, so survivors go one at a time.
+  const real = survivors.filter((e) => e.outcome === 'survived')
+  for (const [i, e] of real.entries()) {
+    const killed = await kill(chunk, e, entry)
+    if (killed === null) return null
+    if (killed) {
+      e.outcome = 'test-added'
+      continue
+    }
+    e.reason = `no test caught it in ${MAX_ATTEMPTS} rounds`
+    for (const rest of real.slice(i + 1)) rest.reason = `not attempted: the run stopped at ${e.id}`
+    throw new Blocked('attempts', label, `${e.id} survived ${MAX_ATTEMPTS} kill rounds: ${e.behaviour}`)
+  }
+  return entries
+}
+
+/**
+ * Kill one surviving edit: a blind test from the chunk's tests sha, merged
+ * like any test repair, then the edit planted again on the new tip. Returns
+ * true once the re-planted edit is caught, false after `maxAttempts` rounds,
+ * or null when a plan ruling redid the chunk during a merge.
+ */
+async function kill(chunk, e, entry) {
+  const suffix = `${chunk.id}:${e.id}`
+  for (let round = 1; round <= MAX_ATTEMPTS; round++) {
+    chunk.testsStart = chunk.testsHead
+    await dispatchIsolated([
+      {label: `kill-test:${suffix}`, prompt: killTestPrompt(chunk, e, round), agentType: 'sdd:test-writer', schema: WORK, phase: 'Sabotage'},
+    ])
+    if (await settle(chunk, await merge(chunk), entry)) return null
+    const [check] = await dispatchIsolated([
+      {label: `verify-kill:${suffix}`, prompt: verifyKillPrompt(chunk, e), agentType: 'sdd:saboteur', schema: VERIFY, phase: 'Sabotage'},
+    ])
+    if (check.caught) return true
+  }
+  return false
+}
+
+// --- Review -----------------------------------------------------------------
+//
+// Known limit: the tests and fixes the review lands are not given a sabotage
+// check of their own. They are subject to the gate like every other change
+// (the full suite, criterion coverage and test integrity), but no second
+// saboteur pass checks that the review's new tests bite.
+
+/** Run one agent, returning null when it died or its call threw. */
+async function attempt(label, prompt, opts) {
+  try {
+    return (await agent(prompt, {label, ...opts})) ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The cold review loop over the whole feature. Rounds run until one confirms
+ * nothing; a round at the limit that still confirms a finding blocks. Fills
+ * `reviewLog` as it goes, so a blocked run reports the review so far.
+ */
+async function review(chunks) {
+  phase('Review')
+  const {refs} = await dispatch('refs', refsPrompt(chunks), {phase: 'Review', schema: REFS})
+  const testsShas = new Map(refs.filter((r) => r.sha !== '').map((r) => [r.chunk, r.sha]))
+  for (let round = 1; ; round++) {
+    reviewLog.rounds = round
+    const {findings} = await dispatch(`review:${round}`, reviewPrompt(round), {
+      phase: 'Review',
+      schema: REVIEW,
+      agentType: 'sdd:reviewer',
+      effort: 'high',
+    })
+    const numbered = findings.map((f, i) => ({id: `R${round}-${i + 1}`, kind: f.kind, chunk: f.chunk, claim: f.claim, behaviour: f.behaviour}))
+    // Advisory findings go to the operator and are never acted on.
+    reviewLog.advisory.push(...numbered.filter((f) => f.kind === 'advisory'))
+    const tested = await testFindings(numbered.filter((f) => f.kind === 'behaviour'), testsShas)
+    reviewLog.dropped.push(...tested.filter((t) => !t.fails).map((t) => t.finding))
+    const confirmed = tested.filter((t) => t.fails)
+    reviewLog.confirmed.push(...confirmed.map((t) => t.finding))
+    if (confirmed.length === 0) return
+    // Each landing merges onto the feature branch, so findings go one at a time.
+    for (const t of confirmed) await landFinding(t, round)
+    if (round >= MAX_REVIEW_ROUNDS) {
+      const open = confirmed.map((t) => `${t.finding.id}: ${t.finding.claim}`).join('\n')
+      throw new Blocked('attempts', 'review', `review round ${round} of ${MAX_REVIEW_ROUNDS} still confirmed findings; their fixes are merged, but no round is left to review the result:\n${open}`)
+    }
+  }
+}
+
+/**
+ * Turn each behavioural finding into a test from a tree without the code it
+ * concerns, and run that test on the tip. Returns [{finding, testsStart, fails}]
+ * in finding order. A dead or aborted agent blocks once every finding's
+ * pipeline has finished, for the first finding (in order) that had one.
+ */
+async function testFindings(findings, testsShas) {
+  // `pipeline` turns a throw into null, so each stage returns its problem as
+  // a Blocked value and the throw happens afterwards.
+  const outcomes = await pipeline(
+    findings,
+    async (f) => {
+      const label = `finding-test:${f.id}`
+      // The named chunk's tests sha holds nothing of its implementation; an
+      // unknown chunk or a missing branch falls back to the base, which holds
+      // nothing of the feature.
+      const testsStart = testsShas.get(f.chunk) || input.base
+      const work = await attempt(label, findingTestPrompt(f, testsStart), {
+        phase: 'Review',
+        schema: WORK,
+        agentType: 'sdd:test-writer',
+        isolation: 'worktree',
+      })
+      if (work === null) return {finding: f, blocked: new Blocked('agent-died', label, 'the agent returned no result')}
+      if (work.aborted) return {finding: f, blocked: new Blocked('integrity', label, work.reason || 'the agent aborted without a reason')}
+      return {finding: f, testsStart}
+    },
+    async (prev) => {
+      if (prev.blocked) return prev
+      const label = `finding-run:${prev.finding.id}`
+      const run = await attempt(label, findingRunPrompt(prev.finding), {phase: 'Review', schema: RUN, isolation: 'worktree'})
+      if (run === null) return {...prev, blocked: new Blocked('agent-died', label, 'the agent returned no result')}
+      if (run.conflict) {
+        return {...prev, blocked: new Blocked('integrity', label, `merging ${findingBranch(prev.finding, 'tests')} onto ${tip} conflicted`)}
+      }
+      return {...prev, fails: run.fails}
+    },
+  )
+  outcomes.forEach((o, i) => {
+    if (o === null) throw new Blocked('agent-died', `finding-test:${findings[i].id}`, 'the finding pipeline failed')
+    if (o.blocked) throw o.blocked
+  })
+  return outcomes
+}
+
+/**
+ * Land one confirmed finding: the implementer fixes it from the tip, then
+ * `suite:<r>:<id>` checks and merges the finding's tests and fix branches and
+ * runs the whole test command; a failing suite goes back to the implementer,
+ * up to `maxAttempts` repair rounds.
+ */
+async function landFinding(t, round) {
+  const f = t.finding
+  const unit = {
+    id: f.id,
+    noun: `review finding ${f.id}`,
+    branches: {tests: findingBranch(f, 'tests'), impl: findingBranch(f, 'fix')},
+    testsStart: t.testsStart,
+    implStart: tip,
+    preMerge: tip,
+  }
+  const label = `suite:${round}:${f.id}`
+  const fix = async (failed) => {
+    unit.implStart = tip
+    await dispatchIsolated([
+      {label: `finding-fix:${f.id}`, prompt: findingFixPrompt(f, unit, failed), agentType: 'sdd:implementer', schema: WORK, phase: 'Review'},
+    ])
+  }
+  await fix(null)
+  landing = unit // from the first merge on, a block rewinds to `preMerge`
+  let result = await merge(unit, label)
+  let repairs = 0
+  while (result.conflict || !result.testsPass) {
+    if (repairs >= MAX_ATTEMPTS) {
+      const open = result.conflict
+        ? `conflict merging ${branchName(unit, 'impl')}: ${result.conflictPaths.join(', ')}`
+        : result.failures.map((x) => `${x.test}: ${x.message}`).join('\n')
+      throw new Blocked('attempts', 'review', `${f.id} still failing after ${repairs} repair rounds:\n${open}`)
+    }
+    repairs += 1
+    log(`${f.id}: suite fails, repair round ${repairs} of ${MAX_ATTEMPTS}`)
+    await fix(result)
+    result = await merge(unit, label)
+  }
+  landing = null
+}
+
+/**
+ * After a block, rewind the feature branch past the unfinished unit's work.
  * Returns whether it was rewound; a dead rewind agent does not raise a second
  * block, it adds the command to `block.detail` for the operator to run.
  */
 async function rewind(block) {
-  if (landing === null) return false // nothing merged for an unfinished chunk
-  const chunk = landing
-  let result = null
-  try {
-    result = await agent(rewindPrompt(chunk), {label: `rewind:${chunk.id}`, phase: 'Build', schema: HEAD})
-  } catch {
-    result = null
-  }
-  const command = `git reset --hard ${chunk.preMerge}`
-  if (result === null || result === undefined) {
-    block.detail += `\nThe feature branch still holds ${chunk.id}'s unfinished work; rewind it with: ${command}`
+  if (landing === null) return false // nothing merged for an unfinished unit
+  const unit = landing
+  const result = await attempt(`rewind:${unit.id}`, rewindPrompt(unit), {phase: 'Build', schema: HEAD})
+  const command = `git reset --hard ${unit.preMerge}`
+  if (result === null) {
+    block.detail += `\nThe feature branch still holds ${noun(unit)}'s unfinished work; rewind it with: ${command}`
     return false
   }
   // A rewind that ended anywhere but the sha it was given did not do its job;
   // the tip stays the last one trusted, and the operator gets the command.
-  if (result.head !== chunk.preMerge) {
-    block.detail += `\nThe rewind reported the feature branch at ${result.head}, not ${chunk.preMerge}; check it and rewind it with: ${command}`
+  if (result.head !== unit.preMerge) {
+    block.detail += `\nThe rewind reported the feature branch at ${result.head}, not ${unit.preMerge}; check it and rewind it with: ${command}`
     return false
   }
   tip = result.head
   return true
 }
 
-// --- Later phases (filled in by the next task) -------------------------------
-
-/** The sabotage check over the built chunks; returns ledger entries. */
-async function sabotage(built) {
-  phase('Sabotage')
-  return []
-}
-
-/** The cold review loop; returns its counts and findings. */
-async function review() {
-  phase('Review')
-  return {rounds: 0, confirmed: [], dropped: [], advisory: []}
-}
-
 // --- Main flow --------------------------------------------------------------
 
-const EMPTY_REVIEW = {rounds: 0, confirmed: [], dropped: [], advisory: []}
+// The sabotage ledger entries of every chunk this run closed.
+const ledger = []
+// The review's counts and findings, filled in as the review runs.
+const reviewLog = {rounds: 0, confirmed: [], dropped: [], advisory: []}
 
 try {
   phase('Plan')
@@ -514,22 +841,19 @@ try {
   chunks = chunks.map((c) => ({...c, dependsOn: [...(c.dependsOn ?? [])]}))
   const schedule = waves(chunks)
 
+  // A resumed run whose chunks are all done has an empty schedule and goes
+  // straight to the review.
   phase('Build')
-  const built = []
   for (const group of schedule) {
     log(`wave: ${group.map((c) => c.id).join(', ')}`)
     await dispatchWork(group)
     // Merges run one chunk at a time: each starts from wherever the previous
     // one left the tip, so no two agents commit on the feature branch at once.
-    for (const chunk of group) {
-      await land(chunk)
-      built.push(chunk)
-    }
+    for (const chunk of group) await land(chunk)
   }
 
-  const ledger = await sabotage(built)
-  const reviewed = await review()
-  return {status: 'built', head: tip, blocked: null, chunks: chunkLog, sabotage: ledger, review: reviewed}
+  await review(chunks)
+  return {status: 'built', head: tip, blocked: null, chunks: chunkLog, sabotage: ledger, review: reviewLog}
 } catch (err) {
   if (!(err instanceof Blocked)) throw err // a bug in this script: fail loudly
   log(`blocked (${err.kind}) at ${err.where}`)
@@ -539,8 +863,9 @@ try {
     head: tip,
     blocked: {kind: err.kind, where: err.where, detail: err.detail, rewound},
     chunks: chunkLog,
-    sabotage: [],
-    review: EMPTY_REVIEW,
+    // The unfinished chunk's entries too, so the report can show what survived.
+    sabotage: [...ledger, ...(landing?.ledger ?? [])],
+    review: reviewLog,
   }
 }
 
@@ -558,8 +883,24 @@ function planPath() {
   return `docs/sdd/${FEATURE}/plan.md`
 }
 
-function branchName(chunk, kind) {
-  return `sdd/${FEATURE}/${chunk.id}/${kind}`
+/** A unit's `impl` or `tests` branch; a chunk's are `sdd/<feature>/<C>/<kind>`. */
+function branchName(unit, kind) {
+  return unit.branches?.[kind] ?? `sdd/${FEATURE}/${unit.id}/${kind}`
+}
+
+/** A review finding's `tests` or `fix` branch. */
+function findingBranch(finding, kind) {
+  return `sdd/${FEATURE}/review/${finding.id}/${kind}`
+}
+
+/** What a unit is called in a prompt: "chunk C1" or "review finding R1-1". */
+function noun(unit) {
+  return unit.noun ?? `chunk ${unit.id}`
+}
+
+/** A review finding as the reviewer stated it, for agents that may see it. */
+function describeFinding(finding) {
+  return `Claim: ${finding.claim}\nBehaviour: ${finding.behaviour}`
 }
 
 /** How a worktree agent stops when it cannot do the job within its role. */
@@ -657,7 +998,7 @@ ${abortNote()}`
 function mergePrompt(chunk) {
   const check = (role, start, kind) =>
     `    python3 "${input.pluginRoot}/tools/sddcheck.py" test-integrity --role ${role} --start ${start} --head ${branchName(chunk, kind)}`
-  return `You merge chunk ${chunk.id} of the sdd feature \`${FEATURE}\` onto the feature branch. You work in the session's checkout, on the feature branch, from the repository root; do not switch branches or push, and never edit a test file.
+  return `You merge ${noun(chunk)} of the sdd feature \`${FEATURE}\` onto the feature branch. You work in the session's checkout, on the feature branch, from the repository root; do not switch branches or push, and never edit a test file.
 
 1. Check both branches first, from the repository root:
 
@@ -781,35 +1122,187 @@ Then amend this chunk's entry in ${planPath()} so the spec can be met through it
 Return \`chunk\`: the amended chunk as {id, title, acs, interface, paths, dependsOn, done: false}, and \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
 }
 
-function rewindPrompt(chunk) {
+function rewindPrompt(unit) {
   // Non-isolated and told to reset, like replan: it discards only the work of
-  // the chunk being landed, which is everything after its preMerge.
-  return `The build of the sdd feature \`${FEATURE}\` has stopped while chunk ${chunk.id} was unfinished. You work in the session's checkout, on the feature branch; do not switch branches or push. Discard the chunk's unfinished work by running exactly:
+  // the chunk or finding being landed, which is everything after its preMerge.
+  return `The build of the sdd feature \`${FEATURE}\` has stopped while ${noun(unit)} was unfinished. You work in the session's checkout, on the feature branch; do not switch branches or push. Discard its unfinished work by running exactly:
 
-    git reset --hard ${chunk.preMerge}
+    git reset --hard ${unit.preMerge}
 
 Return \`head\`: the output of \`git rev-parse HEAD\` afterwards.`
 }
 
 /**
  * The close prompt. `entries` are this chunk's sabotage ledger entries; they
- * are recorded in the same commit as the tick (empty until the sabotage check
- * is added).
+ * are recorded in the same commit as the tick. They replace any entries an
+ * earlier, unfinished attempt at this chunk left in the ledger.
  */
 function closePrompt(chunk, entries) {
-  const ledger =
-    entries.length === 0
-      ? ''
-      : `
-Add these entries to the \`entries\` array of docs/sdd/${FEATURE}/sabotage.json (create it as {"entries": []} if it does not exist), keeping the entries already there:
-
-${JSON.stringify(entries, null, 2)}
-`
   return `Close chunk ${chunk.id} of the sdd feature \`${FEATURE}\`. You work in the session's checkout, on the feature branch; do not switch branches or push.
 
 In ${planPath()}, change the line \`- [ ] **${chunk.id}**\` to \`- [x] **${chunk.id}**\` and change nothing else in the file.
-${ledger}
-Commit with the subject \`chore(${FEATURE}): close ${chunk.id}\`. Then run \`git status --porcelain\`: it must print nothing, because the gate fails on uncommitted files; commit or remove anything you left behind.
+
+In docs/sdd/${FEATURE}/sabotage.json (create it as {"entries": []} if it does not exist), remove every entry of the \`entries\` array whose \`"chunk"\` is \`"${chunk.id}"\`, keep all other entries as they are, and append these:
+
+${JSON.stringify(entries, null, 2)}
+
+Commit both files together with the subject \`chore(${FEATURE}): close ${chunk.id}\`. Then run \`git status --porcelain\`: it must print nothing, because the gate fails on uncommitted files; commit or remove anything you left behind.
 
 Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+}
+
+function sabotagePrompt(chunk) {
+  const mutation = input.mutationCommand
+    ? `
+Before planting edits of your own, run the project's mutation command, scoped to these files as far as it allows:
+
+    ${input.mutationCommand}
+
+Report each mutant it says survived as one edit with \`caught: false\`, described as behaviour like your own edits. Then plant your own edits as well.
+`
+    : ''
+  return `${resetTo(tip)}
+Check whether the tests notice breakage in chunk ${chunk.id} of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). Your tree is the feature branch with the chunk merged and its tests passing.
+
+The chunk's changed files are those this command lists:
+
+    git diff --name-only ${chunk.preMerge}..${tip}
+
+leaving out test files (\`test_globs\` in .sdd/config.toml) and everything under docs/sdd/. Plant edits only in the remaining source files.
+
+Test command: \`${input.testCommand}\`. Run it once on the clean tree first. Report \`baselinePassed\`: true only if it exits 0. If it does not, put its last lines in \`baselineOutput\`, plant nothing and return no edits; otherwise \`baselineOutput\` may be empty.
+${mutation}
+Return every edit you planted in \`edits\`, each as {behaviour, caught}: \`behaviour\` gives the input, the wrong result the edit produces and the right result the spec requires, never quoting code or naming the line; \`caught\` is true only if a test failed. Commit nothing, publish no branch, and leave the tree clean.`
+}
+
+function classifyPrompt(chunk, survivors) {
+  const list = survivors.map((e) => `- ${e.id}: ${e.behaviour}`).join('\n')
+  return `You judge edits the test suite did not notice in chunk ${chunk.id} of the sdd feature \`${FEATURE}\`. A saboteur planted each edit in the chunk's code, ran the test command, and no test failed. Each is described as behaviour:
+
+${list}
+
+Read the spec (${specPath()}), the plan (${planPath()}) and the code in the session's checkout. Change nothing: no edits, no commits, no branch switches.
+
+Give one ruling per id. \`equivalent: true\` only when the change described cannot alter any result the spec cares about, for any input; \`reason\` then says why, in terms of behaviour. Otherwise \`equivalent: false\` with an empty \`reason\`, and a test will be written for it. When in doubt, it is not equivalent.`
+}
+
+function killTestPrompt(chunk, e, round) {
+  const again =
+    round > 1
+      ? '\nA test added for this earlier did not catch the change when it was planted again; pin the behaviour more precisely.\n'
+      : ''
+  return `${resetTo(chunk.testsHead)}
+Add a test to chunk ${chunk.id} of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). Your tree is this chunk's tests branch, without its implementation. Someone changed the chunk's code like this and no test noticed:
+
+    ${e.behaviour}
+
+Write a test that pins the behaviour the spec requires here, so that this change would fail it.
+${again}
+Commit with a subject starting \`test(${FEATURE}):\`, then publish with:
+
+    git branch -f ${branchName(chunk, 'tests')} HEAD
+
+Return \`branch\` (${branchName(chunk, 'tests')}) and \`summary\`: the commit sha and each test you added.
+
+${abortNote()}`
+}
+
+function verifyKillPrompt(chunk, e) {
+  return `${resetTo(tip)}
+Your tree is the feature branch of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}) with chunk ${chunk.id} merged, including a test just added to catch this change, which the suite earlier failed to notice:
+
+    ${e.behaviour}
+
+The chunk's source files are among those \`git diff --name-only ${chunk.preMerge}..${tip}\` lists. Plant that one change again, and only it, then run \`${input.testCommand}\`, then restore the file (\`git checkout -- <file>\`) and check no tracked changes remain.
+
+Return \`caught\`: true only if a test failed with the change in place. A crash before any test runs is not a catch. Commit nothing and publish no branch.`
+}
+
+function refsPrompt(chunks) {
+  const list = chunks.map((c) => `- ${c.id}: ${branchName(c, 'tests')}`).join('\n')
+  return `Report the commit each of these branches of the sdd feature \`${FEATURE}\` points to. You work in the session's checkout; change nothing and never switch branches.
+
+${list}
+
+For each, run \`git rev-parse --verify --quiet refs/heads/<branch>\`. Return \`refs\`: one {chunk, sha} per chunk listed, with \`sha\` the command's output, or an empty string when the branch does not exist.`
+}
+
+function reviewPrompt(round) {
+  const earlier = [
+    ...reviewLog.confirmed.map((f) => `- ${f.id} (confirmed by a failing test, then fixed): ${f.claim}`),
+    ...reviewLog.dropped.map((f) => `- ${f.id} (dropped: a test showed the code already does what the spec requires): ${f.claim}`),
+  ]
+  const settled =
+    round > 1 && earlier.length > 0
+      ? `
+Earlier rounds of this review settled these claims. They are settled: do not raise any of them again, in any wording.
+
+${earlier.join('\n')}
+`
+      : ''
+  return `Review the sdd feature \`${FEATURE}\` cold. Its spec is ${specPath()}. The change is everything from ${input.base}, where the feature branch left main, to ${tip}, the feature-branch tip:
+
+    git diff ${input.base}..${tip}
+
+You work in the session's checkout, at that tip. Change nothing, commit nothing, and never switch branches.
+
+Report each finding with its \`kind\`:
+- \`behaviour\`: the code does something the spec rules out, or fails to do something it requires. \`claim\` says what is wrong in one sentence. \`behaviour\` gives a concrete input, the result the spec requires (cite the criterion or passage), the result the code produces, and whether you saw that result by running it or worked it out by reading. \`chunk\` names the earliest chunk in ${planPath()} whose code is involved (its id, such as C1).
+- \`advisory\`: anything else worth the operator's attention (naming, structure, clarity, a risk you cannot pin to an input). \`behaviour\` and \`chunk\` may be empty.
+${settled}
+If nothing is wrong, return an empty \`findings\` list.`
+}
+
+function findingTestPrompt(finding, testsStart) {
+  return `${resetTo(testsStart)}
+A reviewer of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}) reports that the code does not do what the spec requires:
+
+${describeFinding(finding)}
+
+Your tree does not hold the code this is about. Write a test that pins the behaviour the spec requires for this input, so that it fails if the report is right and passes if the code already does what the spec requires. Commit with a subject starting \`test(${FEATURE}):\`, then publish with:
+
+    git branch -f ${findingBranch(finding, 'tests')} HEAD
+
+Return \`branch\` (${findingBranch(finding, 'tests')}) and \`summary\`: the commit sha, the test file and the test's name.
+
+${abortNote()}`
+}
+
+function findingRunPrompt(finding) {
+  const branch = findingBranch(finding, 'tests')
+  return `${resetTo(tip)}
+Run one new test against the feature branch of the sdd feature \`${FEATURE}\`. In your worktree, merge the branch that holds it:
+
+    git merge --no-ff -m "chore(${FEATURE}): try ${finding.id} test" ${branch}
+
+If the merge conflicts, run \`git merge --abort\` and return \`conflict: true\` and \`fails: false\`. Otherwise list the test files that branch added or changed (\`git diff --name-only HEAD^1 HEAD\`) and run only those tests, the way \`${input.testCommand}\` runs tests. Change no file.
+
+Return \`branch\` (${branch}), \`conflict: false\`, and \`fails\`: true only if the new test ran and failed on an assertion. A test that does not import, collect or compile has not shown anything about the code: report \`fails: false\`.`
+}
+
+function findingFixPrompt(finding, unit, failed) {
+  const tests = branchName(unit, 'tests')
+  const bring = failed
+    ? `Your tree already holds the confirming test from ${tests}, merged with your earlier fix. That merge then failed:
+
+${failed.conflict ? `conflict merging ${branchName(unit, 'impl')} in: ${failed.conflictPaths.join(', ')}` : failed.failures.map((x) => `- ${x.test}: ${x.message}`).join('\n')}`
+    : `The test that confirmed it is on ${tests}. To run it, bring it into your tree without committing it:
+
+    git diff HEAD...${tests} | git apply
+
+and take it out again before you commit, with \`git diff HEAD...${tests} | git apply -R\`.`
+  return `${resetTo(tip)}
+Fix the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). A cold review reported, and a test confirmed, that the code does not do what the spec requires:
+
+${describeFinding(finding)}
+
+${bring}
+
+Make that test and the whole test command (\`${input.testCommand}\`) pass by changing source files only; never change or commit a test file. Commit with a subject starting \`fix(${FEATURE}):\`, then publish with:
+
+    git branch -f ${branchName(unit, 'impl')} HEAD
+
+Return \`branch\` (${branchName(unit, 'impl')}) and \`summary\`: the commit sha, the files you changed, and the test command's last lines and exit status.
+
+${abortNote()}`
 }
