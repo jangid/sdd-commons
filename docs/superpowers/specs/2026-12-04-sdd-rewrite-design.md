@@ -175,7 +175,8 @@ No agent pins a `model`. All return through a JSON schema given by the script.
 | `reviewer` | spec and the full diff, cold | nothing | Reads as a senior engineer would and reports what is wrong |
 
 **Independence by construction.** The implementer and the test writer run in
-separate worktrees branched from the same commit. The implementation does not
+separate worktrees. As its first step, each worktree is reset to the same commit,
+the feature branch tip (see §12 Results). The implementation does not
 exist in the test writer's tree, so it cannot be read. Both work from the
 interface fixed in `plan.md`.
 
@@ -381,10 +382,10 @@ run that spawned agents.
 The first run, inside the command sandbox, completed but logged nothing: the
 debug log shows
 `Hook failed to run (PreToolUse:Bash): EPERM: operation not permitted, mkdir '/Users/pankaj/.claude/plugins/data/spikeprobe-inline'`.
-Claude Code creates a per-plugin data directory before running a plugin hook,
-and when it cannot, the hook does not run and **the tool call goes ahead**: a
-plugin hook that fails to start fails open. All runs below were made with the
-sandbox off.
+Claude Code creates a per-plugin data directory before running a plugin hook.
+A hook that could not create its data directory did not run, and **the tool
+call went ahead**: in that case the hook fails open. All runs below were made
+with the sandbox off.
 
 **S1 — holds.** `PreToolUse` fired for every tool call of both workflow agents,
 `Write` included: 17 entries in the run started by `scriptPath`. The inline-script
@@ -423,8 +424,9 @@ which `sdd:build` cannot assume. The fallback was then measured: a second skill
 `Read` the file and passed its text as `script`. With `Workflow` not allowed, the
 call was refused as a permission denial with
 `Review dynamic workflow before running`. With `Workflow` in `--allowedTools`,
-it ran both agents to completion. That review is the normal approval for any
-`Workflow` call. It is not a step added by inlining. Two things this spike did
+it ran both agents to completion. Both measured forms (inline `script` and
+launch by name, below) hit the same gate, so it is not a step added by
+inlining. Two things this spike did
 not settle:
 
 - A plugin's workflow is also registered by name as `<plugin>:<meta.name>`. In
@@ -438,36 +440,85 @@ not settle:
 
 **Row applied:** `sdd:build` reads the file and passes inline `script`.
 
-**S3 — holds.** In the run started by `scriptPath`, the session HEAD was
-`716a7e1df314b6b0d7e17d8d2959d68b65c4eb67` on `main`. Probe 1 (worktree) reported:
+**S3 — does not hold.** A first run in the single-commit scratch repository
+could not tell the session HEAD from the default-branch tip or the first commit
+(they were one SHA), so S3 was re-measured in a repository shaped like a real
+project. A bare `origin` has `main` pushed, and a teammate's later push has
+advanced `origin/main` past local `main`. The session is on a local `feature`
+branch two commits ahead of local `main`: the first of those commits is pushed
+as `origin/feature`, the second is not. No `worktree` setting is configured.
+The five candidate starting points were all distinct:
 
-- `pwd`: `/private/tmp/claude-501/sdd-spike/repo/.claude/worktrees/wf_5062daed-0fa-1`
-- `git rev-parse HEAD`: `716a7e1df314b6b0d7e17d8d2959d68b65c4eb67`
-- `git branch --show-current`: `worktree-wf_5062daed-0fa-1`
-- `git rev-list -g HEAD | tail -1`: `716a7e1df314b6b0d7e17d8d2959d68b65c4eb67`
+| Candidate | SHA |
+|---|---|
+| first commit | `091160bd490f4527b95651c50c003cdb49850e87` |
+| local `main` | `b5d1faa42b2e8ba92caf1a5706bd4f5203149ba7` |
+| `origin/main` | `c515fa880009d449a8d3a7d246607be1c7823a3b` |
+| `origin/feature` | `c5105cdd95cda547ba3402366550a8731acdb1a3` |
+| local `feature` = session HEAD | `1282a0b4e619c4e5b620f7bb8deb98bff8b01388` |
 
-So the start commit equals the session HEAD, and the oldest HEAD reflog entry
-equals the start commit. Probe 2 (no isolation) reported `main` and the same
-commit. The inline and by-name runs reproduced this pattern: branches
-`worktree-wf_fce12514-c88-1` and `worktree-wf_c384cb0c-dca-1`, start commit
-equal to the session HEAD each time.
+A plugin agent started by `agent()` with `isolation: 'worktree'` reported:
 
-From the main checkout after the run, `git branch -v` listed `probe/1`,
-`probe/2` and `+ worktree-wf_5062daed-0fa-1`. All refs are shared, so a branch
-created inside the worktree is visible from the main checkout. The worktree
-was kept, because it held the untracked `probe-1.txt`.
+- `git rev-parse HEAD`: `c515fa880009d449a8d3a7d246607be1c7823a3b`
+- `git branch --show-current`: `worktree-wf_0894178f-a3d-1`
+- `git rev-list -g HEAD | tail -1`: `c515fa880009d449a8d3a7d246607be1c7823a3b`
+- `git merge-base HEAD main`: `b5d1faa42b2e8ba92caf1a5706bd4f5203149ba7`
 
-The worktree's own reflog was `HEAD@{1}:` (creation) and
-`HEAD@{0}: reset: moving to HEAD`. The probe agents made no commits, so the
-reflog had not moved past the start. I then made a commit by hand in that
-worktree, with no agent involved: `git rev-list -g HEAD` gave
-`1d8e34f…, 716a7e1…, 716a7e1…`. The oldest entry was still the start commit,
-and the main checkout showed `worktree-wf_5062daed-0fa-1 1d8e34f`.
+**The worktree starts at `origin/main`, the remote default branch, not at the
+session HEAD.** It contained neither of the feature commits. The agent wrote
+nothing, and after the run the worktree and its branch
+`worktree-wf_0894178f-a3d-1` were both gone: a worktree agent that leaves no
+change leaves no branch. All refs are shared, so a branch an agent creates
+inside its worktree (`probe/1` in the first run) is visible from the main
+checkout.
+
+Repair was then tested. The script passed the session HEAD SHA in the prompt,
+and the agent's first command was
+`git reset --hard 1282a0b4e619c4e5b620f7bb8deb98bff8b01388`. That put the
+worktree on the session HEAD, with the unpushed commit included. After the
+reset, however, `git rev-list -g HEAD | tail -1` still gave `c515fa8…`
+(`origin/main`). The reflog read:
+
+    1282a0b HEAD@{0}: reset: moving to 1282a0b4e619c4e5b620f7bb8deb98bff8b01388
+    c515fa8 HEAD@{1}: reset: moving to HEAD
+    c515fa8 HEAD@{2}:
+
+The oldest HEAD reflog entry therefore names the default-branch tip, not the
+commit the agent's work is based on. It is not a usable start commit.
 
 `agent()` returns nothing about the worktree, so the script learns the branch
-only from what the agent reports. That branch follows the pattern
-`worktree-wf_<run-id>-<n>`. If the merge agent needs a name it can rely on, the
-agent should set one itself, as `probe/<n>` was set here.
+only from what the agent reports, and that branch follows the pattern
+`worktree-wf_<run-id>-<n>`.
 
-**Row applied:** Task 7 uses the oldest HEAD reflog entry as the agent's start
-commit.
+Two cases were not measured:
+
+- Whether the base is chosen through `origin/HEAD` or by the name `main`. Here
+  `origin/HEAD` pointed at `origin/main`, so the two could not be told apart.
+- A repository with no remote.
+
+Decision 1 below makes both irrelevant to correctness.
+
+**Row applied:** the "If it does not" row, with one addition: before recording
+its start ref, every worktree agent must first reset to a SHA passed in its
+prompt. Without that reset, each worktree would start from `origin/<default>`,
+without the earlier chunks' merged commits, and the start ref would record that
+wrong base. The exact commands are fixed by the decisions below.
+
+### Decisions following the results
+
+These are controller decisions, dated 2026-12-04.
+
+1. **Every worktree agent starts with two commands.** The first is
+   `git reset --hard <sha>`, where the SHA is passed in the agent's prompt and
+   is the feature branch tip at dispatch time. The second is
+   `git update-ref refs/worktree/sdd-start HEAD`.
+   - `refs/worktree/*` refs are per-worktree, so the write-guard hook can read
+     the agent's start commit from that ref without knowing the feature or the
+     chunk.
+   - The build script threads the tip: it receives the initial tip in its
+     `args`, and each merging agent returns the new tip.
+2. **The reset is enforced after the fact, not trusted.** The per-branch check
+   run before every merge fails any branch that does not descend from the start
+   SHA it was given (`git merge-base --is-ancestor`).
+3. **If `refs/worktree/sdd-start` is absent, the hook treats HEAD as the start
+   commit.** This fallback is stricter, never looser.
