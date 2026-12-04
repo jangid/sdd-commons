@@ -5,6 +5,8 @@ Usage:
     sddcheck.py [--root DIR] status [FEATURE]   one `<feature>\\t<phase>` line per feature
     sddcheck.py [--root DIR] spec-hash FEATURE  print the sha256 of the feature's spec.md
     sddcheck.py [--root DIR] ac-coverage FEATURE  print each criterion id no test names (exit 1 if any)
+    sddcheck.py [--root DIR] test-integrity --role ROLE --start SHA --head REF
+                                              print each path ROLE may not change (exit 1 if any)
     sddcheck.py --help
 
 `--root` is the repository root (default: the current directory). Every subcommand
@@ -306,6 +308,101 @@ def check_ac_coverage(root: Path, cfg: Config, spec: Spec) -> list[str]:
     ]
 
 
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Run git in `root` without raising on a non-zero exit; only a missing git raises."""
+    try:
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+    except OSError as exc:
+        raise SddError(f"cannot run git: {exc}") from None
+
+
+def _require_commit(root: Path, ref: str) -> str:
+    """The full sha `ref` names, or SddError when it is not a commit (or not a repo)."""
+    done = _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    if done.returncode != 0:
+        raise SddError(f"unknown ref {ref!r} in {root}")
+    return done.stdout.decode().strip()
+
+
+def _name_status(root: Path, *args: str) -> list[tuple[str, list[str]]]:
+    """Parse `git diff --name-status -M -z <args>` into (status letter, [paths]).
+
+    A rename lists `[old, new]`; every other change lists the single path.
+    """
+    done = _git(root, "diff", "--name-status", "-M", "-z", *args)
+    if done.returncode != 0:
+        raise SddError(f"git diff failed in {root}: {done.stderr.decode().strip()}")
+    fields = done.stdout.decode("utf-8", errors="replace").split("\0")
+    entries, i = [], 0
+    while i < len(fields) and fields[i]:
+        status = fields[i][0]
+        width = 2 if status in "RC" else 1
+        entries.append((status, fields[i + 1 : i + 1 + width]))
+        i += 1 + width
+    return entries
+
+
+def check_branch(root: Path, cfg: Config, role: str, start: str, head: str) -> list[str]:
+    """Gate check 3, branch form: what `role` changed that it may not, in `start..head`.
+
+    implementer: test paths that existed at `start` and were modified, deleted or
+    renamed (a rename reports the old path; added tests are fine).
+    test-writer: every changed path that is not a test path (both sides of a rename).
+    `head` must descend from `start`; otherwise the single finding says so, because
+    the diff would then include unrelated work. Unknown refs or roles raise SddError.
+    """
+    if role not in ("implementer", "test-writer"):
+        raise SddError(f"unknown role {role!r} (implementer | test-writer)")
+    start_sha, head_sha = _require_commit(root, start), _require_commit(root, head)
+    if _git(root, "merge-base", "--is-ancestor", start_sha, head_sha).returncode != 0:
+        return [f"{head} does not descend from {start}"]
+    found: set[str] = set()
+    for status, paths in _name_status(root, start_sha, head_sha):
+        if role == "implementer":
+            # Anything but an add touches a path that existed at start (old path first).
+            if status != "A" and is_test_path(cfg, paths[0]):
+                found.add(paths[0])
+        else:
+            found.update(p for p in paths if not is_test_path(cfg, p))
+    return sorted(found)
+
+
+def check_history(
+    root: Path, cfg: Config, spec: Spec, base: str, head: str
+) -> tuple[list[str], list[str]]:
+    """Gate check 3, history form: `(violations, allowed)` over the commits of `base..head`.
+
+    Merge commits are skipped. A commit whose subject does not start `test(` that
+    modifies, deletes or renames a test path is a violation; a `test(` commit doing
+    so to a path that existed at `base` is allowed when the spec declares changing
+    behaviour, else a violation. Entries read `<sha7> <path>` (old path for renames).
+    """
+    base_sha, head_sha = _require_commit(root, base), _require_commit(root, head)
+    revs = _git(root, "rev-list", "--no-merges", "--reverse", f"{base_sha}..{head_sha}")
+    if revs.returncode != 0:
+        raise SddError(f"git rev-list failed in {root}: {revs.stderr.decode().strip()}")
+    violations: list[str] = []
+    allowed: list[str] = []
+    for sha in revs.stdout.decode().split():
+        subject = _git(root, "log", "-1", "--format=%s", sha).stdout.decode().strip()
+        is_test_commit = subject.startswith("test(")
+        # A non-merge commit's parent is `sha^`; a root commit cannot be in base..head.
+        for status, paths in _name_status(root, f"{sha}^", sha):
+            old = paths[0]
+            if status == "A" or not is_test_path(cfg, old):
+                continue
+            entry = f"{sha[:7]} {old}"
+            if not is_test_commit:
+                violations.append(entry)
+            elif _git(root, "cat-file", "-e", f"{base_sha}:{old}").returncode != 0:
+                continue  # the test-writer's own earlier test, not an existing one
+            elif spec.changes_behaviour:
+                allowed.append(entry)
+            else:
+                violations.append(entry)
+    return violations, allowed
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -327,6 +424,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "ac-coverage", help="print each acceptance-criterion id that no test names"
     )
     coverage.add_argument("feature")
+    integrity = sub.add_parser(
+        "test-integrity", help="print each path a role changed that it may not"
+    )
+    integrity.add_argument("--role", required=True, help="implementer | test-writer")
+    integrity.add_argument("--start", required=True, help="commit the branch started from")
+    integrity.add_argument("--head", required=True, help="branch tip to check")
     return parser
 
 
@@ -349,6 +452,11 @@ def main(argv: list[str] | None = None) -> int:
             for ac in missing:
                 print(ac)
             return 1 if missing else 0
+        elif args.command == "test-integrity":
+            found = check_branch(args.root, cfg, args.role, args.start, args.head)
+            for line in found:
+                print(line)
+            return 1 if found else 0
     except SddError as exc:
         print(f"sddcheck: {exc}", file=sys.stderr)
         return 2
