@@ -478,20 +478,27 @@ def _dirty_paths(root: Path, feature: str) -> list[str]:
     """Paths with uncommitted changes (untracked included), minus the feature's report.
 
     The report is exempt because the gate writes it and the build skill writes it
-    just before running the gate. Parsed from `git status --porcelain -z`.
+    just before running the gate. Parsed from `git status --porcelain -z`, whose paths
+    are relative to the repository toplevel, so the exempt path is prefixed with where
+    `root` sits in the repository. A rename or copy record (`XY new\0old\0`) yields
+    both paths, each tested against the exemption on its own.
     """
     done = _git(root, "status", "--porcelain", "-z", "--untracked-files=all")
     if done.returncode != 0:
         raise SddError(f"git status failed in {root}: {done.stderr.decode().strip()}")
+    prefix = _git(root, "rev-parse", "--show-prefix").stdout.decode().strip()  # "" or "sub/"
     fields = done.stdout.decode("utf-8", errors="replace").split("\0")
-    exempt = f"docs/sdd/{feature}/report.md"
-    paths, i = [], 0
+    exempt = f"{prefix}docs/sdd/{feature}/report.md"
+    found, i = [], 0
     while i < len(fields) and fields[i]:
-        status, path = fields[i][:2], fields[i][3:]
-        i += 2 if "R" in status or "C" in status else 1  # a rename adds its old path
-        if path != exempt:
-            paths.append(path)
-    return paths
+        status = fields[i][:2]
+        entry = [fields[i][3:]]
+        i += 1
+        if "R" in status or "C" in status:  # the record carries the old path next
+            entry.append(fields[i])
+            i += 1
+        found.extend(p for p in entry if p != exempt)
+    return found
 
 
 def run_gate(root: Path, feature: str, base: str) -> GateResult:
@@ -521,7 +528,8 @@ def run_gate(root: Path, feature: str, base: str) -> GateResult:
     }
     status = "pass" if not any(checks.values()) else "fail"
     head = _require_commit(root, "HEAD")
-    return GateResult(status, checks, allowed, base, head)
+    # Record the resolved shas, not the ref names as passed: a branch name moves.
+    return GateResult(status, checks, allowed, _require_commit(root, base), head)
 
 
 def _gate_section(result: GateResult) -> str:

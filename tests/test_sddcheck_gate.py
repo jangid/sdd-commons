@@ -127,6 +127,50 @@ class RunGateTests(GateBase):
             r.checks["integrity"], ["working tree has uncommitted changes: scratch.txt"]
         )
 
+    def test_staged_rename_reports_both_paths(self):
+        self.passing()
+        git(self.repo, "mv", "tests/test_app.py", "moved.py")
+        found = run_gate(self.repo, "f", self.base).checks["integrity"]
+        self.assertEqual(sorted(found), [
+            "working tree has uncommitted changes: moved.py",
+            "working tree has uncommitted changes: tests/test_app.py",
+        ])
+
+    def test_rename_onto_the_report_still_reports_the_source(self):
+        self.passing()
+        git(self.repo, "mv", "tests/test_app.py", "docs/sdd/f/report.md")
+        r = run_gate(self.repo, "f", self.base)
+        self.assertEqual(r.status, "fail")
+        self.assertEqual(
+            r.checks["integrity"],
+            ["working tree has uncommitted changes: tests/test_app.py"],
+        )
+
+    def test_report_exemption_holds_in_a_subdirectory_project(self):
+        # The project lives in `outer/proj`; git reports paths from the toplevel.
+        outer = make_repo(self.repo.parent / "outer")
+        proj = outer / "proj"
+        make_repo_files = {
+            "proj/.sdd/config.toml": (self.repo / ".sdd/config.toml").read_text(),
+            "proj/tests/test_f.py": "# AC-f-1\n",
+        }
+        commit(outer, "chore: project", make_repo_files)
+        write_spec(proj, "f", acs=1)
+        write_ledger(proj, "f", CAUGHT)
+        base = git(outer, "rev-parse", "HEAD")
+        commit(outer, "chore: spec", {})
+        (proj / "docs/sdd/f/report.md").write_text("---\nfeature: f\n---\n")
+        found = run_gate(proj, "f", base).checks["integrity"]
+        self.assertEqual([f for f in found if "uncommitted" in f], [])
+
+    def test_base_is_recorded_as_the_resolved_sha(self):
+        self.passing()
+        git(self.repo, "branch", "start", self.base)
+        r = run_gate(self.repo, "f", "start")
+        self.assertEqual(r.base, self.base)
+        write_gate(self.repo, "f", r)
+        self.assertIn(f"base: {self.base}", self.report())
+
     def test_the_features_own_report_does_not_dirty_the_tree(self):
         self.passing()
         report = self.repo / "docs/sdd/f/report.md"
