@@ -2,8 +2,16 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import subprocess
+import sys
 from pathlib import Path
+
+# The tool lives in the plugin, outside the test package: make it importable
+# (`import sddcheck`) once, here, so every test file that imports helpers gets it.
+TOOLS_DIR = Path(__file__).resolve().parent.parent / "plugins" / "sdd" / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
 
 # The example .sdd/config.toml from the formats document, with a no-op test command.
 DEFAULT_CONFIG = {
@@ -22,14 +30,23 @@ def git(repo: Path, *args: str) -> str:
     return out.stdout.strip()
 
 
+def run_cli(*args) -> subprocess.CompletedProcess:
+    """Run sddcheck.py with `args` (paths are stringified); text mode, output captured."""
+    return subprocess.run(
+        [sys.executable, str(TOOLS_DIR / "sddcheck.py"), *map(str, args)],
+        capture_output=True,
+        text=True,
+    )
+
+
 def _toml(config: dict) -> str:
     """Render the flat config dict as TOML (strings and lists of strings only)."""
     lines = []
     for key, val in config.items():
         if isinstance(val, list):
-            val = "[" + ", ".join(f'"{v}"' for v in val) + "]"
+            val = "[" + ", ".join(json.dumps(v) for v in val) + "]"
         else:
-            val = f'"{val}"'
+            val = json.dumps(val)  # a JSON string is a valid TOML basic string
         lines.append(f"{key} = {val}")
     return "\n".join(lines) + "\n"
 
