@@ -23,7 +23,8 @@ If the prompt gives neither, stop and report that.
 
 Target only code the chunk changed: the prompt identifies the chunk, and its
 changes are in the history from the given base. Code outside the chunk is not
-yours to test here.
+yours to test here. A job may instead name whole modules to sample (a baseline
+run): then the job's scope replaces "code the chunk changed".
 
 Run the project's test command (given in the prompt) once on the clean tree.
 If it does not pass, stop and report that with its output; every result after

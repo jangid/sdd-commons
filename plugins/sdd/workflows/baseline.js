@@ -20,27 +20,37 @@ export const meta = {
 // only; the sdd:migrate skill writes `docs/sdd/baseline.md` from it.
 //
 // Arguments (`args`):
-//   modules           the top-level source directories or packages to sample
+//   modules           the top-level source directories or packages to sample;
+//                     a module named twice is sampled once
 //   testCommand       the project's whole test command
 //   head              the session's commit (`git rev-parse HEAD`); a worktree
 //                     agent starts at the remote default branch, so every agent
 //                     resets to this first (design §12, decision 1)
-//   samplesPerModule  edits to plant per module (default 5)
+//   samplesPerModule  edits to plant per module, a positive integer (default 5)
 //
 // Returns:
-//   {modules: [{module, tried, survived, crashed, survivors, error}]}
-//     one entry per module, in the order given, never omitted:
-//     tried      edits after which the tests ran (caught + survived)
-//     survived   edits no test noticed
-//     crashed    edits that only crashed the suite before any test ran; they
-//                say nothing about behaviour, so they count as neither
-//     survivors  the behaviour description of each surviving edit
-//     error      null, or why the module could not be measured:
-//                'baseline-failed'  the test command does not pass on a clean
-//                                   worktree (a virtualenv or build step the
-//                                   worktree lacks is the usual cause)
-//                'agent-died'       the agent returned no result
-//                an errored module has every count 0 and no survivors
+//   {modules: [{module, tried, survived, crashed, possiblyEquivalent, survivors,
+//               possiblyEquivalentSurvivors, error}]}
+//     one entry per distinct module, in the order given, never omitted:
+//     tried               edits after which the tests ran (caught, survived
+//                         and possibly equivalent)
+//     survived            edits no test noticed that do change behaviour
+//     crashed             edits that only crashed the suite before any test
+//                         ran; they say nothing about behaviour, so they count
+//                         as neither caught nor survived
+//     possiblyEquivalent  unnoticed edits the saboteur judged possibly unable
+//                         to change any observable result; kept apart from
+//                         `survived` so they do not read as thin tests
+//     survivors, possiblyEquivalentSurvivors
+//                         the behaviour description of each such edit
+//     error               null, or why the module was not measured:
+//       'baseline-failed'   the test command does not pass on a clean worktree
+//                           (a virtualenv or build step the worktree lacks is
+//                           the usual cause); every count is 0
+//       'agent-died'        the agent returned no result; every count is 0
+//       'nothing-measured'  the baseline passed but no edit ran the tests
+//                           (none planted, or all crashed): `tried` is 0, and
+//                           0 survivors must not read as fully protected
 // ---------------------------------------------------------------------------
 
 const input = args ?? {}
@@ -51,9 +61,14 @@ for (const key of ['testCommand', 'head']) {
   }
 }
 const SAMPLES = input.samplesPerModule ?? 5
+if (!Number.isInteger(SAMPLES) || SAMPLES < 1) {
+  throw new Error('baseline: args.samplesPerModule must be a positive integer')
+}
+const MODULES = [...new Set(input.modules)]
 
 // The saboteur's report. A baseline that does not pass makes every edit's
-// result meaningless, so no edit from such a report is counted.
+// result meaningless, so no edit from such a report is counted. An edit the
+// saboteur marks `possiblyEquivalent` may change no observable result.
 const REPORT = {
   type: 'object',
   properties: {
@@ -66,22 +81,23 @@ const REPORT = {
         properties: {
           behaviour: {type: 'string'},
           result: {type: 'string', enum: ['caught', 'survived', 'crashed']},
+          possiblyEquivalent: {type: 'boolean'},
         },
-        required: ['behaviour', 'result'],
+        required: ['behaviour', 'result', 'possiblyEquivalent'],
       },
     },
   },
   required: ['baselinePassed', 'baselineOutput', 'edits'],
 }
 
-if (input.modules.length === 0) return {modules: []}
+if (MODULES.length === 0) return {modules: []}
 
 phase('Baseline')
 
 // `parallel` turns a throwing thunk into null, so a call that throws reads as
 // a dead agent too: either way the module was not measured.
 const reports = await parallel(
-  input.modules.map((module) => () =>
+  MODULES.map((module) => () =>
     agent(prompt(module), {
       label: `sabotage-baseline:${module}`,
       phase: 'Baseline',
@@ -92,22 +108,27 @@ const reports = await parallel(
   ),
 )
 
-return {modules: input.modules.map((module, i) => summarise(module, reports[i]))}
+return {modules: MODULES.map((module, i) => summarise(module, reports[i]))}
 
 /** One module's entry from its saboteur's report (null when the agent died). */
 function summarise(module, report) {
-  const empty = {module, tried: 0, survived: 0, crashed: 0, survivors: []}
+  const empty = {module, tried: 0, survived: 0, crashed: 0, possiblyEquivalent: 0, survivors: [], possiblyEquivalentSurvivors: []}
   if (report === null || report === undefined) return {...empty, error: 'agent-died'}
   if (!report.baselinePassed) return {...empty, error: 'baseline-failed'}
   const of = (result) => report.edits.filter((e) => e.result === result)
-  const survivors = of('survived').map((e) => e.behaviour)
+  const unnoticed = of('survived')
+  const survivors = unnoticed.filter((e) => !e.possiblyEquivalent).map((e) => e.behaviour)
+  const equivalent = unnoticed.filter((e) => e.possiblyEquivalent).map((e) => e.behaviour)
+  const tried = of('caught').length + unnoticed.length
   return {
     module,
-    tried: of('caught').length + survivors.length,
+    tried,
     survived: survivors.length,
     crashed: of('crashed').length,
+    possiblyEquivalent: equivalent.length,
     survivors,
-    error: null,
+    possiblyEquivalentSurvivors: equivalent,
+    error: tried === 0 ? 'nothing-measured' : null,
   }
 }
 
@@ -124,5 +145,5 @@ Test command: \`${input.testCommand}\`. Run it once on the clean tree first. Rep
 
 Then plant ${SAMPLES} edits, one at a time, spread across the module and across kinds of mistake, each aimed at behaviour the module's callers rely on. After each edit run the test command, record the result and restore the tree before the next one. Report each edit's \`result\`: \`caught\` if a test failed, \`survived\` if the tests ran and none failed, \`crashed\` if the suite failed before any test ran (an import or syntax error), which shows nothing about behaviour.
 
-Return every edit in \`edits\`, each as {behaviour, result}: \`behaviour\` gives the input, the wrong result the edit produces and the right result the code gives now, never quoting code or naming the line. Commit nothing, publish no branch, and leave the tree clean.`
+Return every edit in \`edits\`, each as {behaviour, result, possiblyEquivalent}: \`behaviour\` gives the input, the wrong result the edit produces and the right result the code gives now, never quoting code or naming the line; \`possiblyEquivalent\` is true only for an edit you judge cannot change any observable result, with why in \`behaviour\`. Commit nothing, publish no branch, and leave the tree clean.`
 }

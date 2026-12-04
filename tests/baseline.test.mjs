@@ -19,7 +19,11 @@ const A = (over = {}) => ({
 /** A saboteur report: a passing baseline and these edits. */
 const SAB = (...edits) => ({ baselinePassed: true, baselineOutput: '', edits })
 /** One planted edit with its result ('caught' | 'survived' | 'crashed'). */
-const E = (behaviour, result) => ({ behaviour, result })
+const E = (behaviour, result, possiblyEquivalent = false) => ({ behaviour, result, possiblyEquivalent })
+/** A module's entry, with overrides. */
+const M = (module, over = {}) => ({
+  module, tried: 0, survived: 0, crashed: 0, possiblyEquivalent: 0, survivors: [], possiblyEquivalentSurvivors: [], error: null, ...over,
+})
 
 /**
  * An agent stub keyed on the module in the label (`sabotage-baseline:<module>`).
@@ -73,17 +77,15 @@ test('survivors are counted per module', async () => {
   )
   const { result } = await baseline({ modules: ['src/alpha', 'src/beta'] }, { 'src/alpha': report })
   assert.deepEqual(result.modules, [
-    { module: 'src/alpha', tried: 5, survived: 2, crashed: 0, survivors: ['S1', 'S2'], error: null },
-    { module: 'src/beta', tried: 1, survived: 0, crashed: 0, survivors: [], error: null },
+    M('src/alpha', { tried: 5, survived: 2, survivors: ['S1', 'S2'] }),
+    M('src/beta', { tried: 1 }),
   ])
 })
 
 test('a dead agent is reported, not dropped', async () => {
   const { result } = await baseline({ modules: ['src/alpha', 'src/beta', 'src/gamma'] }, { 'src/beta': null })
   assert.equal(result.modules.length, 3)
-  assert.deepEqual(result.modules[1], {
-    module: 'src/beta', tried: 0, survived: 0, crashed: 0, survivors: [], error: 'agent-died',
-  })
+  assert.deepEqual(result.modules[1], M('src/beta', { error: 'agent-died' }))
   assert.equal(result.modules[0].error, null)
   assert.equal(result.modules[2].error, null)
 })
@@ -98,9 +100,7 @@ test('a throwing agent call is reported as a dead agent', async () => {
       throw new Error('boom')
     },
   })
-  assert.deepEqual(result.modules, [
-    { module: 'src/alpha', tried: 0, survived: 0, crashed: 0, survivors: [], error: 'agent-died' },
-  ])
+  assert.deepEqual(result.modules, [M('src/alpha', { error: 'agent-died' })])
 })
 
 test('every agent prompt starts with the reset to head', async () => {
@@ -127,18 +127,48 @@ test('each prompt names its module, the test command and the number of edits', a
 test('a failing baseline is reported as baseline-failed, with nothing counted', async () => {
   const failed = { baselinePassed: false, baselineOutput: 'ModuleNotFoundError', edits: [E('X', 'survived')] }
   const { result } = await baseline({ modules: ['src/alpha', 'src/beta'] }, { 'src/alpha': failed })
-  assert.deepEqual(result.modules[0], {
-    module: 'src/alpha', tried: 0, survived: 0, crashed: 0, survivors: [], error: 'baseline-failed',
-  })
+  assert.deepEqual(result.modules[0], M('src/alpha', { error: 'baseline-failed' }))
   assert.equal(result.modules[1].error, null)
 })
 
 test('an edit that only crashed the suite is counted as crashed, not tried', async () => {
   const report = SAB(E('B1', 'caught'), E('C1', 'crashed'), E('S1', 'survived'), E('C2', 'crashed'))
   const { result } = await baseline({ modules: ['src/alpha'] }, { 'src/alpha': report })
+  assert.deepEqual(result.modules, [M('src/alpha', { tried: 2, survived: 1, crashed: 2, survivors: ['S1'] })])
+})
+
+test('a module with no edits after a passing baseline is reported as nothing-measured', async () => {
+  const { result } = await baseline({ modules: ['src/alpha'] }, { 'src/alpha': SAB() })
+  assert.deepEqual(result.modules, [M('src/alpha', { error: 'nothing-measured' })])
+})
+
+test('a module whose edits all crashed is reported as nothing-measured', async () => {
+  const report = SAB(E('C1', 'crashed'), E('C2', 'crashed'))
+  const { result } = await baseline({ modules: ['src/alpha'] }, { 'src/alpha': report })
+  assert.deepEqual(result.modules, [M('src/alpha', { crashed: 2, error: 'nothing-measured' })])
+})
+
+test('a possibly equivalent survivor is counted apart from the survivors', async () => {
+  const report = SAB(E('B1', 'caught'), E('S1', 'survived'), E('Q1', 'survived', true))
+  const { result } = await baseline({ modules: ['src/alpha'] }, { 'src/alpha': report })
   assert.deepEqual(result.modules, [
-    { module: 'src/alpha', tried: 2, survived: 1, crashed: 2, survivors: ['S1'], error: null },
+    M('src/alpha', { tried: 3, survived: 1, survivors: ['S1'], possiblyEquivalent: 1, possiblyEquivalentSurvivors: ['Q1'] }),
   ])
+})
+
+test('samplesPerModule must be a positive integer', async () => {
+  for (const bad of [0, -1, 2.5, '5']) {
+    await assert.rejects(
+      runWorkflow(BASELINE, { args: A({ samplesPerModule: bad }), agent: stub() }),
+      /baseline: args\.samplesPerModule must be a positive integer/,
+    )
+  }
+})
+
+test('a module named twice is sampled once', async () => {
+  const { result, calls } = await baseline({ modules: ['src/alpha', 'src/beta', 'src/alpha'] })
+  assert.deepEqual(calls.map((c) => c.label), ['sabotage-baseline:src/alpha', 'sabotage-baseline:src/beta'])
+  assert.deepEqual(result.modules.map((m) => m.module), ['src/alpha', 'src/beta'])
 })
 
 test('missing modules, testCommand or head throws a clear message', async () => {
