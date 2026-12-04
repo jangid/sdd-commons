@@ -1,0 +1,635 @@
+export const meta = {
+  name: 'build',
+  description: 'Build an approved sdd feature: plan it, build each chunk with an independent implementer and test writer, check the tests bite, and review the result cold.',
+  whenToUse: 'Launched by the sdd:build skill once a feature spec is approved. Not for direct use.',
+  phases: [
+    {title: 'Plan'},
+    {title: 'Build'},
+    {title: 'Sabotage'},
+    {title: 'Review'},
+  ],
+}
+
+// ---------------------------------------------------------------------------
+// The sdd build driver.
+//
+// This script is the plugin's control flow: it decides which agent runs next
+// and stops the run when something cannot be settled unattended. It never runs
+// a command itself (a Workflow script cannot); everything it knows about the
+// repository is what an agent reports. The gate (`sddcheck.py gate`) is run by
+// the sdd:build skill after this script returns, and only the gate decides the
+// feature's final status.
+//
+// Phases:
+//   Plan      `args.chunks === null` → the `plan` agent writes and commits
+//             plan.md and returns the chunks. Chunks marked `done` are skipped.
+//   Build     Chunks are grouped into waves by `dependsOn`. Per wave: every
+//             chunk's implementer and test writer run concurrently, each in its
+//             own worktree reset to the current feature-branch tip; then, one
+//             chunk at a time, `merge:<C>` checks both branches' integrity,
+//             merges them and runs the test command; failures go to the
+//             arbiter and its rulings are repaired; finally `close:<C>` ticks
+//             the chunk in plan.md.
+//   Sabotage  (added by the next task) the saboteur and its repairs.
+//   Review    (added by the next task) the cold review loop.
+//
+// Arguments (`args`):
+//   feature, base, head  the feature name, the commit the feature branch left
+//                        main at, and the feature-branch tip when the run starts
+//   testCommand          the project's whole test command
+//   mutationCommand      the project's diff-scoped mutation command, or ''
+//   pluginRoot           the installed plugin's directory (for sddcheck.py)
+//   chunks               null to plan, else [{id, title, acs, interface, paths,
+//                        dependsOn, done}]
+//   maxAttempts          repair rounds allowed per chunk (default 3)
+//   maxReviewRounds      cold-review rounds allowed (default 3)
+//
+// Returns:
+//   {status: 'built' | 'blocked',
+//    blocked: null | {kind: 'spec' | 'attempts' | 'agent-died' | 'integrity',
+//                     where, detail},
+//    chunks: [{id, attempts}],          one entry per chunk this run worked on
+//    sabotage: [entry],                 sabotage ledger entries (next task)
+//    review: {rounds, confirmed, dropped, advisory}}
+//
+// The feature-branch tip. A worktree agent does not start at the session's
+// commit (it starts at the remote default branch), so every worktree agent is
+// told to `git reset --hard` to an explicit target first. Agents that commit on
+// the feature branch (plan, merge, replan, close) run without isolation in the
+// session's checkout and each returns the new tip as `head`; the latest one is
+// the tip from then on.
+// ---------------------------------------------------------------------------
+
+const input = args ?? {}
+for (const key of ['feature', 'base', 'head', 'testCommand', 'pluginRoot']) {
+  if (typeof input[key] !== 'string' || input[key] === '') {
+    throw new Error(`build: args.${key} is required`)
+  }
+}
+const FEATURE = input.feature
+const MAX_ATTEMPTS = input.maxAttempts ?? 3
+const MAX_REVIEW_ROUNDS = input.maxReviewRounds ?? 3
+
+// The feature-branch tip; replaced by every `head` a committing agent returns.
+let tip = input.head
+
+// One {id, attempts} per chunk worked on, in the order work began; it is
+// returned on a block too, so the operator sees how far each chunk got.
+const chunkLog = []
+
+// --- Schemas ----------------------------------------------------------------
+
+const CHUNK = {
+  type: 'object',
+  properties: {
+    id: {type: 'string'},
+    title: {type: 'string'},
+    acs: {type: 'array', items: {type: 'string'}},
+    interface: {type: 'string'},
+    paths: {type: 'array', items: {type: 'string'}},
+    dependsOn: {type: 'array', items: {type: 'string'}},
+    done: {type: 'boolean'},
+  },
+  required: ['id', 'title', 'acs', 'interface', 'paths', 'dependsOn', 'done'],
+}
+const PLAN = {
+  type: 'object',
+  properties: {chunks: {type: 'array', items: CHUNK}, head: {type: 'string'}},
+  required: ['chunks', 'head'],
+}
+const WORK = {
+  type: 'object',
+  properties: {branch: {type: 'string'}, summary: {type: 'string'}},
+  required: ['branch', 'summary'],
+}
+const MERGE = {
+  type: 'object',
+  properties: {
+    integrityViolations: {type: 'array', items: {type: 'string'}},
+    testsPass: {type: 'boolean'},
+    failures: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {test: {type: 'string'}, message: {type: 'string'}},
+        required: ['test', 'message'],
+      },
+    },
+    head: {type: 'string'},
+  },
+  required: ['integrityViolations', 'testsPass', 'failures', 'head'],
+}
+const ARBITER = {
+  type: 'object',
+  properties: {
+    rulings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          test: {type: 'string'},
+          ruling: {type: 'string', enum: ['code', 'test', 'plan', 'spec']},
+          citation: {type: 'string'},
+          behaviour: {type: 'string'},
+        },
+        required: ['test', 'ruling', 'citation', 'behaviour'],
+      },
+    },
+  },
+  required: ['rulings'],
+}
+const REPLAN = {
+  type: 'object',
+  properties: {chunk: CHUNK, head: {type: 'string'}},
+  required: ['chunk', 'head'],
+}
+const CLOSE = {
+  type: 'object',
+  properties: {head: {type: 'string'}},
+  required: ['head'],
+}
+
+// --- Blocking ---------------------------------------------------------------
+
+// Thrown anywhere below to end the run; caught once, at the bottom of the
+// main flow, and turned into the `blocked` result. Nothing is dispatched after
+// it is thrown, because every dispatch below is awaited in sequence.
+class Blocked extends Error {
+  constructor(kind, where, detail) {
+    super(`${kind} at ${where}: ${detail}`)
+    this.kind = kind
+    this.where = where
+    this.detail = detail
+  }
+}
+
+/** Run one agent; a dead agent (null) or a throwing call blocks the run. */
+async function dispatch(label, prompt, opts) {
+  let result = null
+  let why = 'the agent returned no result'
+  try {
+    result = await agent(prompt, {label, ...opts})
+  } catch (err) {
+    // agent() throws for an unsatisfiable schema or an exhausted token target;
+    // either way the step did not happen, which is what agent-died means.
+    why = `the agent call failed: ${err && err.message ? err.message : err}`
+  }
+  if (result === null || result === undefined) throw new Blocked('agent-died', label, why)
+  return result
+}
+
+// --- Waves ------------------------------------------------------------------
+
+/**
+ * Group the chunks still to build into waves: every chunk in a wave depends
+ * only on chunks that are done or in earlier waves. An unknown dependency or a
+ * cycle blocks the run here, before any agent is dispatched.
+ */
+function waves(chunks) {
+  const known = new Set(chunks.map((c) => c.id))
+  const done = new Set(chunks.filter((c) => c.done).map((c) => c.id))
+  let pending = chunks.filter((c) => !c.done)
+  for (const c of pending) {
+    for (const dep of c.dependsOn ?? []) {
+      if (!known.has(dep)) {
+        throw new Blocked('integrity', c.id, `${c.id} depends on unknown chunk ${dep}`)
+      }
+    }
+  }
+  const result = []
+  while (pending.length > 0) {
+    const ready = pending.filter((c) => (c.dependsOn ?? []).every((d) => done.has(d)))
+    if (ready.length === 0) {
+      // Nothing can start: the remaining chunks wait on each other. Name only
+      // the chunks on a cycle, not those merely downstream of one.
+      const cycle = onCycle(pending)
+      throw new Blocked('integrity', cycle[0], `dependency cycle among ${cycle.join(', ')}`)
+    }
+    result.push(ready)
+    for (const c of ready) done.add(c.id)
+    pending = pending.filter((c) => !ready.includes(c))
+  }
+  return result
+}
+
+/** The ids, among `pending`, of chunks that can reach themselves through dependsOn. */
+function onCycle(pending) {
+  const byId = new Map(pending.map((c) => [c.id, c]))
+  const reaches = (from, target, seen) => {
+    for (const dep of byId.get(from)?.dependsOn ?? []) {
+      if (dep === target) return true
+      if (byId.has(dep) && !seen.has(dep)) {
+        seen.add(dep)
+        if (reaches(dep, target, seen)) return true
+      }
+    }
+    return false
+  }
+  return pending.map((c) => c.id).filter((id) => reaches(id, id, new Set()))
+}
+
+// --- The per-chunk loop -----------------------------------------------------
+
+/**
+ * Dispatch the implementer and test writer for every chunk in `group`
+ * concurrently, all from the current tip, and record that tip as each chunk's
+ * start. Both branches of a chunk therefore descend from its start.
+ */
+async function dispatchWork(group) {
+  for (const c of group) {
+    c.start = tip
+    c.implStart = tip
+    c.testsStart = tip
+  }
+  const jobs = group.flatMap((c) => [
+    {label: `impl:${c.id}`, prompt: implPrompt(c), agentType: 'sdd:implementer'},
+    {label: `tests:${c.id}`, prompt: testsPrompt(c), agentType: 'sdd:test-writer'},
+  ])
+  // `parallel` turns a throwing thunk into null, so a Blocked thrown inside a
+  // thunk would be lost: the thunks call agent() directly and the nulls are
+  // checked afterwards, in dispatch order, so the first dead label is reported.
+  const results = await parallel(
+    jobs.map((j) => () =>
+      agent(j.prompt, {label: j.label, phase: 'Build', schema: WORK, agentType: j.agentType, isolation: 'worktree'}),
+    ),
+  )
+  results.forEach((r, i) => {
+    if (r === null || r === undefined) {
+      throw new Blocked('agent-died', jobs[i].label, 'the agent returned no result')
+    }
+  })
+}
+
+/** Run `merge:<C>`, adopt the tip it returns, and block on any integrity finding. */
+async function merge(chunk) {
+  const label = `merge:${chunk.id}`
+  const result = await dispatch(label, mergePrompt(chunk), {phase: 'Build', schema: MERGE})
+  tip = result.head
+  if (result.integrityViolations.length > 0) {
+    throw new Blocked('integrity', label, result.integrityViolations.join('\n'))
+  }
+  return result
+}
+
+/**
+ * Land one chunk whose implementer and test writer have run: merge, repair
+ * until the tests pass or the attempts run out, then close. Returns nothing;
+ * any failure it cannot settle throws Blocked.
+ */
+async function land(chunk) {
+  const entry = {id: chunk.id, attempts: 0}
+  chunkLog.push(entry)
+  let result = await merge(chunk)
+  while (!result.testsPass) {
+    // `maxAttempts` counts repair rounds, so the check comes before a round
+    // starts: with a limit of 2, two arbiter rounds run and a third failing
+    // merge blocks.
+    if (entry.attempts >= MAX_ATTEMPTS) {
+      const open = result.failures.map((f) => `${f.test}: ${f.message}`).join('\n')
+      throw new Blocked('attempts', chunk.id, `tests still fail after ${entry.attempts} repair rounds:\n${open}`)
+    }
+    entry.attempts += 1
+    log(`${chunk.id}: tests fail, repair round ${entry.attempts} of ${MAX_ATTEMPTS}`)
+
+    const {rulings} = await dispatch(`arbiter:${chunk.id}`, arbiterPrompt(chunk, result.failures), {
+      phase: 'Build',
+      schema: ARBITER,
+    })
+
+    // A spec ruling outranks every other: the spec is the operator's artifact
+    // and an unattended run never picks an interpretation of it.
+    const spec = rulings.filter((r) => r.ruling === 'spec')
+    if (spec.length > 0) {
+      const detail = spec.map((r) => `${r.test}: ${r.citation}\nQuestion: ${r.behaviour}`).join('\n\n')
+      throw new Blocked('spec', `arbiter:${chunk.id}`, detail)
+    }
+
+    // A plan ruling outranks code and test rulings: a wrong interface makes
+    // both sides' work moot, so the chunk is amended and redone from scratch
+    // (this round counts as one attempt).
+    const plan = rulings.filter((r) => r.ruling === 'plan')
+    if (plan.length > 0) {
+      const amended = await dispatch(`replan:${chunk.id}`, replanPrompt(chunk, plan), {phase: 'Build', schema: REPLAN})
+      tip = amended.head
+      // Keep the id and the attempt count; the amended fields replace the old.
+      // Waves were fixed before the build began, so a changed dependsOn is not
+      // re-scheduled; the replan prompt forbids changing it.
+      Object.assign(chunk, amended.chunk, {id: chunk.id})
+      await dispatchWork([chunk])
+      result = await merge(chunk)
+      continue
+    }
+
+    const code = rulings.filter((r) => r.ruling === 'code')
+    const test = rulings.filter((r) => r.ruling === 'test')
+    if (code.length === 0 && test.length === 0) {
+      // Merging the same branches again would fail the same way; stop rather
+      // than spend the remaining rounds on nothing.
+      throw new Blocked('attempts', chunk.id, 'the arbiter ruled on none of the failing tests')
+    }
+
+    // Code and test repairs touch different branches from different bases, so
+    // they run concurrently. A code repair starts from the merged tip, so that
+    // tip is where the implementer branch's next integrity check begins (the
+    // tests already merged there are not the implementer's work). A test
+    // repair restarts the tests branch from itself, so its start is unchanged.
+    const jobs = []
+    if (code.length > 0) {
+      chunk.implStart = tip
+      jobs.push({label: `fix-code:${chunk.id}`, prompt: fixCodePrompt(chunk, code, result.failures), agentType: 'sdd:implementer'})
+    }
+    if (test.length > 0) {
+      jobs.push({label: `fix-test:${chunk.id}`, prompt: fixTestPrompt(chunk, test), agentType: 'sdd:test-writer'})
+    }
+    const fixed = await parallel(
+      jobs.map((j) => () =>
+        agent(j.prompt, {label: j.label, phase: 'Build', schema: WORK, agentType: j.agentType, isolation: 'worktree'}),
+      ),
+    )
+    fixed.forEach((r, i) => {
+      if (r === null || r === undefined) {
+        throw new Blocked('agent-died', jobs[i].label, 'the agent returned no result')
+      }
+    })
+    result = await merge(chunk)
+  }
+  const closed = await dispatch(`close:${chunk.id}`, closePrompt(chunk, []), {phase: 'Build', schema: CLOSE})
+  tip = closed.head
+}
+
+// --- Later phases (filled in by the next task) -------------------------------
+
+/** The sabotage check over the built chunks; returns ledger entries. */
+async function sabotage(built) {
+  phase('Sabotage')
+  return []
+}
+
+/** The cold review loop; returns its counts and findings. */
+async function review() {
+  phase('Review')
+  return {rounds: 0, confirmed: [], dropped: [], advisory: []}
+}
+
+// --- Main flow --------------------------------------------------------------
+
+const EMPTY_REVIEW = {rounds: 0, confirmed: [], dropped: [], advisory: []}
+
+try {
+  phase('Plan')
+  let chunks = input.chunks
+  if (chunks === null || chunks === undefined) {
+    const planned = await dispatch('plan', planPrompt(), {phase: 'Plan', schema: PLAN})
+    chunks = planned.chunks
+    tip = planned.head
+  }
+  // Copies, so the bookkeeping fields added below never touch the caller's args.
+  chunks = chunks.map((c) => ({...c, dependsOn: [...(c.dependsOn ?? [])]}))
+  const schedule = waves(chunks)
+
+  phase('Build')
+  const built = []
+  for (const group of schedule) {
+    log(`wave: ${group.map((c) => c.id).join(', ')}`)
+    await dispatchWork(group)
+    // Merges run one chunk at a time: each starts from wherever the previous
+    // one left the tip, so no two agents commit on the feature branch at once.
+    for (const chunk of group) {
+      await land(chunk)
+      built.push(chunk)
+    }
+  }
+
+  const ledger = await sabotage(built)
+  const reviewed = await review()
+  return {status: 'built', blocked: null, chunks: chunkLog, sabotage: ledger, review: reviewed}
+} catch (err) {
+  if (!(err instanceof Blocked)) throw err // a bug in this script: fail loudly
+  log(`blocked (${err.kind}) at ${err.where}`)
+  return {
+    status: 'blocked',
+    blocked: {kind: err.kind, where: err.where, detail: err.detail},
+    chunks: chunkLog,
+    sabotage: [],
+    review: EMPTY_REVIEW,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Prompts, one per agent label. Each names the exact commands the agent must
+// run. The agent files carry each role's standing rules; these prompts carry
+// only what is particular to this job.
+// ---------------------------------------------------------------------------
+
+function specPath() {
+  return `docs/sdd/${FEATURE}/spec.md`
+}
+
+function planPath() {
+  return `docs/sdd/${FEATURE}/plan.md`
+}
+
+function branchName(chunk, kind) {
+  return `sdd/${FEATURE}/${chunk.id}/${kind}`
+}
+
+/** The two commands every worktree agent runs first (design §12, decision 1). */
+function resetTo(target) {
+  return [
+    'Before anything else, run exactly these two commands in your worktree:',
+    '',
+    `    git reset --hard ${target}`,
+    '    git update-ref refs/worktree/sdd-start HEAD',
+    '',
+  ].join('\n')
+}
+
+/** The chunk as the plan states it. */
+function describeChunk(chunk) {
+  return [
+    `Chunk ${chunk.id} — ${chunk.title}`,
+    `  Acceptance criteria: ${chunk.acs.join(', ')}`,
+    `  Interface: ${chunk.interface}`,
+    `  Paths (advisory): ${chunk.paths.join(', ')}`,
+  ].join('\n')
+}
+
+/** Arbiter rulings as citation and behaviour only, never a trace or source. */
+function describeRulings(rulings) {
+  return rulings
+    .map((r, i) => `${i + 1}. Spec: ${r.citation}\n   Behaviour: ${r.behaviour}`)
+    .join('\n')
+}
+
+function planPrompt() {
+  return `You are planning the build of the sdd feature \`${FEATURE}\`. You work in the session's checkout, on the feature branch; do not switch branches, push, or edit ${specPath()}.
+
+Read the approved spec at ${specPath()} and the codebase, then write ${planPath()} in exactly this format:
+
+    ---
+    feature: ${FEATURE}
+    spec_sha256: <the output of: python3 "${input.pluginRoot}/tools/sddcheck.py" spec-hash ${FEATURE}>
+    base: ${input.base}
+    ---
+
+    - [ ] **C1** — <title>
+      AC: AC-${FEATURE}-1, AC-${FEATURE}-2
+      Interface: <the public signatures this chunk exposes>
+      Paths: <files this chunk is expected to touch>
+      Depends on: <chunk ids, or none>
+
+One \`- [ ] **C<n>**\` line per chunk, numbered from C1, each followed by its four indented lines.
+
+- Every acceptance criterion in the spec is covered by at least one chunk; each chunk names the criteria it covers.
+- \`Interface:\` fixes the public names and signatures the chunk exposes. An implementer and a test writer will work from it separately, neither seeing the other's work, so it must be exact enough for both.
+- \`Paths:\` is advisory. \`Depends on:\` names only earlier chunks whose interface this one uses; chunks with no dependency between them are built in parallel, so do not chain them needlessly.
+- If the project has no test runner that \`${input.testCommand}\` can run, the first chunk sets one up.
+
+Commit plan.md alone with the subject \`chore(${FEATURE}): plan\`. Leave the working tree clean.
+
+Return \`chunks\` in plan order, each as {id, title, acs, interface, paths, dependsOn, done: false}, and \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+}
+
+function implPrompt(chunk) {
+  return `${resetTo(chunk.start)}
+Implement this chunk of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}):
+
+${describeChunk(chunk)}
+
+Test command: \`${input.testCommand}\`. Commit your work with a subject starting \`feat(${FEATURE}):\`, then publish it with:
+
+    git branch -f ${branchName(chunk, 'impl')} HEAD
+
+Return \`branch\` (${branchName(chunk, 'impl')}) and \`summary\`: the commit sha, the files you changed, the test command's last lines and exit status, and anything in the spec or plan you found wrong or ambiguous.`
+}
+
+function testsPrompt(chunk) {
+  return `${resetTo(chunk.start)}
+Write the tests for this chunk of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}):
+
+${describeChunk(chunk)}
+
+Your tree holds everything before this chunk and none of its implementation. Commit with a subject starting \`test(${FEATURE}):\`, then publish with:
+
+    git branch -f ${branchName(chunk, 'tests')} HEAD
+
+Return \`branch\` (${branchName(chunk, 'tests')}) and \`summary\`: the commit sha, each test with the criterion it covers, criteria you could not test and why, and any existing test you changed.`
+}
+
+function mergePrompt(chunk) {
+  const check = (role, start, kind) =>
+    `    python3 "${input.pluginRoot}/tools/sddcheck.py" test-integrity --role ${role} --start ${start} --head ${branchName(chunk, kind)}`
+  return `You merge chunk ${chunk.id} of the sdd feature \`${FEATURE}\` onto the feature branch. You work in the session's checkout, on the feature branch, from the repository root; do not switch branches or push, and never edit a test file.
+
+1. Check both branches first, from the repository root:
+
+${check('implementer', chunk.implStart, 'impl')}
+${check('test-writer', chunk.testsStart, 'tests')}
+
+   Put every line either command prints in \`integrityViolations\`. If either exits non-zero without printing a finding (a usage or configuration error), put its error message there instead. If \`integrityViolations\` is not empty, stop here: merge nothing and report.
+
+2. Merge both branches, tests first:
+
+    git merge --no-ff -m "chore(${FEATURE}): merge ${chunk.id} tests" ${branchName(chunk, 'tests')}
+    git merge --no-ff -m "chore(${FEATURE}): merge ${chunk.id} implementation" ${branchName(chunk, 'impl')}
+
+   A branch already contained in HEAD reports "Already up to date"; that is fine. Never resolve a conflict by editing a test file: if a merge conflicts in a test path, run \`git merge --abort\` and report the conflict as a failure (test: the path, message: the conflict). A conflict only in other files may be resolved where both sides' intent is clear; otherwise abort and report it the same way.
+
+3. Run the whole test command from the repository root:
+
+    ${input.testCommand}
+
+   \`testsPass\` is true only if it exits 0. List each failing test in \`failures\` with its failure message.
+
+Leave the working tree clean. Return \`head\`: the output of \`git rev-parse HEAD\` when you finish.`
+}
+
+function arbiterPrompt(chunk, failures) {
+  const list = failures.map((f, i) => `${i + 1}. ${f.test}\n   ${f.message}`).join('\n')
+  return `You are the arbiter for chunk ${chunk.id} of the sdd feature \`${FEATURE}\`. Its tests and implementation were written separately from the same spec and plan, and after merging these tests fail:
+
+${list}
+
+${describeChunk(chunk)}
+
+Read the spec (${specPath()}), the plan (${planPath()}), the failing tests and the code in the session's checkout. Change nothing: no edits, no commits, no branch switches.
+
+For each failing test, give exactly one ruling:
+- \`code\`: the code departs from the spec. The implementer will fix the code.
+- \`test\`: the test departs from the spec. The test writer will fix the test, given only your citation and behaviour.
+- \`plan\`: the planned interface is wrong, so the spec cannot be met through it. The plan will be amended and the chunk redone.
+- \`spec\`: the spec is silent or ambiguous here. The run stops and the operator is asked; never pick an interpretation yourself.
+
+For \`code\` and \`test\`, \`citation\` is the spec text that decides the case, quoted, and \`behaviour\` states the input, the result the spec requires and the result actually produced, written so that someone who has not seen the implementation can act on it. Never put a stack trace or a source excerpt in either field.
+For \`plan\`, \`citation\` is the plan's line that is wrong and \`behaviour\` says what the interface must be instead and why.
+For \`spec\`, \`citation\` is the spec passage that is silent or ambiguous and \`behaviour\` is the question the operator must answer.`
+}
+
+function fixCodePrompt(chunk, rulings, failures) {
+  const names = new Set(rulings.map((r) => r.test))
+  const messages = failures
+    .filter((f) => names.has(f.test))
+    .map((f) => `- ${f.test}: ${f.message}`)
+    .join('\n')
+  return `${resetTo(tip)}
+Repair the implementation of chunk ${chunk.id} of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). Your tree is the feature branch with the chunk's code and tests merged. The arbiter ruled that the code departs from the spec here:
+
+${describeRulings(rulings)}
+
+The failing tests reported:
+${messages}
+
+Make the spec's behaviour hold in the code; never change a test. Test command: \`${input.testCommand}\`. Commit with a subject starting \`fix(${FEATURE}):\`, then publish with:
+
+    git branch -f ${branchName(chunk, 'impl')} HEAD
+
+Return \`branch\` (${branchName(chunk, 'impl')}) and \`summary\`: the commit sha, the files you changed, and the test command's last lines and exit status.`
+}
+
+function fixTestPrompt(chunk, rulings) {
+  return `${resetTo(branchName(chunk, 'tests'))}
+Repair the tests of chunk ${chunk.id} of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). Your tree is this chunk's tests branch, without its implementation. An arbiter found that a test departs from the spec:
+
+${describeRulings(rulings)}
+
+Make the tests pin the behaviour the spec requires for these inputs. Commit with a subject starting \`test(${FEATURE}):\`, then publish with:
+
+    git branch -f ${branchName(chunk, 'tests')} HEAD
+
+Return \`branch\` (${branchName(chunk, 'tests')}) and \`summary\`: the commit sha and each test you changed or added.`
+}
+
+function replanPrompt(chunk, rulings) {
+  return `The planned interface of chunk ${chunk.id} of the sdd feature \`${FEATURE}\` is wrong. You work in the session's checkout, on the feature branch; do not switch branches, push, or edit ${specPath()}. The arbiter ruled:
+
+${describeRulings(rulings)}
+
+${describeChunk(chunk)}
+
+Amend this chunk's entry in ${planPath()} so the spec can be met through its interface. Change only this chunk: keep its id, its acceptance criteria and its \`Depends on:\` line, and leave its checkbox unticked. Commit plan.md alone with the subject \`chore(${FEATURE}): amend plan for ${chunk.id}\`. Leave the working tree clean.
+
+Return \`chunk\`: the amended chunk as {id, title, acs, interface, paths, dependsOn, done: false}, and \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+}
+
+/**
+ * The close prompt. `entries` are this chunk's sabotage ledger entries; they
+ * are recorded in the same commit as the tick (empty until the sabotage check
+ * is added).
+ */
+function closePrompt(chunk, entries) {
+  const ledger =
+    entries.length === 0
+      ? ''
+      : `
+Add these entries to the \`entries\` array of docs/sdd/${FEATURE}/sabotage.json (create it as {"entries": []} if it does not exist), keeping the entries already there:
+
+${JSON.stringify(entries, null, 2)}
+`
+  return `Close chunk ${chunk.id} of the sdd feature \`${FEATURE}\`. You work in the session's checkout, on the feature branch; do not switch branches or push.
+
+In ${planPath()}, change the line \`- [ ] **${chunk.id}**\` to \`- [x] **${chunk.id}**\` and change nothing else in the file.
+${ledger}
+Commit with the subject \`chore(${FEATURE}): close ${chunk.id}\`. Then run \`git status --porcelain\`: it must print nothing, because the gate fails on uncommitted files; commit or remove anything you left behind.
+
+Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+}
