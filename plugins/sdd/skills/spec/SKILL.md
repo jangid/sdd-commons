@@ -22,7 +22,8 @@ stage.
 
 ## Before the first word of the spec
 
-Read `docs/.sdd-version`.
+Read `docs/.sdd-version`. The project must be the root of its git repository
+(`git rev-parse --show-prefix` prints nothing): the checker refuses otherwise.
 
 - **It says `5`.** The project is set up; check `.sdd/config.toml` exists and
   create it as below if it does not.

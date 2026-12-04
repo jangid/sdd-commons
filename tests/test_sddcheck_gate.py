@@ -143,6 +143,20 @@ class RunGateTests(GateBase):
             r.checks["integrity"], ["working tree has uncommitted changes: scratch.txt"]
         )
 
+    def test_agent_worktrees_do_not_dirty_the_tree(self):
+        # Workflow worktrees live under .claude/worktrees/ and may outlast the run.
+        self.passing()
+        wt = self.repo / ".claude/worktrees/agent-1"
+        wt.mkdir(parents=True)
+        (wt / "leftover.py").write_text("x = 1\n")
+        self.assertEqual(run_gate(self.repo, "f", self.base).status, "pass")
+        # Only that directory: anything else under .claude/ still counts.
+        (self.repo / ".claude/notes.txt").write_text("x\n")
+        self.assertEqual(
+            run_gate(self.repo, "f", self.base).checks["integrity"],
+            ["working tree has uncommitted changes: .claude/notes.txt"],
+        )
+
     def test_staged_rename_reports_both_paths(self):
         self.passing()
         git(self.repo, "mv", "tests/test_app.py", "moved.py")
@@ -178,7 +192,7 @@ class RunGateTests(GateBase):
         for args in (
             ["status"], ["spec-hash", "f"], ["ac-coverage", "f"], ["sabotage", "f"],
             ["test-integrity", "--role", "implementer", "--start", base, "--head", "HEAD"],
-            ["gate", "f", "--base", base],
+            ["gate", "f", "--base", base], ["unfinished", "f", "--base", base],
         ):
             r = run_cli("--root", proj, *args)
             self.assertEqual(r.returncode, 2, args)

@@ -12,6 +12,9 @@ Usage:
     sddcheck.py [--root DIR] gate FEATURE --base SHA
                                               run all four checks, write report.md, print a summary
                                               (exit 0 only when every check passes)
+    sddcheck.py [--root DIR] unfinished FEATURE --base SHA
+                                              print chunk work a dead run left after the last
+                                              plan/close commit, and the reset (exit 1 if any)
     sddcheck.py --help
 
 `--root` is the repository root (default: the current directory). Every subcommand
@@ -270,6 +273,67 @@ def feature_phase(root: Path, feature: str) -> str:
         return "built"
     # A report with no `status:` line reads as built (the run has not concluded).
     return _frontmatter(_read_text(report)).get("status") or "built"
+
+
+def classify_subject(feature: str, subject: str) -> str | None:
+    """`boundary`, `work` or None for a commit subject on the feature branch.
+
+    A boundary is a commit after which no chunk of the build is half-landed: the plan
+    (`chore(<f>): plan`), a chunk's close (`chore(<f>): close …`), a plan amendment
+    (`chore(<f>): amend plan …`) and the build skill's re-plan (`chore(<f>): re-plan`).
+    Work is what the build lands between boundaries: the merge agent's
+    `chore(<f>): merge …` commits and the agents' `feat(`, `fix(` and `test(` commits.
+    These are the subjects build.js and the build skill instruct; a test keeps the
+    two in step.
+    """
+    own = f"chore({feature}): "
+    if subject in (own + "plan", own + "re-plan") or subject.startswith(
+        (own + "close ", own + "amend plan")
+    ):
+        return "boundary"
+    if subject.startswith((own + "merge", "feat(", "fix(", "test(")):
+        return "work"
+    return None
+
+
+def find_unfinished(root: Path, feature: str, base: str) -> tuple[str, list[str]] | None:
+    """Work a dead run left on the feature branch: `(boundary, later commits)` or None.
+
+    A run that dies mid-chunk (the session ends, the script throws) leaves the chunk's
+    merges on the branch with the chunk unticked; a resumed run would then reset the
+    test writer to a tip that holds the implementation. So when plan.md has an unticked
+    chunk, the most recent boundary commit on the first-parent line of `base..HEAD` is
+    found, and if any commit after it (`boundary..HEAD`) is workflow work, the result
+    is that boundary and every commit after it, oldest first, each as `<sha> <subject>`.
+    No plan, a fully ticked plan, no boundary or no work after it: None.
+    """
+    plan = load_plan(root, feature)
+    if plan is None or all(ticked for _, ticked in plan.chunks):
+        return None
+    base_sha = _require_commit(root, base)
+
+    def log(*args: str) -> list[str]:
+        done = _git(root, "log", "--format=%H %s", *args)
+        if done.returncode != 0:
+            raise SddError(f"git log failed in {root}: {done.stderr.decode().strip()}")
+        return done.stdout.decode("utf-8", errors="replace").splitlines()
+
+    # First parent only: boundaries are committed on the feature branch itself, and a
+    # side branch's commits never carry one.
+    boundary = next(
+        (
+            line
+            for line in log("--first-parent", f"{base_sha}..HEAD")
+            if classify_subject(feature, line.partition(" ")[2]) == "boundary"
+        ),
+        None,
+    )
+    if boundary is None:
+        return None
+    later = log("--reverse", f"{boundary.split()[0]}..HEAD")
+    if not any(classify_subject(feature, line.partition(" ")[2]) == "work" for line in later):
+        return None
+    return boundary, later
 
 
 # ---------------------------------------------------------------------------
@@ -676,7 +740,8 @@ def _require_toplevel(root: Path) -> None:
 
 
 def _dirty_paths(root: Path, feature: str) -> list[str]:
-    """Paths with uncommitted changes (untracked included), minus the feature's report.
+    """Paths with uncommitted changes (untracked included), minus the feature's report
+    and anything under `.claude/worktrees/`.
 
     The report is exempt because the gate writes it and the build skill writes it
     just before running the gate. Parsed from `git status --porcelain -z`, whose paths
@@ -697,7 +762,9 @@ def _dirty_paths(root: Path, feature: str) -> list[str]:
         if "R" in status or "C" in status:  # the record carries the old path next
             entry.append(fields[i])
             i += 1
-        found.extend(p for p in entry if p != exempt)
+        # Workflow agents' worktrees live under .claude/worktrees/ inside the repository
+        # and may outlast the run; they are other checkouts, not changes to this one.
+        found.extend(p for p in entry if p != exempt and not p.startswith(".claude/worktrees/"))
     return found
 
 
@@ -895,6 +962,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     gate.add_argument("feature")
     gate.add_argument("--base", required=True, help="commit the feature branch left main at")
+    unfinished = sub.add_parser(
+        "unfinished", help="print a dead run's half-landed chunk work and the reset target"
+    )
+    unfinished.add_argument("feature")
+    unfinished.add_argument("--base", required=True, help="commit the feature branch left main at")
     return parser
 
 
@@ -930,6 +1002,16 @@ def main(argv: list[str] | None = None) -> int:
             for entry_id in open_ids:
                 print(entry_id)
             return 1 if open_ids else 0
+        elif args.command == "unfinished":
+            found = find_unfinished(args.root, args.feature, args.base)
+            if found is None:
+                return 0
+            boundary, later = found
+            print(f"boundary: {boundary}")
+            for line in later:
+                print(line)
+            print(f"reset with: git reset --hard {boundary.split()[0]}")
+            return 1
         elif args.command == "gate":
             try:
                 result = run_gate(args.root, args.feature, args.base)
