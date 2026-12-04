@@ -133,3 +133,26 @@ def commit(repo: Path, subject: str, files: dict[str, str | None]) -> str:
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", subject)
     return git(repo, "rev-parse", "HEAD")
+
+
+def write_ledger(repo: Path, feature: str, entries: list[tuple[str, str, str]]) -> Path:
+    """Write docs/sdd/<feature>/sabotage.json from `(id, outcome, reason)` triples."""
+    ledger = {
+        "entries": [
+            {
+                "id": entry_id,
+                "chunk": entry_id.split("-")[0],
+                "behaviour": f"behaviour of {entry_id}",
+                "outcome": outcome,
+                "reason": reason,
+            }
+            for entry_id, outcome, reason in entries
+        ]
+    }
+    return _write(repo, f"docs/sdd/{feature}/sabotage.json", json.dumps(ledger, indent=2))
+
+
+def set_test_command(repo: Path, command: str) -> str:
+    """Rewrite `.sdd/config.toml` with `test_command = command`, commit it, return the sha."""
+    config = {**DEFAULT_CONFIG, "test_command": command}
+    return commit(repo, "chore: set test command", {".sdd/config.toml": _toml(config)})

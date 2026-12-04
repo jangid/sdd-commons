@@ -7,6 +7,10 @@ Usage:
     sddcheck.py [--root DIR] ac-coverage FEATURE  print each criterion id no test names (exit 1 if any)
     sddcheck.py [--root DIR] test-integrity --role ROLE --start SHA --head REF
                                               print each path ROLE may not change (exit 1 if any)
+    sddcheck.py [--root DIR] sabotage FEATURE   print each open sabotage-ledger id (exit 1 if any)
+    sddcheck.py [--root DIR] gate FEATURE --base SHA
+                                              run all four checks, write report.md, print a summary
+                                              (exit 0 only when every check passes)
     sddcheck.py --help
 
 `--root` is the repository root (default: the current directory). Every subcommand
@@ -28,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -419,6 +424,130 @@ def check_history(
     return violations, allowed
 
 
+# Outcomes a sabotage entry may close with; the first three are settled, `survived` is not.
+_SETTLED_OUTCOMES = ("caught", "test-added", "equivalent")
+
+
+def check_sabotage(root: Path, feature: str) -> list[str]:
+    """Gate check 4: the sabotage ledger's open entries, in file order.
+
+    An entry is open when its outcome is `survived`, when it is `equivalent` with an
+    empty (or blank) `reason`, or when the outcome is none of the four known values
+    (an unrecognised outcome must not read as settled). A missing ledger yields the
+    single string `sabotage.json missing`. A ledger that is not valid JSON, has no
+    `entries` list or holds a non-object entry is a configuration error (SddError).
+    """
+    path = _feature_dir(root, feature) / "sabotage.json"
+    if not path.is_file():
+        return ["sabotage.json missing"]
+    try:
+        data = json.loads(_read_text(path))
+    except json.JSONDecodeError as exc:
+        raise SddError(f"invalid JSON in {path}: {exc}") from None
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise SddError(f"{path}: expected an object with an `entries` list of objects")
+    open_ids: list[str] = []
+    for entry in entries:
+        outcome = entry.get("outcome")
+        reason = str(entry.get("reason") or "").strip()
+        if outcome == "equivalent":
+            is_open = not reason  # an equivalent edit must say why it is equivalent
+        else:
+            is_open = outcome not in _SETTLED_OUTCOMES
+        if is_open:
+            open_ids.append(str(entry.get("id", "?")))
+    return open_ids
+
+
+@dataclass
+class GateResult:
+    """The outcome of `run_gate`: `checks` maps each check name to its findings."""
+
+    status: str  # "pass" only when every list in `checks` is empty, else "fail"
+    checks: dict[str, list[str]]  # tests, coverage, integrity, sabotage
+    allowed_test_changes: list[str]
+
+
+def run_gate(root: Path, feature: str, base: str) -> GateResult:
+    """Run all four gate checks (none short-circuits another) and combine them.
+
+    The tests check runs `test_command` through the shell at `root`, output captured;
+    a non-zero exit reports `exit <code>` (127 when the shell cannot find the command).
+    The integrity check is `check_history` over `base..HEAD`.
+    """
+    cfg = load_config(root)
+    spec = load_spec(root, feature)
+    try:
+        done = subprocess.run(cfg.test_command, shell=True, cwd=root, capture_output=True)
+    except OSError as exc:
+        raise SddError(f"cannot run the test command: {exc}") from None
+    integrity, allowed = check_history(root, cfg, spec, base, "HEAD")
+    checks = {
+        "tests": [f"exit {done.returncode}"] if done.returncode != 0 else [],
+        "coverage": check_ac_coverage(root, cfg, spec),
+        "integrity": integrity,
+        "sabotage": check_sabotage(root, feature),
+    }
+    status = "pass" if not any(checks.values()) else "fail"
+    return GateResult(status, checks, allowed)
+
+
+def _gate_section(result: GateResult) -> str:
+    """The `## Gate` section text: each check as `pass` or its findings, then allowed changes."""
+    lines = ["## Gate", ""]
+    for name, findings in result.checks.items():
+        if findings:
+            lines.append(f"- {name}:")
+            lines.extend(f"  - {f}" for f in findings)
+        else:
+            lines.append(f"- {name}: pass")
+    if result.allowed_test_changes:
+        lines.append("- allowed test changes:")
+        lines.extend(f"  - {c}" for c in result.allowed_test_changes)
+    else:
+        lines.append("- allowed test changes: none")
+    return "\n".join(lines) + "\n"
+
+
+def write_gate(root: Path, feature: str, result: GateResult) -> None:
+    """Record `result` in the feature's `report.md`: the `status:` line and `## Gate`.
+
+    Creates a minimal report when none exists. A report already `blocked` stays
+    `blocked` (a gate pass must not erase a recorded block) but still gets the section.
+    The section is replaced in place when present, else appended, so the call is
+    idempotent.
+    """
+    path = _feature_dir(root, feature) / "report.md"
+    text = _read_text(path) if path.is_file() else f"---\nfeature: {feature}\n---\n"
+    status = "blocked" if _frontmatter(text).get("status") == "blocked" else result.status
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        lines = ["---", f"feature: {feature}", "---", ""] + lines  # no frontmatter yet
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:  # unterminated frontmatter: close it right after the opening line
+        lines.insert(1, "---")
+        end = 1
+    for i in range(1, end):
+        if lines[i].partition(":")[0].strip() == "status":
+            lines[i] = f"status: {status}"
+            break
+    else:
+        lines.insert(end, f"status: {status}")
+    # Cut the old Gate section (up to the next `## ` heading), remembering where it sat.
+    start = next((i for i, ln in enumerate(lines) if ln.strip() == "## Gate"), None)
+    tail: list[str] = []
+    if start is not None:
+        stop = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+        tail = lines[stop:]
+        lines = lines[:start]
+    body = "\n".join(lines).rstrip("\n") + "\n\n" + _gate_section(result)
+    if tail:
+        body += "\n" + "\n".join(tail).rstrip("\n") + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -446,6 +575,13 @@ def _build_parser() -> argparse.ArgumentParser:
     integrity.add_argument("--role", required=True, help="implementer | test-writer")
     integrity.add_argument("--start", required=True, help="commit the branch started from")
     integrity.add_argument("--head", required=True, help="branch tip to check")
+    sabotage = sub.add_parser("sabotage", help="print each open sabotage-ledger id")
+    sabotage.add_argument("feature")
+    gate = sub.add_parser(
+        "gate", help="run all four checks, write report.md, exit 0 only on pass"
+    )
+    gate.add_argument("feature")
+    gate.add_argument("--base", required=True, help="commit the feature branch left main at")
     return parser
 
 
@@ -473,6 +609,18 @@ def main(argv: list[str] | None = None) -> int:
             for line in found:
                 print(line)
             return 1 if found else 0
+        elif args.command == "sabotage":
+            open_ids = check_sabotage(args.root, args.feature)
+            for entry_id in open_ids:
+                print(entry_id)
+            return 1 if open_ids else 0
+        elif args.command == "gate":
+            result = run_gate(args.root, args.feature, args.base)
+            write_gate(args.root, args.feature, result)
+            for name, findings in result.checks.items():
+                print(f"{name}: {'pass' if not findings else f'FAIL ({len(findings)})'}")
+            print(f"gate: {result.status}")
+            return 0 if result.status == "pass" else 1
     except SddError as exc:
         print(f"sddcheck: {exc}", file=sys.stderr)
         return 2
