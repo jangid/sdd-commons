@@ -322,6 +322,33 @@ class CollectionProbeTests(GateBase):
         self.assertEqual(len(shell_calls), 2)
         self.assertEqual(path.read_bytes(), before)
 
+    def test_a_gate_terminated_mid_probe_restores_the_file(self):
+        # A Bash timeout sends SIGTERM (a closed terminal SIGHUP). The test command
+        # sends it to the gate itself ($PPID of the shell), but only while the probe
+        # has the file overwritten, so check 1 passes first.
+        for sig in ("TERM", "HUP"):
+            with self.subTest(sig=sig):
+                self.setUp()
+                self.passing()
+                cmd = f"if grep -q 'collection probe' tests/test_f.py; then kill -{sig} $PPID; sleep 5; fi"
+                set_test_command(self.repo, cmd)
+                path = self.repo / "tests/test_f.py"
+                before = path.read_bytes()
+                r = run_cli("--root", self.repo, "gate", "f", "--base", self.base)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("interrupted", r.stderr)
+                # Printed before the first overwrite, for a SIGKILL nothing can catch.
+                self.assertIn("git checkout -- tests/test_f.py", r.stdout)
+
+    def test_the_probe_puts_the_previous_signal_handlers_back(self):
+        import signal
+        self.passing()
+        before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        run_gate(self.repo, "f", self.base)
+        self.assertEqual((signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)), before)
+
     def test_the_probe_runs_only_when_the_tests_pass_and_the_tree_is_clean(self):
         self.passing()
         set_test_command(self.repo, "false")

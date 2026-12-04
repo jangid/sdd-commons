@@ -38,6 +38,7 @@ import argparse
 import hashlib
 import json
 import re
+import signal
 import subprocess
 import sys
 import tomllib
@@ -281,8 +282,11 @@ def classify_subject(feature: str, subject: str) -> str | None:
     A boundary is a commit after which no chunk of the build is half-landed: the plan
     (`chore(<f>): plan`), a chunk's close (`chore(<f>): close …`), a plan amendment
     (`chore(<f>): amend plan …`) and the build skill's re-plan (`chore(<f>): re-plan`).
-    Work is what the build lands between boundaries: the merge agent's
-    `chore(<f>): merge …` commits and the agents' `feat(`, `fix(` and `test(` commits.
+    Work is what the build lands between boundaries, and every such landing is a
+    `--no-ff` merge by the merge agent, `chore(<f>): merge …`: the agents' own
+    `feat(`, `fix(` and `test(` commits are made in worktrees and arrive only through
+    those merges. On the first-parent line, any other subject is the operator's own
+    commit (or a merge of the default branch), never a dead run's work.
     These are the subjects build.js and the build skill instruct; a test keeps the
     two in step.
     """
@@ -291,21 +295,25 @@ def classify_subject(feature: str, subject: str) -> str | None:
         (own + "close ", own + "amend plan")
     ):
         return "boundary"
-    if subject.startswith((own + "merge", "feat(", "fix(", "test(")):
+    if subject.startswith(own + "merge"):
         return "work"
     return None
 
 
-def find_unfinished(root: Path, feature: str, base: str) -> tuple[str, list[str]] | None:
-    """Work a dead run left on the feature branch: `(boundary, later commits)` or None.
+def find_unfinished(
+    root: Path, feature: str, base: str
+) -> tuple[str, list[str], list[str]] | None:
+    """Work a dead run left on the feature branch: `(boundary, merges, others)` or None.
 
     A run that dies mid-chunk (the session ends, the script throws) leaves the chunk's
     merges on the branch with the chunk unticked; a resumed run would then reset the
     test writer to a tip that holds the implementation. So when plan.md has an unticked
     chunk, the most recent boundary commit on the first-parent line of `base..HEAD` is
-    found, and if any commit after it (`boundary..HEAD`) is workflow work, the result
-    is that boundary and every commit after it, oldest first, each as `<sha> <subject>`.
-    No plan, a fully ticked plan, no boundary or no work after it: None.
+    found, and the first-parent commits after it are split, oldest first, each as
+    `<sha> <subject>`: workflow merges (`classify_subject` work) and everything else
+    (the operator's own commits, which a reset to the boundary would also discard).
+    Only merges are a reason to refuse: no plan, a fully ticked plan, no boundary or
+    no merge after it gives None, however many operator commits follow it.
     """
     plan = load_plan(root, feature)
     if plan is None or all(ticked for _, ticked in plan.chunks):
@@ -330,10 +338,13 @@ def find_unfinished(root: Path, feature: str, base: str) -> tuple[str, list[str]
     )
     if boundary is None:
         return None
-    later = log("--reverse", f"{boundary.split()[0]}..HEAD")
-    if not any(classify_subject(feature, line.partition(" ")[2]) == "work" for line in later):
+    # First parent again: a merged side branch's commits (an agent's, or the default
+    # branch's) are not separate landings on the feature branch.
+    later = log("--first-parent", "--reverse", f"{boundary.split()[0]}..HEAD")
+    merges = [ln for ln in later if classify_subject(feature, ln.partition(" ")[2]) == "work"]
+    if not merges:
         return None
-    return boundary, later
+    return boundary, merges, [ln for ln in later if ln not in merges]
 
 
 # ---------------------------------------------------------------------------
@@ -410,7 +421,46 @@ def _criteria_by_test_file(root: Path, cfg: Config, spec: Spec) -> dict[str, set
 _UNLOADABLE = b")]}>'\"`(((<<sdd collection probe: this file must fail to load\n"
 
 
-def probe_collection(root: Path, cfg: Config, spec: Spec) -> tuple[list[str], list[str]]:
+class _Terminated(Exception):
+    """Raised from a SIGTERM/SIGHUP handler so the probe's `finally` can restore."""
+
+
+def _raise_terminated(signum: int, _frame: object) -> None:
+    raise _Terminated(signum)
+
+
+def _trap_termination() -> dict[int, object]:
+    """Turn SIGTERM and SIGHUP into `_Terminated`; return the handlers replaced.
+
+    By default those signals end the process at once, skipping `finally`, and a Bash
+    timeout sends SIGTERM. Where `signal.signal` is unavailable (no such signal on the
+    platform, or not the main thread) nothing is installed: the probe still runs, and
+    the announced `git checkout` is the recovery.
+    """
+    previous: dict[int, object] = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        try:
+            previous[signum] = signal.signal(signum, _raise_terminated)
+        except (ValueError, OSError):
+            continue  # not the main thread, or not settable here
+    return previous
+
+
+def _restore_handlers(previous: dict[int, object]) -> None:
+    """Put back the handlers `_trap_termination` replaced."""
+    for signum, handler in previous.items():
+        try:
+            signal.signal(signum, handler)
+        except (ValueError, OSError, TypeError):
+            pass  # an un-reinstallable handler (set from C) stays ours: still restores
+
+
+def probe_collection(
+    root: Path, cfg: Config, spec: Spec, announce=None
+) -> tuple[list[str], list[str]]:
     """The collection probe of gate check 2: `(findings, probed paths)`.
 
     Check 2 counts a criterion as covered when a test file names it, but a file the
@@ -423,31 +473,55 @@ def probe_collection(root: Path, cfg: Config, spec: Spec) -> tuple[list[str], li
     `finally`, and the restore is verified by hash (SddError if it did not hold).
     The caller runs this only on a clean tree whose test command passes, so a
     non-zero exit can only come from the corrupted file.
+    For the probe's duration SIGTERM and SIGHUP raise instead of killing the process,
+    so the restore still runs (then SddError, "interrupted"); the previous handlers
+    are put back afterwards. SIGKILL cannot be caught, so before the first overwrite
+    `announce` (when given) receives one line naming the files and the
+    `git checkout` that recovers them.
     """
     by_file = _criteria_by_test_file(root, cfg, spec)
+    if by_file and announce is not None:
+        paths = " ".join(by_file)
+        announce(
+            f"collection probe: overwriting in turn {paths}; "
+            f"if this gate is killed, recover them with: git checkout -- {paths}"
+        )
     findings: list[str] = []
     run_ids: set[str] = set()
     unrun_ids: set[str] = set()
-    for rel, ids in by_file.items():
-        path = root / rel
-        original = path.read_bytes()
-        digest = hashlib.sha256(original).hexdigest()
-        try:
-            path.write_bytes(_UNLOADABLE)
-            done = subprocess.run(cfg.test_command, shell=True, cwd=root, capture_output=True)
-        except OSError as exc:
-            raise SddError(f"cannot run the test command while probing {rel}: {exc}") from None
-        finally:
-            # Restore whatever happened above, and prove it: the gate must never leave a
-            # test file changed.
-            path.write_bytes(original)
-            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                raise SddError(f"could not restore {rel} after the collection probe")
-        if done.returncode == 0:
-            findings.append(f"{rel} names criteria but the test command does not run it")
-            unrun_ids |= ids
-        else:
-            run_ids |= ids
+    previous = _trap_termination()
+    try:
+        for rel, ids in by_file.items():
+            path = root / rel
+            original = path.read_bytes()
+            digest = hashlib.sha256(original).hexdigest()
+            try:
+                path.write_bytes(_UNLOADABLE)
+                # subprocess.run kills the child when an exception (ours) interrupts it.
+                done = subprocess.run(
+                    cfg.test_command, shell=True, cwd=root, capture_output=True
+                )
+            except OSError as exc:
+                raise SddError(
+                    f"cannot run the test command while probing {rel}: {exc}"
+                ) from None
+            finally:
+                # Restore whatever happened above, and prove it: the gate must never
+                # leave a test file changed.
+                path.write_bytes(original)
+                if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                    raise SddError(f"could not restore {rel} after the collection probe")
+            if done.returncode == 0:
+                findings.append(f"{rel} names criteria but the test command does not run it")
+                unrun_ids |= ids
+            else:
+                run_ids |= ids
+    except _Terminated as exc:
+        # Caught here, not per file, so a signal between two files is handled too;
+        # the inner `finally` has already restored the file being probed.
+        raise SddError(f"interrupted by signal {exc.args[0]}; test files restored") from None
+    finally:
+        _restore_handlers(previous)
     findings += [ac for ac in spec.ac_ids if ac in unrun_ids and ac not in run_ids]
     return findings, list(by_file)
 
@@ -789,7 +863,7 @@ def _approved_state(root: Path, feature: str, spec: Spec) -> list[str]:
     return found
 
 
-def run_gate(root: Path, feature: str, base: str) -> GateResult:
+def run_gate(root: Path, feature: str, base: str, announce=None) -> GateResult:
     """Run all four gate checks (none short-circuits another) and combine them.
 
     The tests check runs `test_command` through the shell at `root`, output captured;
@@ -823,7 +897,7 @@ def run_gate(root: Path, feature: str, base: str) -> GateResult:
     }
     probed = None
     if not checks["tests"] and not checks["integrity"]:
-        findings, probed = probe_collection(root, cfg, spec)
+        findings, probed = probe_collection(root, cfg, spec, announce)
         checks["coverage"] += [f for f in findings if f not in checks["coverage"]]
     status = "pass" if not any(checks.values()) else "fail"
     head = _require_commit(root, "HEAD")
@@ -1006,15 +1080,25 @@ def main(argv: list[str] | None = None) -> int:
             found = find_unfinished(args.root, args.feature, args.base)
             if found is None:
                 return 0
-            boundary, later = found
+            boundary, merges, others = found
             print(f"boundary: {boundary}")
-            for line in later:
+            for line in merges:
                 print(line)
+            if others:
+                print(
+                    "your own commits after the boundary (the reset would discard them "
+                    "too; cherry-pick them after it):"
+                )
+                for line in others:
+                    print(line)
             print(f"reset with: git reset --hard {boundary.split()[0]}")
             return 1
         elif args.command == "gate":
             try:
-                result = run_gate(args.root, args.feature, args.base)
+                # Flushed at once: the line must be out before a SIGKILL can land.
+                result = run_gate(
+                    args.root, args.feature, args.base, lambda line: print(line, flush=True)
+                )
             except SddError as exc:
                 # Never leave an earlier `status: pass` standing after a failed run.
                 try:

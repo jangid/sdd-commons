@@ -30,9 +30,12 @@ class ClassifyTests(unittest.TestCase):
             "chore(f): re-plan": "boundary",
             "chore(f): merge C1 tests": "work",
             "chore(f): merge C1 implementation": "work",
-            "feat(f):": "work",
-            "fix(f):": "work",
-            "test(f):": "work",
+            # Agents commit these in their own worktrees; they reach the feature
+            # branch only through a `chore(f): merge` commit, so on the first-parent
+            # line a commit with one of these subjects is the operator's own.
+            "feat(f):": None,
+            "fix(f):": None,
+            "test(f):": None,
             # Made only in a finding runner's throwaway worktree: never on the branch.
             "chore(f): try C1 test": None,
             # The report commit, after the gate: not chunk work.
@@ -42,9 +45,9 @@ class ClassifyTests(unittest.TestCase):
         for subject, kind in expected.items():
             self.assertEqual(classify_subject("f", subject), kind, subject)
 
-    def test_another_features_bookkeeping_is_not_a_boundary(self):
+    def test_another_features_bookkeeping_is_neither(self):
         self.assertIsNone(classify_subject("f", "chore(g): close C1"))
-        self.assertEqual(classify_subject("f", "feat(g): x"), "work")
+        self.assertIsNone(classify_subject("f", "chore(g): merge C1 tests"))
 
 
 class UnfinishedTests(unittest.TestCase):
@@ -66,7 +69,8 @@ class UnfinishedTests(unittest.TestCase):
         """Land a chunk's tests and implementation as the merge agent does."""
         for kind, subject in (("tests", "test(f): t"), ("impl", "feat(f): x")):
             git(self.repo, "checkout", "-q", "-b", f"{chunk}-{kind}")
-            commit(self.repo, subject, {f"{'tests' if kind == 'tests' else 'src'}/{chunk}_{kind}.py": "x\n"})
+            folder = "tests" if kind == "tests" else "src"
+            commit(self.repo, subject, {f"{folder}/{chunk}_{kind}.py": "x\n"})
             git(self.repo, "checkout", "-q", "main")
             git(self.repo, "merge", "-q", "--no-ff", "-m", f"chore(f): merge {chunk} {kind}", f"{chunk}-{kind}")
 
@@ -76,49 +80,81 @@ class UnfinishedTests(unittest.TestCase):
         self.tick(1)
         self.assertIsNone(find_unfinished(self.repo, "f", self.base))
 
-    def test_merges_after_the_plan_commit_are_unfinished(self):
+    def test_a_dead_runs_merges_after_the_boundary_are_unfinished(self):
         self.merge_chunk("C1")
-        boundary, later = find_unfinished(self.repo, "f", self.base)
+        boundary, merges, operator = find_unfinished(self.repo, "f", self.base)
         self.assertEqual(boundary, f"{self.plan} chore(f): plan")
-        subjects = [line.split(" ", 1)[1] for line in later]
-        self.assertEqual(sorted(subjects), sorted([
-            "test(f): t", "chore(f): merge C1 tests", "feat(f): x", "chore(f): merge C1 impl",
-        ]))
+        # First parent only: the agents' own commits come in through the merges.
+        self.assertEqual(
+            [line.split(" ", 1)[1] for line in merges],
+            ["chore(f): merge C1 tests", "chore(f): merge C1 impl"],
+        )
+        self.assertEqual(operator, [])
+
+    def test_the_operators_own_commit_after_a_close_is_never_a_refusal(self):
+        # The survivor route: the operator commits a catching test after C1 closed,
+        # with C2 still unticked. A re-run must not be refused, nor told to reset.
+        self.merge_chunk("C1")
+        self.tick(1)
+        commit(self.repo, "test(f): catch C1-2", {"tests/test_catch.py": "x\n"})
+        commit(self.repo, "fix(f): by hand", {"src/hand.py": "x\n"})
+        self.assertIsNone(find_unfinished(self.repo, "f", self.base))
+
+    def test_operator_commits_beside_a_dead_run_are_listed_apart(self):
+        self.merge_chunk("C1")
+        close = self.tick(1)
+        mine = commit(self.repo, "test(f): catch C1-2", {"tests/test_catch.py": "x\n"})
+        self.merge_chunk("C2")
+        boundary, merges, operator = find_unfinished(self.repo, "f", self.base)
+        self.assertEqual(boundary, f"{close} chore(f): close C1")
+        self.assertEqual(len(merges), 2)
+        self.assertEqual(operator, [f"{mine} test(f): catch C1-2"])
+
+    def test_a_merge_of_the_default_branch_is_not_a_refusal(self):
+        self.merge_chunk("C1")
+        self.tick(1)
+        git(self.repo, "checkout", "-q", "-b", "upstream", self.base)
+        commit(self.repo, "feat(other): elsewhere", {"src/other.py": "x\n"})
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "merge", "-q", "--no-ff", "-m", "Merge branch 'upstream'", "upstream")
+        self.assertIsNone(find_unfinished(self.repo, "f", self.base))
 
     def test_the_most_recent_boundary_is_used(self):
         self.merge_chunk("C1")
         close = self.tick(1)
         self.merge_chunk("C2")
-        boundary, _ = find_unfinished(self.repo, "f", self.base)
-        self.assertEqual(boundary, f"{close} chore(f): close C1")
+        self.assertEqual(find_unfinished(self.repo, "f", self.base)[0], f"{close} chore(f): close C1")
         amended = commit(self.repo, "chore(f): amend plan for C2", {"docs/sdd/f/notes.md": "x\n"})
         self.assertIsNone(find_unfinished(self.repo, "f", self.base))
-        commit(self.repo, "fix(f): y", {"src/y.py": "y\n"})
-        self.assertEqual(find_unfinished(self.repo, "f", self.base)[0], f"{amended} chore(f): amend plan for C2")
+        self.merge_chunk("C2b")
+        self.assertEqual(
+            find_unfinished(self.repo, "f", self.base)[0], f"{amended} chore(f): amend plan for C2"
+        )
 
     def test_a_fully_ticked_plan_or_no_plan_is_never_unfinished(self):
         self.merge_chunk("C1")
         self.tick(1)
         self.merge_chunk("C2")
         self.tick(2)
-        commit(self.repo, "fix(f): review fix", {"src/z.py": "z\n"})
+        self.merge_chunk("R1-1")  # a review finding's suite merge
         self.assertIsNone(find_unfinished(self.repo, "f", self.base))
         commit(self.repo, "chore: drop plan", {"docs/sdd/f/plan.md": None})
-        self.assertIsNone(find_unfinished(self.repo, "f", self.base))
-
-    def test_commits_that_are_not_workflow_work_do_not_count(self):
-        commit(self.repo, "chore(f): gate", {"docs/sdd/f/report.md": "x\n"})
         self.assertIsNone(find_unfinished(self.repo, "f", self.base))
 
     def test_cli(self):
         r = run_cli("--root", self.repo, "unfinished", "f", "--base", self.base)
         self.assertEqual((r.returncode, r.stdout), (0, ""))
         self.merge_chunk("C1")
+        mine = commit(self.repo, "docs(f): note", {"notes.md": "x\n"})
         r = run_cli("--root", self.repo, "unfinished", "f", "--base", self.base)
         self.assertEqual(r.returncode, 1)
         lines = r.stdout.splitlines()
         self.assertEqual(lines[0], f"boundary: {self.plan} chore(f): plan")
-        self.assertEqual(len(lines), 6)
+        self.assertTrue(lines[1].endswith("chore(f): merge C1 tests"))
+        self.assertTrue(lines[2].endswith("chore(f): merge C1 impl"))
+        self.assertIn("discard", lines[3])
+        self.assertIn("cherry-pick", lines[3])
+        self.assertEqual(lines[4], f"{mine} docs(f): note")
         self.assertEqual(lines[-1], f"reset with: git reset --hard {self.plan}")
         r = run_cli("--root", self.repo, "unfinished", "f", "--base", "nope")
         self.assertEqual(r.returncode, 2)

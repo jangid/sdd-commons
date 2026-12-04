@@ -35,7 +35,8 @@ refusals come first and change nothing tracked; refuse unless each holds:
 6. **No dead run left work behind.** With a `plan.md`, run
    `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" unfinished <feature> --base <its base:>`.
    Exit 1: a run died mid-chunk, leaving its merges on the branch. Show the
-   output and its `git reset --hard <boundary>` for the operator to run, never you.
+   output and its `git reset --hard <boundary>` for the operator to run (never
+   you), and any commits of their own it lists, to cherry-pick afterwards.
 
 Only then, on `plan-stale` (or `blocked` with a `spec_sha256` other than
 `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" spec-hash <feature>`): the
@@ -65,11 +66,10 @@ Workflow {name: "sdd:build", args: {
 
 `chunks` is `null` with no `plan.md` (the workflow plans first); otherwise
 every plan chunk as `{id, title, acs, interface, paths, dependsOn, done}`, the
-three lists split on commas (`none` is empty), `done` true when ticked. Add
-`maxAttempts` (repair rounds per chunk, survivor or finding) or
-`maxReviewRounds` only when the operator asks for a different limit. If the
-named launch is refused, Read `${CLAUDE_PLUGIN_ROOT}/workflows/build.js` and
-pass its text as the inline `script` with the same `args`.
+three lists split on commas (`none` is empty), `done` true when ticked. Pass
+`maxAttempts` or `maxReviewRounds` only if the operator asks. If the named
+launch is refused, Read `${CLAUDE_PLUGIN_ROOT}/workflows/build.js` and pass its
+text as the inline `script` with the same `args`.
 
 ## After it returns
 
@@ -91,13 +91,14 @@ If the run threw instead of returning a result, relay the error and stop.
    - `## Review` (the rounds, then every confirmed, dropped and unverified
      claim), `## Changed existing tests` (a line saying the gate lists them),
      `## Equivalent sabotage edits`, `## Dropped and advisory findings`;
-   - `## Known limits`: code landed by the review got no second sabotage pass;
-     after a re-plan, also that the earlier sabotage ledger was discarded;
+   - `## Known limits`: review-landed code got no second sabotage pass; after a re-plan, the earlier ledger was discarded;
    - `## Gate`, last, holding only a placeholder line.
 2. **Run the gate**:
-   `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" gate <feature> --base <base>`.
-   It rewrites `status:` (`pass` only if all four checks pass, never over
-   `blocked`), `base:`, `head:` and `## Gate`.
+   `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" gate <feature> --base <base>`,
+   with a ten-minute Bash timeout: it runs the test command once per test file
+   naming a criterion, overwriting each in turn, and a killed gate can leave one
+   overwritten (the `git checkout` it prints first recovers it). It rewrites
+   `status:` (`pass` only on all four checks, never over `blocked`) and `## Gate`.
 3. **Commit** `docs/sdd/<feature>/report.md`, staged by name, as
    `chore(<feature>): gate`. Relay the gate's output, the summary, and on
    `blocked` the `## Blocked` section.
@@ -112,9 +113,8 @@ test or the code on the operator's behalf.
 
 ## When it passes
 
-Gate two is the operator's from the first outward step: this skill never
-pushes and never opens a pull request. Tell them the branch and where
-`report.md` is; you may show `gh pr create --base <default branch>` with the
-summary as its body, for them to run. A regression test for a bug found in
-this feature after merge carries `escaped: <feature>` in its name, docstring or
-comment; their count per feature is how the harness is judged.
+Gate two is the operator's: this skill never pushes and never opens a pull
+request. Tell them the branch and where `report.md` is; you may show
+`gh pr create --base <default branch>` with the summary as body, for them to
+run. A regression test for a bug found here after merge carries `escaped:
+<feature>` in its name, docstring or comment; their count is the harness's measure.
