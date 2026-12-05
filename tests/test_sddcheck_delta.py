@@ -83,7 +83,7 @@ class DeltaTests(unittest.TestCase):
         note.write_text(note.read_text() + "\n## Notes\n\nOne more line for the build.\n")
         self.assertNotEqual(contract_hash(self.repo, "c"), before)
 
-    def test_hash_is_sha256_of_delta_json_and_body(self):
+    def test_hash_is_sha256_of_delta_json_base_sha_and_body(self):
         import hashlib
 
         from sddcheck import load_change
@@ -91,9 +91,22 @@ class DeltaTests(unittest.TestCase):
         write_area(self.repo, "p", {1: "a", 2: "b", 3: "c"})
         body = load_change(self.repo, "c").body
         expected = hashlib.sha256(
-            (delta_json(compute_delta(self.repo, self.base)) + "\n" + body).encode()
+            (delta_json(compute_delta(self.repo, self.base)) + "\n" + self.base + "\n" + body)
+            .encode()
         ).hexdigest()
         self.assertEqual(contract_hash(self.repo, "c"), expected)
+
+    def test_the_base_is_part_of_the_hash(self):
+        # The base sits in the frontmatter the hash otherwise leaves out; moving it
+        # would narrow every check without disturbing the approval.
+        note = self.repo / "docs/sdd/changes/c/change.md"
+        before = contract_hash(self.repo, "c")
+        later = commit(self.repo, "chore: unrelated", {"x.txt": "x\n"})
+        note.write_text(note.read_text().replace(f"base: {self.base}", f"base: {later}"))
+        self.assertNotEqual(contract_hash(self.repo, "c"), before)
+        # Spelt as a short sha it resolves to the same commit: the same hash.
+        note.write_text(note.read_text().replace(f"base: {later}", f"base: {self.base[:12]}"))
+        self.assertEqual(contract_hash(self.repo, "c"), before)
 
     def test_new_id_below_base_next_is_refused(self):
         # Base next is 3; the head takes AC-p-2 away and later mints it again for new

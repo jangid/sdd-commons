@@ -63,7 +63,8 @@ class UnfinishedTests(unittest.TestCase):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         self.repo = make_repo(Path(t.name) / "r")
-        self.base = git(self.repo, "rev-parse", "HEAD")
+        # One commit before the base, so the base has an ancestor to widen the range to.
+        self.base = commit(self.repo, "chore: start", {"start.txt": "x\n"})
         write_area(self.repo, "p", {1: "one", 2: "two"})
         write_change(self.repo, "c", base=self.base)
         approve(self.repo, "c")
@@ -183,6 +184,20 @@ class UnfinishedTests(unittest.TestCase):
             self.assertEqual(lines[-1], f"reset with: git reset --hard {self.plan}")
         r = run_cli("--root", self.repo, "unfinished", "c", "--base", "nope")
         self.assertEqual(r.returncode, 2)
+
+    def test_a_later_base_is_refused_and_an_earlier_one_accepted(self):
+        self.merge_chunk("C1")
+        # From after the plan commit, the boundary would be out of sight.
+        r = run_cli("--root", self.repo, "unfinished", "c", "--base", self.plan)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(self.base, r.stderr)
+        self.assertEqual(r.stdout, "")
+        # The base itself by another name, and its ancestor (a wider range), are accepted.
+        git(self.repo, "branch", "start", self.base)
+        for base in ("start", f"{self.base}^"):
+            r = run_cli("--root", self.repo, "unfinished", "c", "--base", base)
+            self.assertEqual(r.returncode, 1, base + r.stderr)
+            self.assertIn(f"reset with: git reset --hard {self.plan}", r.stdout)
 
 
 if __name__ == "__main__":

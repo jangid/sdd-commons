@@ -10,10 +10,12 @@ Usage:
     sddcheck.py [--root DIR] delta CHANGE
         print the change's delta (its note's `base:` to the working tree) as JSON
     sddcheck.py [--root DIR] contract-hash CHANGE
-        print the sha256 of the change's contract (the delta and the note's body)
+        print the sha256 of the change's contract (the delta, the base's full sha and
+        the note's body)
     sddcheck.py [--root DIR] amendment CHANGE
-        print JSON {"additive", "added", "left_open_added"}: whether the contract
-        grew only by added criteria or left-open lines since plan.md was committed
+        print JSON {"additive", "added", "left_open_added"}: whether the contract at
+        HEAD grew only by added criteria or left-open lines since the commit that
+        wrote the plan's contract_sha256
     sddcheck.py [--root DIR] coverage
         print each criterion no test names and each test token the spec lacks
         (exit 1 if any)
@@ -24,10 +26,12 @@ Usage:
         print each open sabotage-ledger entry (exit 1 if any)
     sddcheck.py [--root DIR] gate CHANGE [--base SHA]
         run all four checks, write report.md, print a summary (exit 0 only when the
-        report reads `pass`); the base defaults to the note's `base:`
+        report reads `pass`; any error marks an existing report `fail`)
     sddcheck.py [--root DIR] unfinished CHANGE [--base SHA]
         print chunk work a dead run left after the last boundary commit (plan, close,
         amend plan, re-plan), and the reset (exit 1 if any)
+    For `gate` and `unfinished` the base defaults to the note's `base:`; a `--base`
+    must be that commit or an ancestor of it (a later one would narrow the checks).
     sddcheck.py [--root DIR] verify-all
         coverage plus the collection probe over every test file naming a criterion,
         for a scheduled or CI run (exit 1 on any finding); the gate does not run it
@@ -517,25 +521,28 @@ def delta_json(delta: Delta) -> str:
 
 
 def contract_hash(root: Path, change: str) -> str:
-    """The sha256 of the change's contract: its delta's JSON, a newline, the note's body.
+    """The sha256 of the change's contract (design §7.3).
 
-    The delta runs from the note's `base:` to the working tree (`compute_delta`). The
-    note's frontmatter is left out, so writing `status`, `approved_by` and the hash
-    itself at approval does not change the hash; any other edit to the note, to a
-    criterion or to a left-open line does.
+    The hashed text is the delta's JSON, a newline, the full sha the note's `base:`
+    resolves to, a newline, then the note's body. The delta runs from that base to the
+    working tree (`compute_delta`). The base is in the hash because every check
+    measures from it: moving it after approval would narrow what the gate inspects.
+    Spelling the same commit differently (a short sha) changes nothing. The rest of
+    the frontmatter is left out, so writing `status`, `approved_by` and the hash itself
+    at approval does not change the hash; any other edit to the note, to a criterion
+    or to a left-open line does. SddError when `base:` is missing or unknown.
     """
     note = load_change(root, change)
-    if not note.base:
-        raise SddError(f"change {change!r} has no `base:` in its note")
-    return _hash_contract(compute_delta(root, note.base), note)
+    base_sha = _require_base(root, note)
+    return _hash_contract(compute_delta(root, base_sha), note, base_sha)
 
 
-def _hash_contract(delta: Delta, note: Change) -> str:
-    """The contract hash of an already computed `delta` and `note` (see `contract_hash`).
+def _hash_contract(delta: Delta, note: Change, base_sha: str) -> str:
+    """The contract hash of an already computed `delta`, `note` and resolved base sha.
 
     The gate computes the delta once and hashes it here rather than recomputing it.
     """
-    canonical = delta_json(delta) + "\n" + note.body
+    canonical = delta_json(delta) + "\n" + base_sha + "\n" + note.body
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -711,14 +718,19 @@ def run_position(root: Path, run: str) -> str | None:
 def amendment(root: Path, change: str) -> dict:
     """Whether the change's contract has grown only additively since its plan was written.
 
-    The planned delta is the delta from the note's `base:` to the commit that last
-    added `plan.md` (`git log --diff-filter=A`); the current one runs to `HEAD`.
-    `additive` is true when every part of the planned delta stands unchanged at HEAD
+    Everything is read from commits, not the working tree: the plan and the current
+    contract at `HEAD`. The planned delta is the delta from the note's `base:` to the
+    commit that wrote the `contract_sha256` plan.md holds at HEAD: the oldest of the
+    newest run of first-parent commits touching plan.md that hold that hash (the
+    `plan` commit, the latest `amend plan`, or a re-plan that rewrote the file in
+    place; a re-plan that removes the file starts afresh at the next `plan` commit).
+    Ticking chunks leaves the hash alone, so a `close` commit is never that commit.
+    The current delta runs from the base to HEAD. `additive` is true when every part of the planned delta stands unchanged at HEAD
     (each planned addition with the same text, the same modifications with the same
     texts, the same removals, every planned left-open addition and exactly the planned
     left-open removals, so no left-open line was removed since) and the note's
-    `## Defects` and `## Other tests that change` are what they were at the plan
-    commit: a new defect or licence needs planning that appended chunks for added
+    `## Defects` and `## Other tests that change` name the same things as at the plan
+    commit (compared as sets: reordering is no change): a new defect or licence needs planning that appended chunks for added
     criteria would not give. `added` lists the ids HEAD adds beyond the plan and
     `left_open_added` the `[area, line]` pairs it opens beyond the plan; both are
     reported whether or not the amendment is additive. SddError when the change has no
@@ -727,13 +739,31 @@ def amendment(root: Path, change: str) -> dict:
     note = load_change(root, change)
     base_sha = _require_base(root, note)
     rel = f"{CHANGES_DIR}/{change}/plan.md"
-    done = _git(root, "log", "--diff-filter=A", "--format=%H", "HEAD", "--", rel)
+
+    def plan_hash_at(ref: str) -> str | None:
+        """The plan's `contract_sha256` at commit `ref`; None where it has no plan.md."""
+        shown = _git(root, "show", f"{ref}:{rel}")
+        if shown.returncode != 0:
+            return None
+        text = shown.stdout.decode("utf-8", errors="replace")
+        return _frontmatter(text).get("contract_sha256", "")
+
+    in_force = plan_hash_at("HEAD")
+    if in_force is None:
+        raise SddError(f"change {change!r} has no committed plan.md")
+    done = _git(root, "log", "--first-parent", "--format=%H", "HEAD", "--", rel)
     if done.returncode != 0:
         raise SddError(f"git log failed in {root}: {done.stderr.decode().strip()}")
-    commits = done.stdout.decode().split()
-    if not commits:
-        raise SddError(f"change {change!r} has no committed plan.md")
-    planned_at = commits[0]  # newest first: a re-plan that re-added the plan wins
+    # Newest first: walk back while the plan still holds the hash in force; the last
+    # such commit is the one that wrote it. A different hash, or no plan (a re-plan's
+    # removal), ends the walk.
+    planned_at = ""
+    for sha in done.stdout.decode().split():
+        if plan_hash_at(sha) != in_force:
+            break
+        planned_at = sha
+    if not planned_at:
+        raise SddError(f"change {change!r}: no first-parent commit wrote its plan.md")
     planned = compute_delta(root, base_sha, planned_at)
     current = compute_delta(root, base_sha, "HEAD")
     shown = _git(root, "show", f"{planned_at}:{CHANGES_DIR}/{change}/change.md")
@@ -758,8 +788,8 @@ def amendment(root: Path, change: str) -> dict:
         and texts(current.removed) == texts(planned.removed)
         and set(planned.left_open_added) <= set(current.left_open_added)
         and set(current.left_open_removed) == set(planned.left_open_removed)
-        and note.defects == planned_note.defects
-        and note.other_tests == planned_note.other_tests
+        and set(note.defects) == set(planned_note.defects)
+        and set(note.other_tests) == set(planned_note.other_tests)
     )
     return {
         "additive": additive,
@@ -1342,6 +1372,27 @@ def _require_base(root: Path, change: Change) -> str:
     return _require_commit(root, change.base)
 
 
+def _widening_base(root: Path, change: Change, base: str | None) -> str:
+    """The full sha to measure `change` from: the note's base, or a `--base` widening it.
+
+    Every check measures from the base, so a later commit would silently narrow check
+    3, the id rules and `unfinished`'s search. A `base` given explicitly is accepted
+    only when it is the note's base or an ancestor of it (a wider range); anything
+    else is SddError naming the note's base.
+    """
+    note_base = _require_base(root, change)
+    if base is None:
+        return note_base
+    sha = _require_commit(root, base)
+    widens = _git(root, "merge-base", "--is-ancestor", sha, note_base).returncode == 0
+    if sha != note_base and not widens:
+        raise SddError(
+            f"--base {base} is neither the note's base {note_base} nor an ancestor of it: "
+            "a later base would narrow the checks"
+        )
+    return sha
+
+
 def check_branch(
     root: Path, cfg: Config, change: Change, role: str, start: str, head: str
 ) -> list[str]:
@@ -1709,15 +1760,20 @@ def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
     `delta` is the change's delta from its `base:` (computed once by the gate). In
     order: the note is not approved; its recorded `contract_sha256` is not the
     contract's hash now (checked only for an approved note: a draft has no hash to
-    compare); the contract is empty (no delta and no defect: nothing to build); no
+    compare; an approved note with no hash at all says so); the contract is empty (no delta and no defect: nothing to build); no
     plan.md (the remaining checks need one); the plan was written against another
     contract; the plan has no chunks; each unticked chunk. Otherwise the other checks
     would be judging a contract nobody approved, or a build that never finished.
     """
     found = []
-    current = _hash_contract(delta, change)
+    current = _hash_contract(delta, change, _require_base(root, change))
     if change.status != "approved":
         found.append(f"change.md is not approved (status: {change.status or 'none'})")
+    elif not change.contract_sha256:
+        found.append(
+            "change.md is approved but has no recorded contract hash; "
+            "approve it again with sdd:spec"
+        )
     elif change.contract_sha256 != current:
         found.append("the contract was edited after approval; approve it again with sdd:spec")
     if _empty(delta) and not change.defects:
@@ -1756,7 +1812,8 @@ def run_gate(
 ) -> GateResult:
     """Run all four gate checks on `change` (none short-circuits another) and combine them.
 
-    `base` defaults to the note's `base:`. The tests check runs `test_command` through
+    `base` defaults to the note's `base:`; another must be an ancestor of it
+    (`_widening_base`). The tests check runs `test_command` through
     the shell at `root`, output captured; a non-zero exit reports `exit <code>` (127
     when the shell cannot find the command). The coverage check is `check_coverage`
     over the whole specification. The integrity check is `check_history` over
@@ -1777,7 +1834,7 @@ def run_gate(
     cfg = load_config(root)
     note = load_change(root, change)
     note_base = _require_base(root, note)
-    base_sha = _require_commit(root, base) if base is not None else note_base
+    base_sha = _widening_base(root, note, base)
     head_sha = _require_commit(root, "HEAD")
     delta = compute_delta(root, note_base)
     try:
@@ -1972,14 +2029,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     gate.add_argument("change")
     gate.add_argument(
-        "--base", help="commit to check the history from (default: the note's base:)"
+        "--base", help="the note's base:, or an ancestor of it (default: the note's base:)"
     )
     unfinished = sub.add_parser(
         "unfinished", help="print a dead run's half-landed chunk work and the reset target"
     )
     unfinished.add_argument("change")
     unfinished.add_argument(
-        "--base", help="commit the change's branch started from (default: the note's base:)"
+        "--base", help="the note's base:, or an ancestor of it (default: the note's base:)"
     )
     sub.add_parser(
         "verify-all",
@@ -2052,7 +2109,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(line)
             return 1 if found else 0
         elif args.command == "unfinished":
-            base = args.base or _require_base(args.root, load_change(args.root, args.change))
+            base = _widening_base(args.root, load_change(args.root, args.change), args.base)
             found = find_unfinished(args.root, args.change, base)
             if found is None:
                 return 0
@@ -2076,18 +2133,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(line)
             return 1 if found else 0
         elif args.command == "gate":
-            try:
-                # Flushed at once: the line must be out before a SIGKILL can land.
-                result = run_gate(
-                    args.root, args.change, args.base, lambda line: print(line, flush=True)
-                )
-            except SddError as exc:
-                # Never leave an earlier `status: pass` standing after a failed run.
-                try:
-                    write_gate_error(args.root, args.change, str(exc))
-                except SddError:
-                    pass  # the original error is the one to report
-                raise
+            # Flushed at once: the line must be out before a SIGKILL can land.
+            result = run_gate(
+                args.root, args.change, args.base, lambda line: print(line, flush=True)
+            )
             write_gate(args.root, args.change, result)
             for name, findings in result.checks.items():
                 print(f"{name}: {'pass' if not findings else f'FAIL ({len(findings)})'}")
@@ -2099,6 +2148,13 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"gate: {result.status}")
             return 0 if written == "pass" else 1
     except SddError as exc:
+        if args.command == "gate":
+            # Any error on the gate's path, the project and config refusals included,
+            # must not leave an earlier `status: pass` standing.
+            try:
+                write_gate_error(args.root, args.change, str(exc))
+            except SddError:
+                pass  # the original error is the one to report
         print(f"sddcheck: {exc}", file=sys.stderr)
         return 2
     return 0

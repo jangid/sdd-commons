@@ -384,6 +384,17 @@ class ApprovedStateTests(GateBase):
         self.build("l")
         self.assertEqual(self.integrity("l"), [])
 
+    def test_an_approved_note_without_a_hash_says_so(self):
+        self.passing()
+        _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"contract_sha256": ""})
+        commit(self.repo, "docs(c): lose the hash", {})
+        self.assertIn(
+            "change.md is approved but has no recorded contract hash; "
+            "approve it again with sdd:spec",
+            self.integrity(),
+        )
+        self.assertNotIn(EDITED, self.integrity())
+
     def test_a_missing_plan_fails(self):
         self.passing()
         commit(self.repo, "chore: drop plan", {"docs/sdd/changes/c/plan.md": None})
@@ -640,6 +651,71 @@ class AmendmentTests(GateBase):
         commit(self.repo, "docs(c): a defect", {})
         self.assertFalse(amendment(self.repo, "c")["additive"])
 
+    def replan(self, in_place):
+        """Re-approve the contract as it stands and re-plan against the new hash: the
+        plan rewritten in place, or removed and written again by a new `plan` commit."""
+        approve(self.repo, "c")
+        if not in_place:
+            commit(self.repo, "chore(c): re-plan", {"docs/sdd/changes/c/plan.md": None})
+        write_plan(self.repo, "c", chunks=1, ticked=0)
+        commit(self.repo, "chore(c): re-plan" if in_place else "chore(c): plan", {})
+
+    def test_the_planned_delta_is_the_plan_in_force_after_a_re_plan(self):
+        for in_place in (True, False):
+            with self.subTest(in_place=in_place):
+                self.make()
+                self.passing()  # planned for text A
+                write_area(self.repo, "p", {1: "Behaviour 1 holds, as B."})
+                commit(self.repo, "docs(c): reword to B", {})
+                self.replan(in_place)
+                # Nothing has changed since the plan now in force.
+                self.assertEqual(
+                    amendment(self.repo, "c"),
+                    {"additive": True, "added": [], "left_open_added": []},
+                )
+                # Rewording back to A changes a planned criterion's text.
+                write_area(self.repo, "p", {1: "Behaviour 1 holds."})
+                commit(self.repo, "docs(c): reword back to A", {})
+                self.assertFalse(amendment(self.repo, "c")["additive"])
+
+    def test_a_second_amendment_is_measured_from_the_amend_plan_commit(self):
+        self.passing()
+        write_area(self.repo, "p", {1: "Behaviour 1 holds.", 2: "Behaviour 2 holds."})
+        commit(self.repo, "docs(c): add AC-p-2", {})
+        approve(self.repo, "c")
+        write_plan(self.repo, "c", chunks=2, ticked=1)  # takes the new hash
+        commit(self.repo, "chore(c): amend plan", {})
+        write_area(
+            self.repo, "p",
+            {1: "Behaviour 1 holds.", 2: "Behaviour 2 holds.", 3: "Behaviour 3 holds."},
+        )
+        commit(self.repo, "docs(c): add AC-p-3", {})
+        self.assertEqual(
+            amendment(self.repo, "c"),
+            {"additive": True, "added": ["AC-p-3"], "left_open_added": []},
+        )
+
+    def test_reordering_defects_or_licensed_tests_is_still_additive(self):
+        write_change(
+            self.repo, "c", base=self.base,
+            defects=["AC-p-1 fails for 0", "AC-p-9 fails for 1"],
+            other_tests=["tests/a.py", "tests/b.py"],
+        )
+        _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"status": "draft"})
+        approve(self.repo, "c")
+        self.passing()
+        write_area(self.repo, "q", {1: "Q holds."})
+        write_change(
+            self.repo, "c", base=self.base,
+            defects=["AC-p-9 fails for 1", "AC-p-1 fails for 0"],
+            other_tests=["tests/b.py", "tests/a.py"],
+        )
+        commit(self.repo, "docs(c): reorder and add AC-q-1", {})
+        self.assertEqual(
+            amendment(self.repo, "c"),
+            {"additive": True, "added": ["AC-q-1"], "left_open_added": []},
+        )
+
     def test_no_committed_plan_is_an_error(self):
         with self.assertRaisesRegex(SddError, "no committed plan.md"):
             amendment(self.repo, "c")
@@ -765,6 +841,50 @@ class GateCliTests(GateBase):
         r = self.gate("--base", "no-such-ref")
         self.assertEqual(r.returncode, 2)
         self.assertFalse((self.repo / "docs/sdd/changes/c/report.md").exists())
+
+    def assert_marked_failed(self, r, message):
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        text = self.report()
+        self.assertIn("status: fail", text)
+        self.assertNotIn("status: pass", text)
+        self.assertIn(message, text)
+
+    def test_a_setup_error_marks_an_existing_report_failed(self):
+        # A broken config, then (afresh) a wrong marker: both fail before the checks.
+        self.passing()
+        self.assertEqual(self.gate().returncode, 0)
+        commit(self.repo, "chore: break config", {".sdd/config.toml": "test_command = [[[\n"})
+        self.assert_marked_failed(self.gate(), "invalid TOML")
+        self.make()
+        self.passing()
+        self.assertEqual(self.gate().returncode, 0)
+        (self.repo / "docs/.sdd-version").write_text("5\n")
+        self.assert_marked_failed(self.gate(), "marker 5: run sdd:migrate")
+
+    def test_a_later_base_is_refused_and_an_earlier_one_accepted(self):
+        self.passing()
+        commit(self.repo, "fix(c): weaken", {"tests/test_app.py": "weak = 1\n"})
+        self.assertEqual(self.gate().returncode, 1)
+        # HEAD is after the note's base: from there the weakening is out of sight.
+        with self.assertRaisesRegex(SddError, self.base):
+            run_gate(self.repo, "c", "HEAD")
+        self.assert_marked_failed(self.gate("--base", "HEAD"), self.base)
+        # An ancestor of the note's base is a wider range, so it is accepted.
+        earlier = git(self.repo, "rev-parse", f"{self.base}^")
+        self.assertEqual(run_gate(self.repo, "c", earlier).base, earlier)
+        self.assertEqual(self.gate("--base", earlier).returncode, 1)
+
+    def test_moving_the_base_after_approval_is_refused(self):
+        self.passing()
+        self.assertEqual(sddcheck.change_phase(self.repo, "c"), "built")
+        # The base's parent holds no specification either, so the delta and the note's
+        # body are unchanged: only the base itself differs. (test_sddcheck_delta moves
+        # it forward to a commit with the same specification.)
+        moved = git(self.repo, "rev-parse", f"{self.base}^")
+        _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"base": moved})
+        commit(self.repo, "docs(c): move the base", {})
+        self.assertEqual(sddcheck.change_phase(self.repo, "c"), "approval-stale")
+        self.assertIn(EDITED, run_gate(self.repo, "c").checks["integrity"])
 
     def test_running_twice_leaves_one_section(self):
         self.passing()
