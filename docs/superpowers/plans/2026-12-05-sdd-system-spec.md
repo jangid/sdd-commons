@@ -146,7 +146,7 @@ def test_delta_json_is_stable(self): ...                    # same delta built i
 - [ ] **Step 2:** Run `python3 -m unittest tests.test_sddcheck_model tests.test_sddcheck_delta`; expect failures on the missing names.
 - [ ] **Step 3: Implement** the interfaces above. `load_system_spec(ref=...)` lists area files with `git ls-tree --name-only <ref> docs/sdd/spec/` and reads each with `git show`; a base with no `docs/sdd/spec/` is an empty specification. Comment the token regex's lookarounds (they are what Review Focus 3 rests on).
 - [ ] **Step 4:** Run the two test modules; expect pass. Other test modules still fail to import: expected until Tasks 3 to 5.
-- [ ] **Step 5: Commit** `feat(tools): model areas, changes and runs, and compute a change's delta`. (Until Task 5 the pre-commit unit-test hook fails on the unconverted modules; commit Tasks 2 to 5 with `SKIP=python-unit-tests pre-commit run --all-files` and say so in each report. Check the hook id in `.pre-commit-config.yaml` first.)
+- [ ] **Step 5: Commit** `feat(tools): model areas, changes and runs, and compute a change's delta`. (Until Task 5 the pre-commit unit-test hook fails on the unconverted modules; commit Tasks 2 to 5 with `SKIP=python-tests pre-commit run --all-files` and say so in each report.)
 
 ### Task 3: Gate check 2 over the whole specification
 
