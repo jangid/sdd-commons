@@ -88,25 +88,6 @@ def make_repo(tmp: Path, config: dict | None = DEFAULT_CONFIG) -> Path:
     return tmp
 
 
-def write_spec(
-    repo: Path, feature: str, acs: int = 2, status: str = "approved", changes: str = "None."
-) -> Path:
-    """Write a 1.x docs/sdd/<feature>/spec.md (legacy format).
-
-    Kept only so the test modules Tasks 3 to 5 rewrite still import; 2.0 has no
-    feature spec (use `write_area` and `write_change`).
-    """
-    items = "\n".join(
-        f"- **AC-{feature}-{n}** Behaviour {n} holds." for n in range(1, acs + 1)
-    )
-    text = (
-        f"---\nfeature: {feature}\nstatus: {status}\n---\n\n"
-        f"# {feature}\n\n## Acceptance criteria\n\n{items}\n\n"
-        f"## Behaviour that changes\n\n{changes}\n"
-    )
-    return _write(repo, f"docs/sdd/{feature}/spec.md", text)
-
-
 def write_area(
     repo: Path,
     name: str,

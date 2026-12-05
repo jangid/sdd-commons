@@ -1,4 +1,6 @@
-"""Tests for gate check 4 (the sabotage ledger) and the `gate` command."""
+"""Tests for gate check 4 (the sabotage ledger), the gate, `amendment`, `verify-all`,
+`status` and the refusals every subcommand makes."""
+import json
 import subprocess
 import tempfile
 import unittest
@@ -6,94 +8,187 @@ from pathlib import Path
 from unittest import mock
 
 from tests.helpers import (
-    COLLECTING_COMMAND, commit, git, make_repo, run_cli, set_test_command, write_ledger,
-    write_plan, write_spec,
+    COLLECTING_COMMAND,
+    _set_frontmatter,
+    approve,
+    commit,
+    git,
+    make_repo,
+    run_cli,
+    set_test_command,
+    write_area,
+    write_change,
+    write_ledger,
+    write_plan,
+    write_run,
 )
 
 import sddcheck  # noqa: E402
 from sddcheck import (  # noqa: E402
+    SABOTAGE_OUTCOMES,
     GateResult,
     SddError,
+    amendment,
     check_sabotage,
+    load_config,
     run_gate,
+    verify_all,
     write_gate,
 )
 
 CAUGHT = [("C1-1", "caught", ""), ("C1-2", "test-added", "")]
+EDITED = "the contract was edited after approval; approve it again with sdd:spec"
+PLAN_STALE = "plan.md contract_sha256 does not match the contract's current hash"
 
 
 class GateBase(unittest.TestCase):
+    """A repository holding change `c`, approved, which adds criterion AC-p-1."""
+
     def setUp(self):
+        self.make()
+
+    def make(self, command=COLLECTING_COMMAND, before=None):
+        """Build the repository afresh.
+
+        The test command is set before the base: `.sdd/config.toml` may not change
+        after it (check 3). `before(repo)`, when given, writes more files that are
+        committed with it, so they are part of the specification and tests the change
+        starts from.
+        """
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         self.repo = make_repo(Path(t.name) / "r")
+        set_test_command(self.repo, command)
+        if before is not None:
+            before(self.repo)
+            if git(self.repo, "status", "--porcelain"):  # `before` may have committed
+                commit(self.repo, "chore: what the change starts from", {})
         self.base = git(self.repo, "rev-parse", "HEAD")
-        write_spec(self.repo, "f", acs=1)
+        write_area(self.repo, "p", {1: "Behaviour 1 holds."})
+        write_change(self.repo, "c", base=self.base)
+        approve(self.repo, "c")
 
-    def passing(self, test_file="tests/test_f.py"):
-        """Make every check hold: the approved spec with a fully ticked plan written
-        against it, a settled ledger, a test command that loads every test file, and a
-        test file naming the AC that the command loads."""
-        write_plan(self.repo, "f", chunks=1, ticked=1)
-        write_ledger(self.repo, "f", CAUGHT)
-        # Commits the spec, plan and ledger too: the gate wants a clean tree.
-        set_test_command(self.repo, COLLECTING_COMMAND)
-        commit(self.repo, "test(f): cover", {test_file: "# AC-f-1\n"})
+    def passing(self, test_file="tests/test_c.py"):
+        """Make every check hold: a fully ticked plan written against the approved
+        contract, a settled ledger, and a test file naming AC-p-1 that the (collecting)
+        test command loads, committed by the change's test writer."""
+        write_plan(self.repo, "c", chunks=1, ticked=1)
+        write_ledger(self.repo, "c", CAUGHT)
+        commit(self.repo, "chore(c): plan", {})
+        commit(self.repo, "test(c): cover", {test_file: "# AC-p-1\n"})
 
     def report(self):
-        return (self.repo / "docs/sdd/f/report.md").read_text()
+        return (self.repo / "docs/sdd/changes/c/report.md").read_text()
+
+
+def area_q(repo):
+    """An area the change does not touch, named only in a note the test command never
+    runs: covered by the static scan, caught only by a probe that reaches it."""
+    write_area(repo, "q", {1: "Q holds."})
+    commit(repo, "test: q", {"tests/notes_q.md": "AC-q-1 is checked by hand\n"})
 
 
 class SabotageTests(GateBase):
+    def test_the_outcomes(self):
+        self.assertEqual(
+            SABOTAGE_OUTCOMES, ("caught", "test-added", "equivalent", "survived", "unspecified")
+        )
+
     def test_every_ticked_chunk_needs_a_ledger_entry(self):
         # C2 is ticked but the ledger holds only C1's entries; C3 is not ticked yet.
-        write_plan(self.repo, "f", chunks=3, ticked=2)
-        write_ledger(self.repo, "f", CAUGHT)
-        self.assertEqual(check_sabotage(self.repo, "f"), ["chunk C2 has no sabotage ledger entry"])
+        write_plan(self.repo, "c", chunks=3, ticked=2)
+        write_ledger(self.repo, "c", CAUGHT)
+        self.assertEqual(check_sabotage(self.repo, "c"), ["chunk C2 has no sabotage ledger entry"])
 
     def test_open_entries(self):
-        write_ledger(self.repo, "f", [
+        write_ledger(self.repo, "c", [
             ("C1-1", "caught", ""), ("C1-2", "survived", ""),
             ("C1-3", "equivalent", ""), ("C1-4", "equivalent", "dead branch"),
         ])
-        self.assertEqual(check_sabotage(self.repo, "f"), ["C1-2", "C1-3"])
+        self.assertEqual(
+            check_sabotage(self.repo, "c"),
+            ["C1-2 (survived)", "C1-3 (equivalent with no reason)"],
+        )
+
+    def test_unspecified_entry_fails_the_sabotage_check(self):
+        write_ledger(self.repo, "c", [
+            ("C1-1", "caught", ""), ("C1-2", "unspecified", "callers could see the order"),
+        ])
+        self.assertEqual(check_sabotage(self.repo, "c"), ["C1-2 (unspecified)"])
+        # At the gate it is the only failing check: the build continued past it.
+        self.passing()
+        write_ledger(self.repo, "c", [("C1-1", "caught", ""), ("C1-2", "unspecified", "")])
+        commit(self.repo, "chore(c): close C1", {})
+        r = run_gate(self.repo, "c")
+        self.assertEqual(
+            (r.status, {k: v for k, v in r.checks.items() if v}),
+            ("fail", {"sabotage": ["C1-2 (unspecified)"]}),
+        )
 
     def test_blank_reason_and_unknown_outcome_are_open(self):
-        write_ledger(self.repo, "f", [("C1-1", "equivalent", "  "), ("C1-2", "pending", "")])
-        self.assertEqual(check_sabotage(self.repo, "f"), ["C1-1", "C1-2"])
+        write_ledger(self.repo, "c", [("C1-1", "equivalent", "  "), ("C1-2", "pending", "")])
+        self.assertEqual(
+            check_sabotage(self.repo, "c"),
+            ["C1-1 (equivalent with no reason)", "C1-2 (unknown outcome 'pending')"],
+        )
 
     def test_empty_ledger_is_a_finding(self):
-        write_ledger(self.repo, "f", [])
-        self.assertEqual(check_sabotage(self.repo, "f"), ["sabotage.json has no entries"])
+        write_ledger(self.repo, "c", [])
+        self.assertEqual(check_sabotage(self.repo, "c"), ["sabotage.json has no entries"])
 
     def test_missing_file(self):
-        self.assertEqual(check_sabotage(self.repo, "f"), ["sabotage.json missing"])
+        self.assertEqual(check_sabotage(self.repo, "c"), ["sabotage.json missing"])
 
     def test_malformed_ledger_is_a_config_error(self):
-        path = self.repo / "docs/sdd/f/sabotage.json"
+        path = self.repo / "docs/sdd/changes/c/sabotage.json"
         for text in ("{not json", '{"entries": 3}', "[]", '{"entries": ["x"]}'):
             path.write_text(text)
             with self.assertRaises(SddError):
-                check_sabotage(self.repo, "f")
-            r = run_cli("--root", self.repo, "sabotage", "f")
+                check_sabotage(self.repo, "c")
+            r = run_cli("--root", self.repo, "sabotage", "c")
             self.assertEqual(r.returncode, 2)
 
     def test_cli(self):
-        write_ledger(self.repo, "f", [("C1-1", "survived", "")])
-        r = run_cli("--root", self.repo, "sabotage", "f")
-        self.assertEqual((r.returncode, r.stdout), (1, "C1-1\n"))
-        write_ledger(self.repo, "f", CAUGHT)
-        r = run_cli("--root", self.repo, "sabotage", "f")
+        write_ledger(self.repo, "c", [("C1-1", "survived", "")])
+        r = run_cli("--root", self.repo, "sabotage", "c")
+        self.assertEqual((r.returncode, r.stdout), (1, "C1-1 (survived)\n"))
+        write_ledger(self.repo, "c", CAUGHT)
+        r = run_cli("--root", self.repo, "sabotage", "c")
         self.assertEqual((r.returncode, r.stdout), (0, ""))
 
 
 class RunGateTests(GateBase):
-    def test_passes_when_all_four_hold(self):
+    def test_gate_passes_on_a_complete_change(self):
         self.passing()
-        r = run_gate(self.repo, "f", self.base)
+        r = run_gate(self.repo, "c")
         self.assertEqual(r.status, "pass")
-        self.assertTrue(all(v == [] for v in r.checks.values()))
-        self.assertEqual(sorted(r.checks), ["coverage", "integrity", "sabotage", "tests"])
+        self.assertTrue(r.passed)
+        self.assertEqual(r.checks, {"tests": [], "coverage": [], "integrity": [], "sabotage": []})
+        # Through the command: an earlier `fail` in the report is rewritten to `pass`.
+        (self.repo / "docs/sdd/changes/c/report.md").write_text(
+            "---\nchange: c\nstatus: fail\n---\n\n## Summary\n\nbuilt\n"
+        )
+        cli = run_cli("--root", self.repo, "gate", "c")
+        self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+        self.assertIn("gate: pass", cli.stdout)
+        self.assertIn("status: pass", self.report())
+        self.assertNotIn("status: fail", self.report())
+
+    def test_gate_refuses_contract_edited_after_approval(self):
+        self.passing()
+        write_area(self.repo, "p", {1: "Behaviour 1 holds, reworded."})
+        commit(self.repo, "docs(c): reword", {})
+        r = run_gate(self.repo, "c")
+        self.assertFalse(r.passed)
+        self.assertTrue(any("edited after approval" in f for f in r.findings))
+        self.assertIn(EDITED, r.checks["integrity"])
+
+    def test_an_edit_to_the_note_is_an_edit_to_the_contract(self):
+        self.passing()
+        note = self.repo / "docs/sdd/changes/c/change.md"
+        note.write_text(note.read_text().replace("Make c happen.", "Make c happen, faster."))
+        commit(self.repo, "docs(c): intent", {})
+        self.assertIn(EDITED, run_gate(self.repo, "c").checks["integrity"])
 
     def test_test_command_failure_modes(self):
         self.passing()
@@ -102,45 +197,55 @@ class RunGateTests(GateBase):
             ("no-such-command-xyz", ["exit 127"]),
         ):
             set_test_command(self.repo, cmd)
-            self.assertEqual(run_gate(self.repo, "f", self.base).checks["tests"], expected)
+            self.assertEqual(run_gate(self.repo, "c").checks["tests"], expected)
 
     def test_reports_every_failing_check_not_only_the_first(self):
-        write_plan(self.repo, "f", chunks=1, ticked=1)
-        write_ledger(self.repo, "f", [("C1-1", "survived", "")])
-        set_test_command(self.repo, "false")  # also commits the spec and ledger
-        r = run_gate(self.repo, "f", self.base)
+        self.make("false")
+        write_plan(self.repo, "c", chunks=1, ticked=1)
+        write_ledger(self.repo, "c", [("C1-1", "survived", "")])
+        commit(self.repo, "chore(c): plan", {})  # no test names AC-p-1
+        r = run_gate(self.repo, "c")
         failing = sorted(k for k, v in r.checks.items() if v)
         self.assertEqual((r.status, failing), ("fail", ["coverage", "sabotage", "tests"]))
 
-    def test_integrity_findings_and_allowed_changes_are_carried(self):
+    def test_integrity_findings_and_changed_existing_tests_are_carried(self):
         self.passing()
-        sha = commit(self.repo, "fix(f): weaken", {"tests/test_app.py": "weak\n"})
-        r = run_gate(self.repo, "f", self.base)
+        self.assertEqual(run_gate(self.repo, "c").changed_tests, [])
+        sha = commit(self.repo, "fix(c): weaken", {"tests/test_app.py": "weak = 1\n"})
+        r = run_gate(self.repo, "c")
         self.assertEqual(
-            (r.status, r.checks["integrity"]), ("fail", [f"{sha[:7]} tests/test_app.py"])
+            (r.status, r.checks["integrity"]),
+            ("fail", [f"{sha[:7]} tests/test_app.py (not a test(c): commit)"]),
         )
-        write_spec(self.repo, "f", acs=1, changes="- changes x")
-        write_plan(self.repo, "f", chunks=1, ticked=1)  # re-planned against the new spec
-        commit(self.repo, "test(f): update", {"tests/test_app.py": "new\n"})
-        r = run_gate(self.repo, "f", self.base)
-        self.assertEqual(len(r.allowed_test_changes), 1)
+        self.assertEqual(r.changed_tests, ["tests/test_app.py"])
+        write_gate(self.repo, "c", r)
+        self.assertIn("- changed existing tests:\n  - tests/test_app.py\n", self.report())
+        self.assertNotIn("allowed test changes", self.report())
+
+    def test_changed_existing_tests_lists_deleted_and_renamed_tests_by_their_old_path(self):
+        self.make(before=lambda repo: commit(repo, "test: more", {"tests/test_b.py": "b = 1\n"}))
+        self.passing()
+        git(self.repo, "mv", "tests/test_b.py", "tests/test_moved.py")
+        commit(self.repo, "fix(c): move", {"tests/test_app.py": None})
+        self.assertEqual(
+            run_gate(self.repo, "c").changed_tests, ["tests/test_app.py", "tests/test_b.py"]
+        )
 
     def test_modified_tracked_test_fails_integrity(self):
         self.passing()
-        (self.repo / "tests/test_app.py").write_text("weakened, uncommitted\n")
-        r = run_gate(self.repo, "f", self.base)
+        (self.repo / "tests/test_app.py").write_text("weakened = 'uncommitted'\n")
+        r = run_gate(self.repo, "c")
         self.assertEqual(r.status, "fail")
         self.assertEqual(
-            r.checks["integrity"],
-            ["working tree has uncommitted changes: tests/test_app.py"],
+            r.checks["integrity"], ["working tree has uncommitted changes: tests/test_app.py"]
         )
 
     def test_untracked_file_fails_integrity(self):
         self.passing()
         (self.repo / "scratch.txt").write_text("x\n")
-        r = run_gate(self.repo, "f", self.base)
         self.assertEqual(
-            r.checks["integrity"], ["working tree has uncommitted changes: scratch.txt"]
+            run_gate(self.repo, "c").checks["integrity"],
+            ["working tree has uncommitted changes: scratch.txt"],
         )
 
     def test_agent_worktrees_do_not_dirty_the_tree(self):
@@ -149,18 +254,18 @@ class RunGateTests(GateBase):
         wt = self.repo / ".claude/worktrees/agent-1"
         wt.mkdir(parents=True)
         (wt / "leftover.py").write_text("x = 1\n")
-        self.assertEqual(run_gate(self.repo, "f", self.base).status, "pass")
+        self.assertEqual(run_gate(self.repo, "c").status, "pass")
         # Only that directory: anything else under .claude/ still counts.
         (self.repo / ".claude/notes.txt").write_text("x\n")
         self.assertEqual(
-            run_gate(self.repo, "f", self.base).checks["integrity"],
+            run_gate(self.repo, "c").checks["integrity"],
             ["working tree has uncommitted changes: .claude/notes.txt"],
         )
 
     def test_staged_rename_reports_both_paths(self):
         self.passing()
         git(self.repo, "mv", "tests/test_app.py", "moved.py")
-        found = run_gate(self.repo, "f", self.base).checks["integrity"]
+        found = run_gate(self.repo, "c").checks["integrity"]
         self.assertEqual(sorted(found), [
             "working tree has uncommitted changes: moved.py",
             "working tree has uncommitted changes: tests/test_app.py",
@@ -168,12 +273,11 @@ class RunGateTests(GateBase):
 
     def test_rename_onto_the_report_still_reports_the_source(self):
         self.passing()
-        git(self.repo, "mv", "tests/test_app.py", "docs/sdd/f/report.md")
-        r = run_gate(self.repo, "f", self.base)
+        git(self.repo, "mv", "tests/test_app.py", "docs/sdd/changes/c/report.md")
+        r = run_gate(self.repo, "c")
         self.assertEqual(r.status, "fail")
         self.assertEqual(
-            r.checks["integrity"],
-            ["working tree has uncommitted changes: tests/test_app.py"],
+            r.checks["integrity"], ["working tree has uncommitted changes: tests/test_app.py"]
         )
 
     def test_a_project_in_a_subdirectory_is_refused(self):
@@ -183,86 +287,123 @@ class RunGateTests(GateBase):
         proj = outer / "proj"
         commit(outer, "chore: project", {
             "proj/.sdd/config.toml": (self.repo / ".sdd/config.toml").read_text(),
+            "proj/docs/.sdd-version": "6\n",
         })
-        write_spec(proj, "f", acs=1)
+        write_area(proj, "p", {1: "one"})
+        write_change(proj, "c")
         base = git(outer, "rev-parse", "HEAD")
-        commit(outer, "chore: spec", {})
+        commit(outer, "chore: change", {})
         with self.assertRaisesRegex(SddError, "must be the root of its git repository"):
-            run_gate(proj, "f", base)
-        for args in (
-            ["status"], ["spec-hash", "f"], ["ac-coverage", "f"], ["sabotage", "f"],
-            ["test-integrity", "--role", "implementer", "--start", base, "--head", "HEAD"],
-            ["gate", "f", "--base", base], ["unfinished", "f", "--base", base],
-        ):
+            run_gate(proj, "c", base)
+        for args in all_subcommands(base):
             r = run_cli("--root", proj, *args)
             self.assertEqual(r.returncode, 2, args)
             self.assertIn("the project must be the root of its git repository", r.stderr, args)
 
-    def test_base_is_recorded_as_the_resolved_sha(self):
+    def test_base_defaults_to_the_notes_and_is_recorded_as_the_resolved_sha(self):
         self.passing()
+        self.assertEqual(run_gate(self.repo, "c").base, self.base)
         git(self.repo, "branch", "start", self.base)
-        r = run_gate(self.repo, "f", "start")
+        r = run_gate(self.repo, "c", "start")
         self.assertEqual(r.base, self.base)
-        write_gate(self.repo, "f", r)
+        write_gate(self.repo, "c", r)
         self.assertIn(f"base: {self.base}", self.report())
 
-    def test_the_features_own_report_does_not_dirty_the_tree(self):
+    def test_a_note_without_a_base_is_an_error(self):
         self.passing()
-        report = self.repo / "docs/sdd/f/report.md"
-        report.write_text("---\nfeature: f\n---\n")  # untracked
-        self.assertEqual(run_gate(self.repo, "f", self.base).status, "pass")
-        commit(self.repo, "chore: report", {})
-        report.write_text("---\nfeature: f\nstatus: fail\n---\n")  # modified
-        self.assertEqual(run_gate(self.repo, "f", self.base).status, "pass")
+        _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"base": ""})
+        commit(self.repo, "docs(c): lose the base", {})
+        with self.assertRaisesRegex(SddError, "no `base:`"):
+            run_gate(self.repo, "c")
+
+    def test_the_changes_own_report_does_not_dirty_the_tree(self):
+        self.passing()
+        report = self.repo / "docs/sdd/changes/c/report.md"
+        report.write_text("---\nchange: c\n---\n")  # untracked
+        self.assertEqual(run_gate(self.repo, "c").status, "pass")
+        commit(self.repo, "chore(c): report", {})
+        report.write_text("---\nchange: c\nstatus: fail\n---\n")  # modified
+        self.assertEqual(run_gate(self.repo, "c").status, "pass")
 
     def test_gate_twice_in_a_row_passes_both_times(self):
         self.passing()
         for _ in range(2):
-            self.assertEqual(run_gate(self.repo, "f", self.base).status, "pass")
-            write_gate(self.repo, "f", run_gate(self.repo, "f", self.base))
+            r = run_gate(self.repo, "c")
+            self.assertEqual(r.status, "pass")
+            write_gate(self.repo, "c", r)
 
     def test_test_output_is_captured(self):
+        self.make("echo noisy-output")
         self.passing()
-        set_test_command(self.repo, "echo noisy-output")
-        r = run_cli("--root", self.repo, "gate", "f", "--base", self.base)
+        r = run_cli("--root", self.repo, "gate", "c")
         self.assertNotIn("noisy-output", r.stdout + r.stderr)
 
 
 class ApprovedStateTests(GateBase):
-    """The gate checks it is reading the approved, planned and fully built state."""
+    """The gate checks it is reading the approved contract, planned and fully built."""
 
-    def integrity(self):
-        return run_gate(self.repo, "f", self.base).checks["integrity"]
+    def integrity(self, change="c"):
+        return run_gate(self.repo, change).checks["integrity"]
 
-    def test_a_draft_spec_fails(self):
+    def test_a_draft_note_fails(self):
         self.passing()
-        write_spec(self.repo, "f", acs=1, status="draft")
-        write_plan(self.repo, "f", chunks=1, ticked=1)  # hash kept current: only status differs
-        commit(self.repo, "docs(f): reopen", {})
-        self.assertEqual(self.integrity(), ["spec.md is not approved (status: draft)"])
+        # Frontmatter only: the contract hash is unchanged, so only the status differs.
+        _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"status": "draft"})
+        commit(self.repo, "docs(c): reopen", {})
+        self.assertEqual(self.integrity(), ["change.md is not approved (status: draft)"])
+
+    def test_an_edited_contract_also_makes_the_plan_stale_in_that_order(self):
+        self.passing()
+        write_area(self.repo, "p", {1: "Behaviour 1 holds, reworded."})
+        commit(self.repo, "docs(c): reword", {})
+        self.assertEqual(self.integrity(), [EDITED, PLAN_STALE])
+
+    def build(self, change):
+        """Approve, plan, tick and settle `change` (already written), on top of `c`."""
+        approve(self.repo, change)
+        write_plan(self.repo, change, chunks=1, ticked=1)
+        write_ledger(self.repo, change, CAUGHT)
+        commit(self.repo, f"chore({change}): plan", {})
+
+    def test_an_empty_contract_fails(self):
+        self.passing()
+        write_change(self.repo, "e")  # based at HEAD, where nothing else changes
+        self.build("e")
+        self.assertEqual(self.integrity("e"), [
+            "the contract is empty: the change adds, modifies and removes no criterion "
+            "or left-open line and names no defect"
+        ])
+
+    def test_a_defect_or_a_left_open_line_alone_is_a_contract(self):
+        self.passing()
+        write_change(self.repo, "d", defects=["AC-p-1 fails for 0: expected 1, got 2"])
+        self.build("d")
+        self.assertEqual(self.integrity("d"), [])
+        write_change(self.repo, "l")
+        write_area(self.repo, "p", {1: "Behaviour 1 holds."}, left_open=["the wording of errors"])
+        self.build("l")
+        self.assertEqual(self.integrity("l"), [])
 
     def test_a_missing_plan_fails(self):
         self.passing()
-        commit(self.repo, "chore: drop plan", {"docs/sdd/f/plan.md": None})
+        commit(self.repo, "chore: drop plan", {"docs/sdd/changes/c/plan.md": None})
         self.assertEqual(self.integrity(), ["plan.md missing"])
 
-    def test_a_plan_for_another_spec_fails(self):
+    def test_a_plan_for_another_contract_fails(self):
         self.passing()
-        write_plan(self.repo, "f", chunks=1, ticked=1, spec_sha="0" * 64)
+        write_plan(self.repo, "c", chunks=1, ticked=1, contract_sha="0" * 64)
         commit(self.repo, "chore: stale plan", {})
-        self.assertEqual(
-            self.integrity(), ["plan.md spec_sha256 does not match the spec's current hash"]
-        )
+        self.assertEqual(self.integrity(), [PLAN_STALE])
 
     def test_an_unticked_chunk_fails(self):
         self.passing()
-        write_plan(self.repo, "f", chunks=2, ticked=1)
+        write_plan(self.repo, "c", chunks=2, ticked=1)
         commit(self.repo, "chore: second chunk", {})
         self.assertEqual(self.integrity(), ["chunk C2 is not ticked in plan.md"])
 
     def test_a_plan_with_no_chunks_fails(self):
         self.passing()
-        write_plan(self.repo, "f", chunks=0)
+        write_plan(self.repo, "c", chunks=0)
         commit(self.repo, "chore: empty plan", {})
         self.assertEqual(self.integrity(), ["plan.md has no chunks"])
 
@@ -271,40 +412,48 @@ class CollectionProbeTests(GateBase):
     """A criterion counts only when named in a file the test command really runs."""
 
     NOT_RUN = "tests/NOTES.md names criteria but the test command does not run it"
+    UNRUN = "AC-p-1 is named only by test files the test command does not run"
 
     def test_a_criterion_named_only_in_a_note_fails(self):
         self.passing(test_file="tests/NOTES.md")
-        r = run_gate(self.repo, "f", self.base)
+        r = run_gate(self.repo, "c")
         self.assertEqual(r.status, "fail")
-        self.assertEqual(r.checks["coverage"], [self.NOT_RUN, "AC-f-1"])
+        self.assertEqual(r.checks["coverage"], [self.NOT_RUN, self.UNRUN])
         self.assertEqual(r.probed, ["tests/NOTES.md"])
 
     def test_a_collected_test_file_passes(self):
         self.passing()
-        r = run_gate(self.repo, "f", self.base)
+        r = run_gate(self.repo, "c")
         self.assertEqual((r.status, r.checks["coverage"]), ("pass", []))
-        self.assertEqual(r.probed, ["tests/test_f.py"])
-        write_gate(self.repo, "f", r)
-        self.assertIn("- probed test files:\n  - tests/test_f.py\n", self.report())
+        self.assertEqual(r.probed, ["tests/test_c.py"])
+        write_gate(self.repo, "c", r)
+        self.assertIn("- probed test files:\n  - tests/test_c.py\n", self.report())
+
+    def test_only_files_naming_a_criterion_the_change_touched_are_probed(self):
+        # notes_q.md is never run, but names only AC-q-1, which the change leaves alone.
+        self.make(before=area_q)
+        self.passing()
+        r = run_gate(self.repo, "c")
+        self.assertEqual((r.status, r.probed), ("pass", ["tests/test_c.py"]))
 
     def test_a_criterion_also_named_in_a_run_file_stays_covered(self):
         self.passing()
-        commit(self.repo, "test(f): notes", {"tests/NOTES.md": "AC-f-1 is covered\n"})
-        self.assertEqual(run_gate(self.repo, "f", self.base).checks["coverage"], [self.NOT_RUN])
+        commit(self.repo, "test(c): notes", {"tests/NOTES.md": "AC-p-1 is covered\n"})
+        self.assertEqual(run_gate(self.repo, "c").checks["coverage"], [self.NOT_RUN])
 
     def test_files_are_byte_identical_afterwards(self):
         self.passing()
-        commit(self.repo, "test(f): notes", {"tests/NOTES.md": "AC-f-1 is covered\n"})
-        paths = ("tests/test_f.py", "tests/NOTES.md")
+        commit(self.repo, "test(c): notes", {"tests/NOTES.md": "AC-p-1 is covered\n"})
+        paths = ("tests/test_c.py", "tests/NOTES.md")
         before = {p: (self.repo / p).read_bytes() for p in paths}
-        run_gate(self.repo, "f", self.base)
+        run_gate(self.repo, "c")
         for p, data in before.items():
             self.assertEqual((self.repo / p).read_bytes(), data, p)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
     def test_the_file_is_restored_even_when_the_test_command_raises(self):
         self.passing()
-        path = self.repo / "tests/test_f.py"
+        path = self.repo / "tests/test_c.py"
         before = path.read_bytes()
         real, shell_calls = subprocess.run, []
 
@@ -318,7 +467,7 @@ class CollectionProbeTests(GateBase):
 
         with mock.patch.object(sddcheck.subprocess, "run", fake):
             with self.assertRaises(SddError):
-                run_gate(self.repo, "f", self.base)
+                run_gate(self.repo, "c")
         self.assertEqual(len(shell_calls), 2)
         self.assertEqual(path.read_bytes(), before)
 
@@ -328,79 +477,216 @@ class CollectionProbeTests(GateBase):
         # has the file overwritten, so check 1 passes first.
         for sig in ("TERM", "HUP"):
             with self.subTest(sig=sig):
-                self.setUp()
+                self.make(
+                    "if grep -q 'collection probe' tests/test_c.py; "
+                    f"then kill -{sig} $PPID; sleep 5; fi"
+                )
                 self.passing()
-                cmd = f"if grep -q 'collection probe' tests/test_f.py; then kill -{sig} $PPID; sleep 5; fi"
-                set_test_command(self.repo, cmd)
-                path = self.repo / "tests/test_f.py"
+                path = self.repo / "tests/test_c.py"
                 before = path.read_bytes()
-                r = run_cli("--root", self.repo, "gate", "f", "--base", self.base)
+                r = run_cli("--root", self.repo, "gate", "c")
                 self.assertEqual(path.read_bytes(), before)
                 self.assertEqual(git(self.repo, "status", "--porcelain"), "")
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                 self.assertIn("interrupted", r.stderr)
                 # Printed before the first overwrite, for a SIGKILL nothing can catch.
-                self.assertIn("git checkout -- tests/test_f.py", r.stdout)
+                self.assertIn("git checkout -- tests/test_c.py", r.stdout)
 
     def test_the_probe_puts_the_previous_signal_handlers_back(self):
         import signal
         self.passing()
         before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
-        run_gate(self.repo, "f", self.base)
+        run_gate(self.repo, "c")
         self.assertEqual((signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)), before)
 
-    def test_the_probe_runs_only_when_the_tests_pass_and_the_tree_is_clean(self):
+    def test_the_probe_runs_only_when_tests_coverage_and_integrity_found_nothing(self):
+        self.make("false")
         self.passing()
-        set_test_command(self.repo, "false")
-        r = run_gate(self.repo, "f", self.base)
+        r = run_gate(self.repo, "c")
         self.assertIsNone(r.probed)
-        write_gate(self.repo, "f", r)
+        write_gate(self.repo, "c", r)
         self.assertIn("- probed test files: not run", self.report())
-        set_test_command(self.repo, COLLECTING_COMMAND)
+        self.make()
+        self.passing()
+        (self.repo / "scratch.txt").write_text("x\n")  # integrity: the tree is not clean
+        self.assertIsNone(run_gate(self.repo, "c").probed)
+        self.make()
+        self.passing()
+        commit(self.repo, "test(c): typo", {"tests/test_typo.py": "# AC-p-9\n"})  # dangling
+        r = run_gate(self.repo, "c")
+        self.assertTrue(r.checks["coverage"])
+        self.assertIsNone(r.probed)
+
+
+class VerifyAllTests(GateBase):
+    def test_verify_all_probes_every_naming_file(self):
+        self.make(before=area_q)
+        self.passing()
+        lines = []
+        found = verify_all(self.repo, load_config(self.repo), lines.append)
+        self.assertEqual(found, [
+            "tests/notes_q.md names criteria but the test command does not run it",
+            "AC-q-1 is named only by test files the test command does not run",
+        ])
+        # Every naming file was probed, the change's and the untouched area's alike.
+        self.assertEqual(len(lines), 1)
+        self.assertIn("tests/notes_q.md", lines[0])
+        self.assertIn("tests/test_c.py", lines[0])
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        r = run_cli("--root", self.repo, "verify-all")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("git checkout -- ", r.stdout)
+        self.assertIn("AC-q-1 is named only by", r.stdout)
+
+    def test_verify_all_includes_the_static_scan(self):
+        found = verify_all(self.repo, load_config(self.repo))  # nothing names AC-p-1 yet
+        self.assertEqual(found, ["AC-p-1 is named by no tracked test file"])
+        self.passing()
+        self.assertEqual(verify_all(self.repo, load_config(self.repo)), [])
+        self.assertEqual(run_cli("--root", self.repo, "verify-all").returncode, 0)
+
+    def test_the_probe_needs_a_passing_suite_and_a_clean_tree(self):
+        self.make("false")
+        self.passing()
+        lines = []
+        self.assertEqual(
+            verify_all(self.repo, load_config(self.repo), lines.append),
+            ["test command exits 1; the collection probe needs a passing suite"],
+        )
+        self.make()
+        self.passing()
         (self.repo / "scratch.txt").write_text("x\n")
-        self.assertIsNone(run_gate(self.repo, "f", self.base).probed)
+        self.assertEqual(
+            verify_all(self.repo, load_config(self.repo), lines.append),
+            ["working tree has uncommitted changes: scratch.txt"],
+        )
+        self.assertEqual(lines, [])  # never announced: the probe did not run
+
+
+class AmendmentTests(GateBase):
+    def test_amendment_additive_and_not(self):
+        self.passing()  # commits plan.md: the planned delta adds AC-p-1
+        self.assertEqual(
+            amendment(self.repo, "c"), {"additive": True, "added": [], "left_open_added": []}
+        )
+        write_area(self.repo, "p", {1: "Behaviour 1 holds.", 2: "Behaviour 2 holds."})
+        commit(self.repo, "docs(c): add a criterion", {})
+        self.assertEqual(
+            amendment(self.repo, "c"),
+            {"additive": True, "added": ["AC-p-2"], "left_open_added": []},
+        )
+        write_area(
+            self.repo, "p", {1: "Behaviour 1 holds.", 2: "Behaviour 2 holds."},
+            left_open=["the wording of errors"],
+        )
+        commit(self.repo, "docs(c): leave a line open", {})
+        self.assertEqual(
+            amendment(self.repo, "c"),
+            {"additive": True, "added": ["AC-p-2"],
+             "left_open_added": [["p", "the wording of errors"]]},
+        )
+        # Rewording the planned addition is not additive; the additions still show.
+        write_area(
+            self.repo, "p", {1: "Behaviour 1 holds, reworded.", 2: "Behaviour 2 holds."},
+            left_open=["the wording of errors"],
+        )
+        commit(self.repo, "docs(c): reword", {})
+        self.assertEqual(
+            amendment(self.repo, "c"),
+            {"additive": False, "added": ["AC-p-2"],
+             "left_open_added": [["p", "the wording of errors"]]},
+        )
+        r = run_cli("--root", self.repo, "amendment", "c")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(json.loads(r.stdout)["additive"], False)
+
+    def start_from_q(self, repo):
+        write_area(repo, "q", {1: "Q holds.", 2: "Q2 holds."}, left_open=["q's colour"])
+
+    def amend_q(self, **kwargs):
+        """Rewrite area q after the plan, commit, and return whether that was additive."""
+        write_area(self.repo, "q", **kwargs)
+        commit(self.repo, "docs(c): amend q", {})
+        return amendment(self.repo, "c")["additive"]
+
+    def test_touching_what_the_base_had_is_not_additive(self):
+        cases = {
+            "modify": dict(criteria={1: "Q holds, changed.", 2: "Q2 holds."},
+                           left_open=["q's colour"]),
+            "remove": dict(criteria={1: "Q holds."}, next=3, left_open=["q's colour"]),
+            "close a left-open line": dict(criteria={1: "Q holds.", 2: "Q2 holds."}),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                self.make(before=self.start_from_q)
+                self.passing()
+                self.assertFalse(self.amend_q(**kwargs))
+
+    def test_dropping_a_planned_left_open_line_is_not_additive(self):
+        write_area(self.repo, "p", {1: "Behaviour 1 holds."}, left_open=["the order"])
+        _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"status": "draft"})
+        approve(self.repo, "c")
+        self.passing()
+        write_area(self.repo, "p", {1: "Behaviour 1 holds."})
+        commit(self.repo, "docs(c): close it again", {})
+        self.assertFalse(amendment(self.repo, "c")["additive"])
+
+    def test_a_new_defect_is_not_additive(self):
+        self.passing()
+        note = self.repo / "docs/sdd/changes/c/change.md"
+        note.write_text(note.read_text().replace(
+            "## Defects\n\nNone.", "## Defects\n\n- AC-p-1 fails for 0: expected 1, got 2"
+        ))
+        commit(self.repo, "docs(c): a defect", {})
+        self.assertFalse(amendment(self.repo, "c")["additive"])
+
+    def test_no_committed_plan_is_an_error(self):
+        with self.assertRaisesRegex(SddError, "no committed plan.md"):
+            amendment(self.repo, "c")
+        self.assertEqual(run_cli("--root", self.repo, "amendment", "c").returncode, 2)
 
 
 class WriteGateTests(GateBase):
     CLEAN = {"tests": [], "coverage": [], "integrity": [], "sabotage": []}
 
     def test_sets_status_and_section(self):
-        write_gate(self.repo, "f", GateResult("pass", dict(self.CLEAN), []))
+        write_gate(self.repo, "c", GateResult("pass", dict(self.CLEAN), []))
         text = self.report()
-        self.assertIn("status: pass", text)
+        self.assertTrue(text.startswith("---\nchange: c\nstatus: pass\n---\n"))
         self.assertEqual(text.count("## Gate"), 1)
         for name in self.CLEAN:
             self.assertIn(f"- {name}: pass", text)
+        self.assertIn("- changed existing tests: none", text)
 
     def test_records_base_and_head(self):
         result = GateResult("pass", dict(self.CLEAN), [], base="b" * 40, head="h" * 40)
-        write_gate(self.repo, "f", result)
-        write_gate(self.repo, "f", result)  # replaced, not duplicated
+        write_gate(self.repo, "c", result)
+        write_gate(self.repo, "c", result)  # replaced, not duplicated
         text = self.report()
         self.assertEqual((text.count("base: " + "b" * 40), text.count("head: " + "h" * 40)), (1, 1))
 
     def test_run_gate_result_carries_base_and_head(self):
         self.passing()
-        r = run_gate(self.repo, "f", self.base)
+        r = run_gate(self.repo, "c")
         self.assertEqual((r.base, r.head), (self.base, git(self.repo, "rev-parse", "HEAD")))
 
-    def test_lists_findings_and_allowed_changes(self):
-        checks = {**self.CLEAN, "coverage": ["AC-f-1", "AC-f-2"]}
-        write_gate(self.repo, "f", GateResult("fail", checks, ["abc1234 tests/test_app.py"]))
+    def test_lists_findings_and_changed_tests(self):
+        checks = {**self.CLEAN, "coverage": ["AC-p-1 x", "AC-p-2 y"]}
+        write_gate(self.repo, "c", GateResult("fail", checks, ["tests/test_app.py"]))
         text = self.report()
         self.assertIn("status: fail", text)
-        self.assertIn("- coverage:\n  - AC-f-1\n  - AC-f-2\n", text)
-        self.assertIn("  - abc1234 tests/test_app.py", text)
+        self.assertIn("- coverage:\n  - AC-p-1 x\n  - AC-p-2 y\n", text)
+        self.assertIn("- changed existing tests:\n  - tests/test_app.py\n", text)
 
     def test_idempotent_and_preserves_other_sections(self):
-        (self.repo / "docs/sdd/f/report.md").write_text(
-            "---\nfeature: f\nstatus: fail\n---\n\n## Summary\n\nhello\n\n"
+        (self.repo / "docs/sdd/changes/c/report.md").write_text(
+            "---\nchange: c\nstatus: fail\n---\n\n## Summary\n\nhello\n\n"
             "## Gate\n\nstale\n\n## Counts\n\nn=1\n"
         )
         result = GateResult("pass", dict(self.CLEAN), [])
-        write_gate(self.repo, "f", result)
+        write_gate(self.repo, "c", result)
         first = self.report()
-        write_gate(self.repo, "f", result)
+        write_gate(self.repo, "c", result)
         self.assertEqual(self.report(), first)
         self.assertEqual(first.count("## Gate"), 1)
         self.assertNotIn("stale", first)
@@ -409,30 +695,29 @@ class WriteGateTests(GateBase):
         self.assertIn("## Counts\n\nn=1", first)
 
     def test_keeps_blocked(self):
-        (self.repo / "docs/sdd/f/report.md").write_text(
-            "---\nfeature: f\nstatus: blocked\n---\n\n## Summary\n\nstuck\n"
+        (self.repo / "docs/sdd/changes/c/report.md").write_text(
+            "---\nchange: c\nstatus: blocked\n---\n\n## Summary\n\nstuck\n"
         )
-        write_gate(self.repo, "f", GateResult("pass", dict(self.CLEAN), []))
+        write_gate(self.repo, "c", GateResult("pass", dict(self.CLEAN), []))
         text = self.report()
         self.assertIn("status: blocked", text)
         self.assertNotIn("status: pass", text)
         self.assertEqual(text.count("## Gate"), 1)
 
     def test_report_without_frontmatter_gains_it(self):
-        (self.repo / "docs/sdd/f").mkdir(parents=True, exist_ok=True)
-        (self.repo / "docs/sdd/f/report.md").write_text("## Summary\n\nbare\n")
-        write_gate(self.repo, "f", GateResult("fail", {**self.CLEAN, "tests": ["exit 1"]}, []))
-        self.assertTrue(self.report().startswith("---\nfeature: f\nstatus: fail\n---\n"))
+        (self.repo / "docs/sdd/changes/c/report.md").write_text("## Summary\n\nbare\n")
+        write_gate(self.repo, "c", GateResult("fail", {**self.CLEAN, "tests": ["exit 1"]}, []))
+        self.assertTrue(self.report().startswith("---\nchange: c\nstatus: fail\n---\n"))
         self.assertIn("bare", self.report())
 
 
 class GateCliTests(GateBase):
-    def gate(self):
-        return run_cli("--root", self.repo, "gate", "f", "--base", self.base)
+    def gate(self, *extra):
+        return run_cli("--root", self.repo, "gate", "c", *extra)
 
     def test_exit_codes(self):
         self.passing()
-        r = self.gate()
+        r = self.gate("--base", self.base)
         self.assertEqual(r.returncode, 0)
         self.assertIn("gate: pass", r.stdout)
         self.assertIn("status: pass", self.report())
@@ -442,19 +727,19 @@ class GateCliTests(GateBase):
         self.assertIn("tests: FAIL (1)", r.stdout)
         self.assertIn("status: fail", self.report())
         # A second failing check must be reported alongside the first.
-        write_ledger(self.repo, "f", [("C1-1", "survived", "")])
-        commit(self.repo, "chore: ledger", {})
+        write_ledger(self.repo, "c", [("C1-1", "survived", "")])
+        commit(self.repo, "chore(c): ledger", {})
         r = self.gate()
         self.assertIn("tests: FAIL (1)", r.stdout)
         self.assertIn("sabotage: FAIL (1)", r.stdout)
-        r = run_cli("--root", self.repo, "gate", "missing", "--base", self.base)
+        r = run_cli("--root", self.repo, "gate", "missing")
         self.assertEqual(r.returncode, 2)
-        self.assertFalse((self.repo / "docs/sdd/missing").exists())
+        self.assertFalse((self.repo / "docs/sdd/changes/missing").exists())
 
     def test_blocked_report_is_not_a_pass(self):
         self.passing()
-        (self.repo / "docs/sdd/f/report.md").write_text(
-            "---\nfeature: f\nstatus: blocked\n---\n\n## Summary\n\nstuck\n"
+        (self.repo / "docs/sdd/changes/c/report.md").write_text(
+            "---\nchange: c\nstatus: blocked\n---\n\n## Summary\n\nstuck\n"
         )
         r = self.gate()
         self.assertEqual(r.returncode, 1)
@@ -465,8 +750,8 @@ class GateCliTests(GateBase):
         self.passing()
         self.assertEqual(self.gate().returncode, 0)
         self.assertIn("status: pass", self.report())
-        (self.repo / "docs/sdd/f/sabotage.json").write_text("{not json")
-        commit(self.repo, "chore: break ledger", {})
+        (self.repo / "docs/sdd/changes/c/sabotage.json").write_text("{not json")
+        commit(self.repo, "chore(c): break ledger", {})
         r = self.gate()
         self.assertEqual(r.returncode, 2)
         text = self.report()
@@ -477,9 +762,9 @@ class GateCliTests(GateBase):
 
     def test_error_without_a_report_writes_nothing(self):
         self.passing()
-        r = run_cli("--root", self.repo, "gate", "f", "--base", "no-such-ref")
+        r = self.gate("--base", "no-such-ref")
         self.assertEqual(r.returncode, 2)
-        self.assertFalse((self.repo / "docs/sdd/f/report.md").exists())
+        self.assertFalse((self.repo / "docs/sdd/changes/c/report.md").exists())
 
     def test_running_twice_leaves_one_section(self):
         self.passing()
@@ -487,6 +772,79 @@ class GateCliTests(GateBase):
         first = self.report()
         self.gate()
         self.assertEqual((self.report(), self.report().count("## Gate")), (first, 1))
+
+
+def all_subcommands(base):
+    """One invocation of every subcommand, for the refusals all of them make."""
+    return (
+        ["status"], ["delta", "c"], ["contract-hash", "c"], ["amendment", "c"],
+        ["coverage"], ["sabotage", "c"], ["verify-all"],
+        ["test-integrity", "--change", "c", "--role", "implementer",
+         "--start", base, "--head", "HEAD"],
+        ["gate", "c", "--base", base], ["unfinished", "c", "--base", base],
+    )
+
+
+class CommandTests(GateBase):
+    def test_marker_five_is_refused_with_the_migrate_message(self):
+        marker = self.repo / "docs/.sdd-version"
+        marker.write_text("5\n")
+        with self.assertRaisesRegex(SddError, r"^marker 5: run sdd:migrate$"):
+            run_gate(self.repo, "c")
+        for args in all_subcommands(self.base):
+            r = run_cli("--root", self.repo, *args)
+            self.assertEqual((r.returncode, r.stderr), (2, "sddcheck: marker 5: run sdd:migrate\n"), args)
+        # With no marker: a project sdd never set up, or a 0.x one (it has docs/sdd/).
+        marker.unlink()
+        r = run_cli("--root", self.repo, "status")
+        self.assertEqual((r.returncode, r.stderr), (2, "sddcheck: no marker: run sdd:migrate\n"))
+        bare = make_repo(self.repo.parent / "bare")
+        (bare / "docs/.sdd-version").unlink()
+        r = run_cli("--root", bare, "coverage")
+        self.assertEqual(
+            (r.returncode, r.stderr),
+            (2, "sddcheck: no marker: run sdd:spec to set the project up\n"),
+        )
+
+    def test_status_lists_changes_runs_and_totals(self):
+        # Area q is there before the change starts: added later, it would be part of
+        # c's delta and make c approval-stale.
+        self.make(before=lambda repo: write_area(repo, "q", {1: "one", 2: "two"}))
+        self.passing()
+        (self.repo / "docs/sdd/changes/c/report.md").write_text("---\nchange: c\nstatus: pass\n---\n")
+        write_change(self.repo, "d")
+        # Approved with a base that resolves to nothing: its phase cannot be read.
+        write_change(self.repo, "x", status="approved", base="deadbeef" * 5)
+        write_run(self.repo, "r", ["c", "d"])
+        write_run(self.repo, "s", ["c"])
+        r = run_cli("--root", self.repo, "status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[:2], ["c\tpass", "d\tdraft"])
+        self.assertTrue(lines[2].startswith("x\terror: unknown ref 'deadbeef"), lines[2])
+        self.assertEqual(lines[3:], ["run\tr\td", "run\ts\tdone", "spec\t2\t3"])
+        # Named, a change prints its line alone, and a broken one is an error.
+        self.assertEqual(run_cli("--root", self.repo, "status", "c").stdout, "c\tpass\n")
+        self.assertEqual(run_cli("--root", self.repo, "status", "x").returncode, 2)
+
+    def test_delta_and_contract_hash(self):
+        r = run_cli("--root", self.repo, "delta", "c")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            [c["id"] for c in json.loads(r.stdout)["added"]], ["AC-p-1"]
+        )
+        r = run_cli("--root", self.repo, "contract-hash", "c")
+        note = (self.repo / "docs/sdd/changes/c/change.md").read_text()
+        self.assertIn(f"contract_sha256: {r.stdout.strip()}\n", note)
+
+    def test_test_integrity_takes_the_change(self):
+        start = git(self.repo, "rev-parse", "HEAD")
+        commit(self.repo, "feat(c): weaken", {"tests/test_app.py": "weak = 1\n"})
+        r = run_cli(
+            "--root", self.repo, "test-integrity", "--change", "c", "--role", "implementer",
+            "--start", start, "--head", "HEAD",
+        )
+        self.assertEqual((r.returncode, r.stdout), (1, "tests/test_app.py\n"))
 
 
 if __name__ == "__main__":
