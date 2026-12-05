@@ -35,6 +35,7 @@ const A = (over = {}) => ({
   head: 'sha-head',
   testCommand: 'make test',
   mutationCommand: '',
+  ledger: [],
   pluginRoot: '/plugin',
   chunks: null,
   contract: CONTRACT,
@@ -82,6 +83,7 @@ const DEFAULTS = {
   reclassify: () => ({ rulings: [] }),
   branches: (n, label) => ({ tests: `sha-${label}-tests`, impl: `sha-${label}-impl` }),
   'record-ledger': () => ({ head: 'sha-record-ledger' }),
+  land: (n, label) => ({ head: `sha-${label}-${n}` }),
   impl: () => WORKED,
   tests: () => WORKED,
   'fix-code': () => WORKED,
@@ -1008,7 +1010,8 @@ test('confirmed finding is fixed and a second round runs', async () => {
   assert.ok(labels(calls).includes('review:2'))
   assert.equal(result.review.rounds, 2)
   assert.deepEqual(result.review.confirmed.map((f) => f.id), ['R1-1'])
-  assert.equal(result.head, 'sha-suite:1:R1-1-1')
+  // The finding's landing ends on its boundary commit.
+  assert.equal(result.head, 'sha-land:R1-1-1')
 })
 
 test('the review agents run with their roles, targets and branches', async () => {
@@ -1175,7 +1178,8 @@ test('a block in a later finding rewinds only past that finding', async () => {
     { review: { findings: [F('CLAIM-1'), F('CLAIM-2')] }, 'suite:1:R1-2': FAIL },
   )
   assert.equal(result.blocked.where, 'review')
-  assert.ok(prompt(calls, 'rewind:R1-2').includes('git reset --hard sha-suite:1:R1-1-1'))
+  // Back to R1-1's boundary commit, which ended its landing.
+  assert.ok(prompt(calls, 'rewind:R1-2').includes('git reset --hard sha-land:R1-1-1'))
 })
 
 test('a suite integrity finding blocks with its label', async () => {
@@ -1764,8 +1768,9 @@ test('re-classification rulings: equivalent, unspecified, none, an unusable test
       rulings: [
         RULE('C1-1', 'equivalent', { reason: 'released by LEFT-OPEN-LINE' }),
         RULE('C1-2', 'unspecified', { question: 'Q-NEW' }),
-        // C1-3 gets no ruling; C1-4 a test with no restated behaviour; C1-5 an
-        // equivalent with no reason: all three stay exactly as they were.
+        // C1-3 gets no ruling and C1-5 an equivalent with no reason: both stay
+        // exactly as they were. C1-4 is a test with no restated behaviour: it stays
+        // open, and its reason says so, for the operator.
         TEST('C1-4', ' '),
         RULE('C1-5', 'equivalent', { reason: ' ' }),
       ],
@@ -1776,11 +1781,14 @@ test('re-classification rulings: equivalent, unspecified, none, an unusable test
   // Leaving `unspecified` drops the question; the reason is the new ruling's.
   assert.deepEqual(byId['C1-1'], { id: 'C1-1', chunk: 'C1', behaviour: 'B-C1-1', outcome: 'equivalent', reason: 'released by LEFT-OPEN-LINE' })
   assert.deepEqual(byId['C1-2'], { ...U('C1-2'), reason: 'R-NEW-C1-2', question: 'Q-NEW' })
-  for (const id of ['C1-3', 'C1-4', 'C1-5']) assert.deepEqual(byId[id], U(id), id)
+  for (const id of ['C1-3', 'C1-5']) assert.deepEqual(byId[id], U(id), id)
+  const { reason, ...rest } = byId['C1-4']
+  assert.deepEqual(rest, (({ reason: _, ...u }) => u)(U('C1-4')))
+  assert.match(reason, /ruled a test was needed and gave no behaviour to plant/)
   assert.ok(!labels(calls).some((l) => l.startsWith('kill-test:')))
   const rec = prompt(calls, 'record-ledger')
-  assert.ok(rec.includes('"id": "C1-1"') && rec.includes('"id": "C1-2"'))
-  for (const id of ['C1-3', 'C1-4', 'C1-5']) assert.ok(!rec.includes(`"id": "${id}"`), id)
+  for (const id of ['C1-1', 'C1-2', 'C1-4']) assert.ok(rec.includes(`"id": "${id}"`), id)
+  for (const id of ['C1-3', 'C1-5']) assert.ok(!rec.includes(`"id": "${id}"`), id)
   // The reviewer still hears of what stays open.
   assert.ok(prompt(calls, 'review:1').includes('Q-NEW'))
 })
@@ -1830,6 +1838,9 @@ test('a finished chunk whose branch is gone blocks for a full re-plan', async ()
     assert.ok(result.blocked.detail.includes(missing), missing)
     assert.match(result.blocked.detail, /full re-plan/)
     assert.ok(!labels(calls).some((l) => l.startsWith('kill-test:')))
+    // Nothing was merged yet, so nothing is rewound.
+    assert.equal(result.blocked.rewound, false)
+    assert.ok(!labels(calls).some((l) => l.startsWith('rewind:')))
   }
 })
 
@@ -1890,6 +1901,10 @@ test('an amendment needs the existing plan, and well-formed amend and ledger', a
   await assert.rejects(() => build({ chunks: [], amend: { added: 'x' } }), /args\.amend/)
   await assert.rejects(() => build({ chunks: [], amend: { added: [{ id: 'AC-f-5' }] } }), /args\.amend/)
   await assert.rejects(() => build({ chunks: [], ledger: 'x' }), /args\.ledger/)
+  // Required on every run: a first run passes [], so an omitted one is a bug that
+  // would silently skip re-classification.
+  await assert.rejects(() => build({ chunks: [], ledger: undefined }), /args\.ledger/)
+  await assert.rejects(() => build({ chunks: [], ledger: null }), /args\.ledger/)
   // An open entry for a chunk the plan lacks (or has not finished) blocks before
   // anything is dispatched.
   for (const chunks of [[C('C1', { done: true })], [C('C9')], null]) {
@@ -1898,4 +1913,20 @@ test('an amendment needs the existing plan, and well-formed amend and ledger', a
     assert.match(result.blocked.detail, /C9/)
     assert.deepEqual(calls, [])
   }
+})
+
+test('each landed review finding ends on a boundary commit', async () => {
+  const { result, calls } = await build({ chunks: [C('C1')] }, { review: firstRound([F('CLAIM-1')]) })
+  assert.equal(result.status, 'built')
+  const order = ['suite:1:R1-1', 'land:R1-1', 'review:2']
+  assert.deepEqual(labels(calls).filter((l) => order.includes(l)), order)
+  const p = prompt(calls, 'land:R1-1')
+  assert.ok(p.includes('git commit --allow-empty -m "chore(f): land review finding R1-1"'))
+  assert.equal(calls.find((c) => c.label === 'land:R1-1').opts.isolation, undefined)
+  assert.equal(result.head, 'sha-land:R1-1-1')
+  // A land that dies leaves the finding's merges unfinished: the run rewinds them.
+  const dead = await build({ chunks: [C('C1')] }, { review: firstRound([F('CLAIM-1')]), land: null })
+  assert.equal(dead.result.blocked.kind, 'agent-died')
+  assert.equal(dead.result.blocked.where, 'land:R1-1')
+  assert.equal(dead.result.blocked.rewound, true)
 })

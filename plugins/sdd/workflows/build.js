@@ -101,8 +101,8 @@ export const meta = {
 //                        criteria the amendment added. `chunks` then holds the
 //                        existing plan.
 //   ledger               sabotage.json's entries when the run starts, [{id,
-//                        chunk, behaviour, outcome, reason, question?}];
-//                        default []. Its `unspecified` entries are
+//                        chunk, behaviour, outcome, reason, question?}].
+//                        Required on every run ([] on a first run). Its `unspecified` entries are
 //                        re-classified once every chunk is done; each must
 //                        belong to a chunk `chunks` marks done.
 //   maxAttempts          repair rounds allowed per chunk, kill rounds per
@@ -157,8 +157,9 @@ export const meta = {
 // told to `git reset --hard` to an explicit target first. Agents that commit on
 // the change branch (plan, merge, suite, replan, close, rewind) run without isolation in the
 // session's checkout and each returns the new tip as `head`; the latest one is
-// the tip from then on. The amendment's `plan-amend` and `record-amend`, and
-// the re-classification's `record-ledger`, commit there too. Of those, only `replan` and `rewind` are told to
+// the tip from then on. The amendment's `plan-amend` and `record-amend`, the
+// re-classification's `record-ledger` and the review's `land:<id>` commit there
+// too. Of those, only `replan` and `rewind` are told to
 // reset: each rewinds the change branch to the tip before the chunk's merges.
 //
 // A blocked run leaves the change branch at the last point no unfinished
@@ -216,9 +217,12 @@ if (AMEND !== null) {
 // sabotage.json's entries when the run starts. Those already `unspecified`
 // are re-classified once every chunk is done, on any run, so a run that dies
 // before recording their rulings is recovered by the next (design §7.6).
-const START_LEDGER = input.ledger ?? []
+// Required on every run (a first run passes []): an omitted ledger would
+// silently skip the re-classification and drop the earlier entries from the
+// result, failing only at the gate with nothing to say why.
+const START_LEDGER = input.ledger
 if (!Array.isArray(START_LEDGER) || !START_LEDGER.every((e) => typeof e === 'object' && e !== null)) {
-  throw new Error('build: args.ledger must be a list of ledger entries')
+  throw new Error('build: args.ledger is required: sabotage.json\'s entries as a list ([] on a first run)')
 }
 // The system specification: one file per area, criteria `AC-<area>-<n>`. Set
 // here, above the main flow, because the prompts below are called from it.
@@ -1042,8 +1046,15 @@ async function reclassify(chunk, open) {
   for (const e of open) e.outcome = 'survived'
   const rulings = await classify(chunk, open, `reclassify:${chunk.id}`, reclassifyContext(), RECLASSIFY)
   const tests = new Map(rulings.filter((r) => r.ruling === 'test' && r.behaviour.trim() !== '').map((r) => [r.id, r]))
+  const blank = new Set(rulings.filter((r) => r.ruling === 'test' && r.behaviour.trim() === '').map((r) => r.id))
   open.forEach((e, i) => {
-    if (e.outcome === 'survived' && !tests.has(e.id)) return Object.assign(e, before[i])
+    if (e.outcome === 'survived' && !tests.has(e.id)) {
+      Object.assign(e, before[i])
+      // Still open, but no longer undecided: say so in the recorded entry, so
+      // the operator sees a criterion now applies and no kill test was tried.
+      if (blank.has(e.id)) e.reason = 'the re-classifier ruled a test was needed and gave no behaviour to plant, so no kill test was written'
+      return
+    }
     if (e.outcome === 'unspecified') return
     delete e.question
     if (e.outcome === 'survived') {
@@ -1061,7 +1072,6 @@ async function reclassify(chunk, open) {
   // its implementation branch, which a kill round leaves alone, is checked
   // from its own sha, so the check finds nothing new on it unless a repair
   // moves `implStart` to the tip. Without either branch neither can be done.
-  if (landing === null) landing = rewindUnit('reclassify', 'the re-classification', tip)
   const entry = {id: chunk.id, attempts: 0}
   chunkLog.push(entry)
   const label = `branches:${chunk.id}`
@@ -1073,6 +1083,9 @@ async function reclassify(chunk, open) {
   chunk.testsHead = shas.tests
   chunk.implStart = shas.impl
   chunk.preMerge = tip
+  // From the first kill merge on, a block rewinds to before it; nothing was
+  // merged before this point, so a block above rewinds nothing.
+  if (landing === null) landing = rewindUnit('reclassify', 'the re-classification', tip)
   // `settle` blocks on a plan ruling for a finished chunk, so this never
   // returns null.
   await killAll(chunk, real, entry)
@@ -1229,6 +1242,10 @@ async function landFinding(t, round) {
     await fix(result)
     result = await merge(unit, label)
   }
+  // A boundary commit ends the landing, so `sddcheck.py unfinished` can tell a
+  // landed finding from a dead run's merges on a fully ticked plan.
+  const landed = await dispatch(`land:${f.id}`, landPrompt(f), {phase: 'Review', schema: HEAD})
+  tip = landed.head
   landing = null
 }
 
@@ -1882,6 +1899,15 @@ In ${changeDir()}/sabotage.json, replace each entry of the \`entries\` array who
 ${JSON.stringify(changed, null, 2)}
 
 Do not touch ${planPath()} or any other file. Commit sabotage.json alone with the subject \`chore(${CHANGE}): reclassify sabotage entries\`. The gate fails on uncommitted files. ${ownFilesNote()}
+
+Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+}
+
+/** The boundary commit that ends a landed review finding. */
+function landPrompt(finding) {
+  return `Review finding ${finding.id} of the sdd change \`${CHANGE}\` has landed. You work in the session's checkout, on the change branch; do not switch branches or push, and change no file. Run exactly:
+
+    git commit --allow-empty -m "chore(${CHANGE}): land review finding ${finding.id}"
 
 Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
 }
