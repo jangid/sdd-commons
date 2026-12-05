@@ -186,8 +186,11 @@ before, it drafts the change as `/sdd:spec` would, has the reviewer cold-check
 the edit once, approves it itself (`approved_by: run`) only when the edit stays
 within what the plan named (its defects included: the plan's `Defects` column
 names, per change, the criteria it may fix as defects; a change listing other
-tests to change is always yours to approve, and the gate holds a run to that),
-and builds and gates it as `/sdd:build` does.
+tests to change is always yours to approve), and builds and gates it as
+`/sdd:build` does. The gate checks only that a note marked `approved_by: run`
+lists no other tests, and it trusts that label, which is outside the contract
+hash; that a run's defects are ones its plan named rests on the `sdd:run`
+skill, not the gate.
 
 It answers a question itself only when the document, the specification or the
 existing code settles it, and records every such answer under the change's
@@ -322,14 +325,26 @@ is what enforces the rule.
   `/sdd:status` once a later change edits the specification. It blocks nothing.
 - Amending an earlier change of a stacked line after the next is stacked on it
   is not supported: make the amendment a new change.
-- Changes run by hand in parallel: two that touch different areas need
-  nothing. One that must take in another's specification edits from the default
-  branch can do so today only by a rebase onto it, then moving `base:` in its
-  note to the commit it was rebased onto and approving again. Taken in by a
-  merge, the gate fails for good ("merges <parent>, which does not descend from
-  the base") and `amendment` reports `additive: false`. Whether a merge of the
-  default branch should be exempt from that rule is an open decision. Runs avoid
-  all of this by stacking.
+- Changes run by hand in parallel: two that touch different areas, each merged
+  to the default branch in turn, need nothing. One that must take in another's
+  specification edits from the default branch can merge it when the default
+  branch's tip descends from the change's `base:`: `amendment` reports the added
+  criteria with `additive: true`, the gate then fails only because the contract
+  was edited after approval and the plan is stale, and approving again (`base:`
+  unmoved) and extending the plan let it pass. The merge fails the gate for
+  good when that tip does not descend from the base ("merges <parent>, which
+  does not descend from the base": a stacked or squash-merged predecessor, or a
+  base made by a set-up commit on the change branch itself), or when the
+  merged-in commits edit a test file that existed at the base or
+  `.sdd/config.toml`. There the remedy today is a rebase onto the default
+  branch, then moving `base:` in the note to the commit it was rebased onto and
+  approving again; whether such a merge should be exempt is an open decision.
+  Runs avoid all of this by stacking.
+- The gate's rule that a run may not approve a change listing other tests to
+  change trusts the label: it fails a note marked `approved_by: run` that lists
+  any, but `approved_by` is frontmatter outside the contract hash, as check 3
+  trusts the `test(` prefix. That a run's `## Defects` entries are ones its
+  plan named rests on the `sdd:run` skill, not the gate.
 - Any edit to `.sdd/config.toml` after a change's base fails the gate, adding
   `focused_test_command` included, and inside a backfill the base cannot move
   forward past the derived areas (they are its delta). Set the commands before

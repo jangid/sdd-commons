@@ -650,6 +650,79 @@ class CollectionProbeTests(GateBase):
         self.assertIsNone(r.probed)
 
 
+class DefaultBranchMergeTests(GateBase):
+    """Taking the default branch into a change branch by a merge: when it is fine, and
+    when it fails the gate for good (README §Known limits)."""
+
+    def branches(self, before=None):
+        """Change `c` built and gated on branch `c`; `main` reset to where `c` left
+        it (the base, or the base's parent when `before` made a set-up commit)."""
+        self.make(before=before)
+        self.passing()
+        self.assertEqual(run_gate(self.repo, "c").status, "pass")
+        git(self.repo, "branch", "-m", "main", "c")
+        start = self.base if before is None else f"{self.base}~1"
+        git(self.repo, "branch", "main", start)
+
+    def merge_main(self, files, subject="test(q): cover q"):
+        """On `main`: add area q with its own tests (plus `files`), then merge `main`
+        into `c`."""
+        git(self.repo, "checkout", "-q", "main")
+        write_area(self.repo, "q", {1: "Q holds."})
+        commit(self.repo, "docs(q): approve the change", {})
+        commit(self.repo, subject, {"tests/test_q.py": "# AC-q-1\n", **files})
+        git(self.repo, "checkout", "-q", "c")
+        git(self.repo, "merge", "-q", "--no-edit", "main")
+
+    def test_merging_a_descendant_of_the_base_needs_only_a_new_approval(self):
+        self.branches()
+        self.merge_main({})
+        self.assertEqual(
+            amendment(self.repo, "c"), {"additive": True, "added": ["AC-q-1"], "left_open_added": []}
+        )
+        r = run_gate(self.repo, "c")
+        self.assertEqual(r.checks["integrity"], [EDITED, PLAN_STALE])
+        # Draft, approve again (base unmoved), extend the plan: the gate passes.
+        _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"status": "draft"})
+        commit(self.repo, "docs(c): draft", {})
+        approve(self.repo, "c")
+        write_plan(self.repo, "c", chunks=2, ticked=2)
+        write_ledger(self.repo, "c", CAUGHT + [("C2-1", "caught", "")])
+        commit(self.repo, "chore(c): amend plan", {})
+        r = run_gate(self.repo, "c")
+        self.assertEqual(r.status, "pass", r.checks)
+
+    def test_merging_a_tip_that_does_not_descend_from_the_base_fails_for_good(self):
+        # The base is a set-up commit on the change branch itself, so main's tip does
+        # not descend from it.
+        self.branches(
+            before=lambda repo: commit(repo, "chore: set up", {"docs/setup.md": "set up\n"})
+        )
+        self.merge_main({})
+        unseen = "which does not descend from the base"
+        integrity = run_gate(self.repo, "c").checks["integrity"]
+        self.assertTrue(any(unseen in f for f in integrity), integrity)
+        # Approving again does not help: the merge stays in the range.
+        _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"status": "draft"})
+        commit(self.repo, "docs(c): draft", {})
+        approve(self.repo, "c")
+        integrity = run_gate(self.repo, "c").checks["integrity"]
+        self.assertTrue(any(unseen in f for f in integrity), integrity)
+
+    def test_merging_an_edit_of_an_existing_test_or_the_config_fails(self):
+        for rel, text in (
+            ("tests/test_app.py", "def test_app():\n    assert 1\n"),
+            (".sdd/config.toml", None),
+        ):
+            with self.subTest(rel=rel):
+                self.branches()
+                if text is None:  # the config with one more key
+                    text = (self.repo / rel).read_text() + 'focused_test_command = "x {files}"\n'
+                self.merge_main({rel: text}, subject="chore: tidy")
+                integrity = run_gate(self.repo, "c").checks["integrity"]
+                self.assertTrue(any(rel in f for f in integrity), integrity)
+
+
 class VerifyAllTests(GateBase):
     def test_verify_all_probes_every_naming_file(self):
         self.make(before=area_q)

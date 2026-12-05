@@ -206,12 +206,20 @@ carrying the old hash is stale. This replaces 1.x's convention that the skill
 resets `status:` by hand.
 
 A change branch that takes in another change's edits to the specification
-has a different delta against its recorded base. As built, it can take them in
-only by a rebase onto the default branch, then moving `base:` and approving
-again: a merge of the default branch has a parent that does not descend from
-the base, which check 3 (§7.5) fails for good. Whether to exempt such a merge
-is an open decision. Changes in different areas need nothing; stacked runs
-avoid the rest; it is a known limit for hand-run parallel changes.
+has a different delta against its recorded base. When the default branch's tip
+descends from the change's `base:`, a merge of it is fine: the criteria it
+brings are added to the delta (`amendment` reports them, `additive: true`), the
+gate fails only on the stale approval and plan, and approving again (base
+unmoved) and extending the plan let it pass. The merge fails check 3 (§7.5)
+for good when that tip does not descend from the base (a stacked or
+squash-merged predecessor, or a base made by a set-up commit on the change
+branch itself: a parent that does not descend from the base), or when the
+merged-in commits edit a test file that existed at the base or
+`.sdd/config.toml`. There, as built, the change can take the edits in only by
+a rebase onto the default branch, then moving `base:` and approving again;
+whether to exempt such a merge is an open decision. Changes in different areas
+need nothing; stacked runs avoid the rest; it is a known limit for hand-run
+parallel changes.
 
 ### 7.4 Skills (five)
 
@@ -493,9 +501,11 @@ asked and one that may be assumed; `/sdd:migrate` on `alpha-tradr`.
 ## 13. Amendments made during implementation
 
 - **§7.3**: the full sha of the note's `base:` is inside the contract hash, so
-  moving the base after approval reads as an edit; a hand-run change can take
-  in the default branch's specification edits only by a rebase (a merge is an
-  open decision).
+  moving the base after approval reads as an edit. A hand-run change can merge
+  in the default branch's specification edits when its tip descends from the
+  change's base (then approve again and extend the plan); when it does not, or
+  the merged-in commits edit an existing test or `.sdd/config.toml`, only a
+  rebase works (exempting such a merge is an open decision).
 - **§7.5**: the annotation rule for `test(backfill):` commits was tightened to
   line-comment markers followed by criterion tokens only; a merge parent that
   does not descend from the base is a finding; `.sdd/config.toml` may not
