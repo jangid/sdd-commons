@@ -23,7 +23,7 @@ plugins/sdd/                      the plugin: this subtree is what gets installe
   hooks/{hooks.json,write_guard.py}  PreToolUse write guard
   tools/sddcheck.py               the only tool: parsing, delta, phase, gate checks, CLI
 tests/                            Python and Node tests, and tests/fixture-project/; outside the installed plugin
-docs/.sdd-version                 `6`; docs/sdd/spec/README.md: this repository has no areas
+docs/.sdd-version                 `6`; docs/sdd/spec/README.md: no areas, no config; sdd does not run here
 docs/superpowers/                 the 1.0 and 2.0 designs, plans and earlier notes
 ```
 
@@ -98,15 +98,17 @@ the authority. It first requires the note approved, `contract_sha256` current an
    commit may change an existing test if it deletes nothing and every added line
    is a line-comment marker (`#`, `//`, `--`, `;`, `%`) then criterion tokens
    separated by spaces or commas; and `backfill` may not change source. A change
-   that builds nothing (left-open lines only) may not change source or test files
-   and has a chunkless plan and no ledger.
+   that builds nothing (it only adds or removes left-open lines) may not change
+   source or test files, and has a chunkless plan and no ledger.
 4. `sabotage.json` has no entry left `survived` or `unspecified`, and an entry
    for every ticked chunk.
 
 Subjects attribute commits: `feat(<c>):`/`fix(<c>):` implementer, `test(<c>):`
 test writer. Every subcommand refuses a project that is not its repository's
-root or not at marker 6, except while migrating (marker below 6 plus tracked
-2.0 specification files or the backfill note: only `backfill` may be named, and
+root or not at marker 6, except while migrating (a marker below 6, or no marker,
+plus a tracked backfill note, `docs/sdd/spec/README.md` or area file with
+`area:` frontmatter; a 1.x feature named `spec` is none of these): only
+`backfill` may be named, and
 `status` prints a `migrating` line). `unfinished` finds the work a dead run left
 after the last boundary (`plan`, `close`, `amend plan`, `reclassify sabotage
 entries`, `land review finding <id>`, `re-plan`), also on a fully ticked plan. A
@@ -144,7 +146,9 @@ Check 3 is what enforces the rule; never describe the hook as a guarantee.
 - `report.md`: frontmatter `change:`, `status: pass | fail | blocked`, `base:`,
   `head:`; sections Summary, Counts, Blocked (only when blocked), Sabotage,
   Unspecified behaviour, Review, Changed existing tests, Equivalent sabotage
-  edits, Dropped and advisory findings, Known limits, Gate.
+  edits, Dropped and advisory findings, Known limits, Gate. The backfill's
+  report also has `## Expected failures` (each marked test, its criterion, and
+  that a later change takes it as a `## Defects` entry).
 - `docs/sdd/runs/<run>/plan.md`: frontmatter `run:`, `status: draft | approved`,
   `base:`; the source's path, `| Change | Scope | Source | Depends on |` in
   build order, a heading per change with the criteria it intends to touch, the
@@ -191,4 +195,7 @@ the history check trusts the `test(` prefix; a `pass` is not re-checked against
 later commits; hand-run parallel changes must re-base and re-approve; the run
 stops at its first pause; `verify-all` is not part of the gate; test
 configuration outside the test globs is not protected; a coverage failure is
-not repaired automatically; the hook is best-effort.
+not repaired automatically; a re-plan of one chunk during a build cannot
+change its `Depends on:` and an additive amendment only appends chunks (only a
+full re-plan can); a full re-plan discards the earlier ledger, open
+`unspecified` entries included; the hook is best-effort.

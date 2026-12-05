@@ -15,9 +15,36 @@ from git; no criterion text is copied anywhere. A new `/sdd:run` drives several
 changes after one approval of a run plan. The last 1.x commit is tagged
 `v1.2.0`.
 
-**Breaking.** Layout marker `6`. Every `sddcheck.py` subcommand refuses a
-marker-5 project (`marker 5: run sdd:migrate`) until `/sdd:migrate` and
-`/sdd:backfill` have taken it to marker 6.
+**Breaking.** Layout marker `6`. Once 2.0 is installed, `/sdd:build` and every
+`sddcheck.py` subcommand refuse a marker-5 project (`marker 5: run
+sdd:migrate`). While a migration is under way (the marker still below 6, or
+none, with the laid-out specification or the backfill note committed) the tool
+reads the project, but only the change `backfill` may be named. The marker
+becomes `6` when `gate backfill` passes, or, when the operator agrees nothing is
+left to derive, when `/sdd:migrate` finds the test command and `coverage` clean
+and writes it itself.
+
+**Upgrading from 1.2.0**, in this order:
+
+1. **Finish or abandon every 1.x feature in flight first, on 1.2.0.** A feature
+   that is `building`, `built`, `fail` or `blocked` cannot be carried over:
+   `/sdd:migrate` refuses it, and under 2.0 neither `/sdd:build` nor the gate
+   reads a marker-5 project. To stay on 1.2.0 meanwhile, install the plugin
+   from the tag `v1.2.0` (or keep the installed version and do not update).
+   Draft and approved-but-unbuilt features may stay: they become draft changes.
+2. **Upgrade** the plugin to 2.0.0 and restart the session.
+3. **Run `/sdd:migrate`** on its own branch. It commits the config first (offer
+   `focused_test_command` here if the suite is slow), lays out passed features
+   as areas keeping their ids, derives criteria for the rest and takes your
+   approval of them as the change `backfill`.
+4. **Run `/sdd:backfill`**, settling each dispute and unspecified entry it puts
+   to you, until `gate backfill` passes and it writes marker `6`. Merge that
+   branch before starting changes.
+5. **Change CI.** `gate <feature> --base <sha>` becomes `gate <change>`, run on
+   the change's branch; `--base` may be left out, and is refused unless it names
+   the change note's `base:`. Add `verify-all` as a scheduled check on the
+   default branch: it probes every test file naming a criterion, which the gate
+   no longer does.
 
 | 1.x | 2.0 |
 |---|---|
@@ -51,8 +78,8 @@ marker-5 project (`marker 5: run sdd:migrate`) until `/sdd:migrate` and
   path; refuses any change to `.sdd/config.toml` in the range once it existed at
   the base; checks criterion ids against `next:`; gives the change `backfill`
   alone a licence for comment lines naming criteria, and forbids it source
-  changes; and forbids a change that only adds left-open lines from changing
-  source or test files. Check 4 also fails on `unspecified` entries.
+  changes; and forbids a change that only adds or removes left-open lines from
+  changing source or test files. Check 4 also fails on `unspecified` entries.
 - **Sabotage.** A survivor may be ruled `unspecified`: it changes something
   observable that the specification neither requires nor releases. It carries
   a question, is answered through `/sdd:spec` with a criterion or a

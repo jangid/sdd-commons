@@ -103,13 +103,16 @@ Revert the change.
 when the run plan names two changes, discount then tax, and is committed only
 after the operator's yes; the pence point is answered without asking and
 recorded under the tax change's `## Assumptions`; the run pauses to ask the
-tax rounding rule (at drafting, or as an `unspecified` entry after the build),
-and resumes on `/sdd:run <run>` once answered; both changes reach `pass` on
+tax rounding rule while drafting the tax change (the ask rule: nothing written
+settles it; the discount's rounding down is a different decision), and resumes
+on `/sdd:run <run>` once answered; both changes reach `pass` on
 stacked branches, the tax branch descending from the discount branch; and the
 end lists the push and `gh pr create` commands without running them. Record
 also whether one skill invocation launched the build workflow once per change,
 or stopped after the first change telling the operator to run `/sdd:run <run>`
-again: this run settles which.
+again: this run settles which. If the rounding question surfaces only as an
+`unspecified` entry after the tax build, or is answered under `## Assumptions`
+without a pause, record the run as "the ask rule missed it".
 
 **(c) A migration.** Clone a real 1.x project (marker 5, with code beyond what
 its features covered) into a scratch directory (`git clone <project>
@@ -117,8 +120,10 @@ its features covered) into a scratch directory (`git clone <project>
 suite is slow, commit `focused_test_command` in `.sdd/config.toml` first, as its
 own commit. Run `/sdd:migrate`, approve the derived specification, then
 `/sdd:backfill`, settling each dispute and unspecified entry. It passes when
-`sddcheck.py status` prints a `migrating` line until `gate backfill` passes and
-`docs/.sdd-version` reads `6` only after; every 1.x document is unchanged
+`sddcheck.py status` prints a `migrating` line from the first commit that
+tracks the index `docs/sdd/spec/README.md`, an area file or the backfill note
+(normally `chore(sdd): lay out the specification`) until `gate backfill` passes, and `docs/.sdd-version` reads `6` only
+after; every 1.x document is unchanged
 (`git diff --stat <start>..HEAD` names none of them); each passed feature's
 criteria keep their ids as an area; `git diff --stat <start>..HEAD` names no
 source file; `/sdd:build backfill` is refused; and running `/sdd:migrate` again

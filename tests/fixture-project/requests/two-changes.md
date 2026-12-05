@@ -25,7 +25,12 @@ that total.
 - The regions are `UK`, taxed at 20%, and `JE` (Jersey), taxed at 5%:
   `tax(10000, "UK")` is `2000` and `tax(10000, "JE")` is `500`.
 - An unknown region raises `ValueError`.
-- The tax is an amount like any other in this project.
+- The tax is an amount like any other in this project: a whole number of pence.
+
+This request does not say how a tax that does not come to a whole number of
+pence, such as 20% of 999 pence, becomes one. That is a decision of its own,
+separate from the discount's rule above, and nothing here or in the code makes
+it.
 
 Not wanted, for either: other codes or regions, currency formatting, any change
 to `subtotal`, or validation of `total`.

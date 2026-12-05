@@ -57,8 +57,9 @@ There is no init step. In a git repository with no source code yet:
 
 `/sdd:spec` names the change and creates its branch. The first time, it detects
 your test command and where source and tests live, asks you to confirm, and
-commits `.sdd/config.toml` and `docs/.sdd-version` (`6`) as the change's first
-commit. It then talks the idea through with you and edits the specification:
+commits `.sdd/config.toml` and `docs/.sdd-version` (`6`) as the branch's first
+commit, which is the change's `base:`: the set-up sits outside the change's
+range, which may not edit the config. It then talks the idea through with you and edits the specification:
 area files `docs/sdd/spec/<area>.md` (criteria `AC-<area>-<n>`, each with a
 concrete input and its expected result, and a `## Left open on purpose` list of
 what is deliberately not pinned) and their index `docs/sdd/spec/README.md`. The
@@ -85,8 +86,8 @@ changes are made against it.
 
 `report.md`'s `status:` says how it ended; `/sdd:status` names the next step.
 
-- **`approval-stale`** (a phase, before any build): a criterion, a left-open
-  line, the note or its base changed after approval. `/sdd:build` refuses until
+- **`approval-stale`** (a phase, before a build or after one): a criterion, a
+  left-open line, the note or its base changed after approval. `/sdd:build` refuses until
   `/sdd:spec` shows you the edit and you approve again. To amend an approved
   change on purpose, `/sdd:spec` first sets its note back to `status: draft`.
   An amendment that only adds criteria or left-open lines extends the plan and
@@ -102,9 +103,12 @@ changes are made against it.
     Read the detail; amend the change or re-run.
   - `integrity`: a branch broke its role's rules, a merge of tests conflicted,
     or the tests fail before any sabotage edit. Inspect the named paths.
-    "Saboteur planted no edits" and "no planted edit ran the tests" (every edit
-    crashed the suite before any test ran: make the test command tolerate an
-    edited module, or re-run for a fresh sample) are `integrity` too.
+    Two sabotage blocks are `integrity` too: "saboteur planted no edits" (the
+    chunk changed no source the saboteur could edit: check its `Paths:` line,
+    and re-plan if it is not a real chunk) and "no planted edit ran the tests"
+    (every edit crashed the suite before any test ran: make the test command
+    tolerate an edited module, or re-run for a fresh sample). A tests-only chunk
+    whose `Paths:` names no source blocks as `plan` instead.
   - `agent-died`: an agent returned nothing (often a permission prompt nobody
     answered). Fix the cause and re-run.
 - **`fail`**: the workflow finished but the gate did not pass; its findings are
@@ -320,6 +324,13 @@ is what enforces the rule.
 - The gate's probe in a backfill runs the whole suite once per test file naming
   a derived criterion; `focused_test_command` speeds only the sabotage runs.
 - A gate failure on coverage is not repaired automatically.
+- A re-plan of one chunk during a build cannot change its `Depends on:` line
+  (waves are fixed when the build starts), and an additive amendment only
+  appends chunks. Only a full re-plan (the operator removes `plan.md`) can
+  change dependencies.
+- A full re-plan discards the earlier sabotage ledger, its open `unspecified`
+  entries included: their questions go unasked unless the new build's
+  sabotage finds them again.
 - A branch built by a version without `land` commits for review findings reads
   as unfinished.
 - Test configuration outside the test globs (`conftest.py`, `pyproject.toml`, a
@@ -333,8 +344,12 @@ is what enforces the rule.
 
 ## This repository
 
-Its own `docs/.sdd-version` is `6`, and its specification has no areas
-(`docs/sdd/spec/README.md`): the plugin's behaviour is pinned by `tests/`.
+This repository does not run sdd on itself. Its `docs/.sdd-version` is `6` and
+its specification has no areas (`docs/sdd/spec/README.md`), but it has no
+`.sdd/config.toml`, so `sddcheck.py` refuses it and the write hook allows
+everything here. The plugin's behaviour is pinned by `tests/`, which contain
+AC-shaped strings (`AC-p-1`, `AC-pricing-1` and the like) as test data: if a
+config were ever added, `coverage` would read them as dangling ids.
 
 ## Pointers
 
