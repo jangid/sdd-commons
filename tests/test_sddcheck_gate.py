@@ -622,6 +622,15 @@ class CollectionProbeTests(GateBase):
         run_gate(self.repo, "c")
         self.assertEqual((signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)), before)
 
+    def test_an_ordinary_change_probes_one_file_at_a_time(self):
+        # Only a backfill's gate and verify-all batch the probe.
+        self.passing()
+        lines = []
+        self.assertEqual(run_gate(self.repo, "c", announce=lines.append).status, "pass")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("overwriting in turn tests/test_c.py", lines[0])
+        self.assertNotIn("together", lines[0])
+
     def test_the_probe_runs_only_when_tests_coverage_and_integrity_found_nothing(self):
         self.make("false")
         self.passing()
@@ -651,10 +660,13 @@ class VerifyAllTests(GateBase):
             "tests/notes_q.md names criteria but the test command does not run it",
             "AC-q-1 is named only by test files the test command does not run",
         ])
-        # Every naming file was probed, the change's and the untouched area's alike.
-        self.assertEqual(len(lines), 1)
+        # Every naming file was probed, the change's and the untouched area's alike,
+        # overwritten together first (verify-all batches the probe).
+        self.assertIn("2 test files together", lines[0])
         self.assertIn("tests/notes_q.md", lines[0])
         self.assertIn("tests/test_c.py", lines[0])
+        # The note is never read, so it is left to the one-at-a-time fallback.
+        self.assertIn("one at a time: tests/notes_q.md", lines[-1])
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         r = run_cli("--root", self.repo, "verify-all")
         self.assertEqual(r.returncode, 1)
@@ -1198,6 +1210,19 @@ class MigrationTests(unittest.TestCase):
         commit(self.repo, "chore(sdd): migrate to marker 6", {"docs/.sdd-version": "6\n"})
         r = self.cli("status")
         self.assertEqual(r.stdout.splitlines(), ["backfill\tpass", "spec\t1\t2"])
+
+    def test_gate_backfill_batches_the_collection_probe(self):
+        # Every test file naming a criterion is probed for a backfill: overwritten
+        # together, and proven by the command's output rather than one run each.
+        self.backfilled()
+        lines = []
+        r = run_gate(self.repo, "backfill", announce=lines.append)
+        self.assertEqual(r.status, "pass", r.checks)
+        self.assertEqual(r.probed, ["tests/test_app.py", "tests/test_pricing.py"])
+        self.assertIn("2 test files together", lines[0])
+        self.assertIn("git checkout -- tests/test_app.py tests/test_pricing.py", lines[0])
+        self.assertIn("round 1", lines[1])
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
     def test_status_counts_the_areas_left(self):
         # Before the plan: every area the backfill adds criteria to is left.

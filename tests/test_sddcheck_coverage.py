@@ -1,9 +1,11 @@
 """Tests for gate check 2: the whole specification is named by tests, and only the
 change's tests are probed."""
+import gc
 import signal
 import subprocess
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -178,7 +180,9 @@ class TouchedIdsTests(unittest.TestCase):
         self.assertEqual(touched_ids(delta, change), {"AC-p-1", "AC-p-2", "AC-p-4"})
 
 
-class ProbeTests(CoverageBase):
+class ProbeBase(CoverageBase):
+    """Three committed test files, each naming one criterion of area `p`."""
+
     def setUp(self):
         super().setUp()
         self.repo = make_repo(self.tmp)
@@ -197,6 +201,8 @@ class ProbeTests(CoverageBase):
     def probe(self, ids, announce=None):
         return probe_collection(self.repo, load_config(self.repo), ids, announce)
 
+
+class ProbeTests(ProbeBase):
     def test_probe_runs_only_on_files_naming_touched_ids(self):
         lines = []
         self.assertEqual(self.probe({"AC-p-3"}, lines.append), [])
@@ -286,6 +292,223 @@ class ProbeTests(CoverageBase):
         self.probe({"AC-p-1"})
         after = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
         self.assertEqual(after, before)
+
+
+# Loads every tests/*.py file in its own interpreter and lets each failure print its
+# traceback, which quotes the offending line: every corrupted file's line is echoed,
+# and the command exits non-zero if any file failed to parse.
+ECHO_ALL = (
+    "s=0; for f in tests/*.py; do "
+    "python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' \"$f\" 2>&1 || s=1; "
+    "done; exit $s"
+)
+# The same, but stopping at the first file that fails, as many runners do.
+FIRST_ERROR = (
+    "for f in tests/*.py; do "
+    "python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' \"$f\" 2>&1 || exit 1; "
+    "done"
+)
+# Fails on a corrupted file but prints nothing about it.
+SILENT = COLLECTING_COMMAND + " 2>/dev/null"
+PROBED = ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py")
+
+
+class BatchedProbeTests(ProbeBase):
+    """The batched probe (a backfill's gate, verify-all): every file is overwritten at
+    once with a line carrying a token of its own, and a failing run whose output holds
+    a file's token proves the command read that file."""
+
+    ALL = {"AC-p-1", "AC-p-2", "AC-p-3"}
+
+    def batched(self, ids, announce=None):
+        """Run the batched probe; return (findings, number of test-command runs)."""
+        real, runs = subprocess.run, []
+
+        def spy(cmd, *args, **kwargs):
+            if kwargs.get("shell"):
+                runs.append(cmd)
+            return real(cmd, *args, **kwargs)
+
+        with mock.patch.object(sddcheck.subprocess, "run", spy):
+            found = probe_collection(
+                self.repo, load_config(self.repo), ids, announce, batched=True
+            )
+        return found, len(runs)
+
+    def assert_untouched(self, before):
+        for rel, data in before.items():
+            self.assertEqual((self.repo / rel).read_bytes(), data, rel)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def snapshot(self):
+        return {rel: (self.repo / rel).read_bytes() for rel in PROBED}
+
+    def test_an_echoing_command_proves_every_file_in_one_run(self):
+        set_test_command(self.repo, ECHO_ALL)
+        before, lines = self.snapshot(), []
+        self.assertEqual(self.batched(self.ALL, lines.append), ([], 1))
+        # Announced before anything is touched: how many, together, and the recovery.
+        self.assertIn("3 test files together", lines[0])
+        self.assertIn("git checkout -- " + " ".join(PROBED), lines[0])
+        self.assertIn("round 1", lines[1])
+        self.assertEqual(len(lines), 2)
+        self.assert_untouched(before)
+
+    def test_a_command_stopping_at_the_first_error_needs_a_round_per_file(self):
+        set_test_command(self.repo, FIRST_ERROR)
+        before, lines = self.snapshot(), []
+        self.assertEqual(self.batched(self.ALL, lines.append), ([], 3))
+        self.assertIn("round 3", lines[-1])
+        self.assert_untouched(before)
+
+    def test_a_file_the_command_does_not_read_is_still_a_finding(self):
+        write_area(self.repo, "p", {1: "one", 2: "two", 3: "three", 4: "four"})
+        commit(self.repo, "test: notes", {"tests/NOTES.md": "AC-p-4 is checked by hand\n"})
+        set_test_command(self.repo, ECHO_ALL)
+        ids = {"AC-p-1", "AC-p-2", "AC-p-4"}
+        today = self.probe(ids)
+        self.assertEqual(today, [
+            "tests/NOTES.md names criteria but the test command does not run it",
+            "AC-p-4 is named only by test files the test command does not run",
+        ])
+        # Round 1 proves the two Python files; round 2 (the note alone) exits 0 and
+        # proves nothing; the note is then probed on its own, as today.
+        lines = []
+        self.assertEqual(self.batched(ids, lines.append), (today, 3))
+        self.assertIn("one at a time", lines[-1])
+        self.assertIn("tests/NOTES.md", lines[-1])
+
+    def test_a_command_failing_silently_falls_back_to_one_at_a_time(self):
+        set_test_command(self.repo, SILENT)
+        before = self.snapshot()
+        # One round proving nothing, then each file on its own: one run more than today.
+        self.assertEqual(self.batched(self.ALL), ([], 4))
+        self.assert_untouched(before)
+
+    def test_tokens_in_the_output_of_a_passing_run_prove_nothing(self):
+        # `cat` prints every token but exits 0: the round does not count, and each
+        # file probed on its own leaves the command passing, so each is a finding.
+        set_test_command(self.repo, "cat tests/*.py")
+        today = self.probe(self.ALL)
+        self.assertEqual(len(today), 6)
+        self.assertEqual(self.batched(self.ALL), (today, 4))
+
+    def test_a_command_ignoring_every_file_gives_todays_findings(self):
+        set_test_command(self.repo, "true")
+        today = self.probe(self.ALL)
+        self.assertEqual(self.batched(self.ALL), (today, 4))
+
+    def test_the_paths_in_the_output_prove_nothing(self):
+        # The command names every probed path and fails, but never reads a file: the
+        # token is not derived from the path, so nothing is proven and the batch falls
+        # back. The first line of the poisoned file is kept to show what was written.
+        seen = self.tmp.parent / "seen.txt"
+        set_test_command(
+            self.repo, f"head -1 tests/test_a.py >> '{seen}'; echo {' '.join(PROBED)}; exit 1"
+        )
+        self.assertEqual(self.batched(self.ALL), ([], 4))
+        poisoned = seen.read_text().splitlines()[0]
+        self.assertIn("collection probe", poisoned)
+        self.assertNotIn("test_a", poisoned)
+
+    def test_a_file_is_proven_only_by_its_own_token(self):
+        # Tokens are injectable: the command echoes the second file's token in every
+        # run, so only that file is proven by output; the others fall back.
+        tokens = iter(["tok-one", "tok-two", "tok-three"])
+        set_test_command(self.repo, "echo tok-two; exit 1")
+        lines = []
+        with mock.patch.object(sddcheck, "_probe_token", lambda: next(tokens)):
+            found, runs = self.batched(self.ALL, lines.append)
+        self.assertEqual((found, runs), ([], 4))
+        self.assertIn("1 proven", lines[1])
+        self.assertIn("tests/test_a.py tests/test_c.py", lines[-1])
+
+    def test_each_file_carries_its_own_token_on_the_offending_line(self):
+        out = self.tmp.parent / "out.txt"
+        tokens = iter(["tok-one", "tok-two", "tok-three"])
+        set_test_command(self.repo, f"cat {' '.join(PROBED)} > '{out}'; cat '{out}'; exit 1")
+        with mock.patch.object(sddcheck, "_probe_token", lambda: next(tokens)):
+            self.assertEqual(self.batched(self.ALL), ([], 1))
+        written = out.read_text().splitlines()
+        self.assertEqual(len(written), 3)
+        for line, token in zip(written, ("tok-one", "tok-two", "tok-three")):
+            self.assertTrue(line.startswith(")]}>"), line)
+            self.assertIn(f"collection probe {token}", line)
+
+    def test_a_repeated_token_is_refused_before_any_file_is_touched(self):
+        before = self.snapshot()
+        with mock.patch.object(sddcheck, "_probe_token", lambda: "same"):
+            with self.assertRaises(SddError):
+                self.batched(self.ALL)
+        self.assert_untouched(before)
+
+    def test_every_file_is_restored_when_the_test_command_raises(self):
+        before = self.snapshot()
+        real = subprocess.run
+
+        def fake(cmd, *args, **kwargs):
+            if kwargs.get("shell"):
+                raise OSError("the shell vanished")
+            return real(cmd, *args, **kwargs)
+
+        with mock.patch.object(sddcheck.subprocess, "run", fake):
+            with self.assertRaises(SddError):
+                probe_collection(self.repo, load_config(self.repo), self.ALL, batched=True)
+        self.assert_untouched(before)
+
+    def test_a_signal_mid_batch_restores_every_file(self):
+        for sig in ("TERM", "HUP"):
+            with self.subTest(sig=sig):
+                set_test_command(
+                    self.repo,
+                    "if grep -q 'collection probe' tests/test_a.py; "
+                    f"then kill -{sig} $PPID; sleep 5; fi",
+                )
+                before = self.snapshot()
+                with self.assertRaises(SddError) as ctx:
+                    self.batched(self.ALL)
+                self.assertIn("interrupted", str(ctx.exception))
+                self.assert_untouched(before)
+
+    def test_an_interrupt_mid_batch_restores_every_file(self):
+        # SIGINT raises KeyboardInterrupt, which the restore lets through.
+        set_test_command(
+            self.repo,
+            "if grep -q 'collection probe' tests/test_a.py; then kill -INT $PPID; sleep 5; fi",
+        )
+        before = self.snapshot()
+        # subprocess.run kills the shell on KeyboardInterrupt without reaping it, so
+        # its Popen warns when collected: collect it here, warning silenced.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            with self.assertRaises(KeyboardInterrupt):
+                self.batched(self.ALL)
+            gc.collect()
+        self.assert_untouched(before)
+
+    def test_a_mode_the_command_changed_is_restored(self):
+        path = self.repo / "tests/test_a.py"
+        path.chmod(0o755)
+        commit(self.repo, "test: executable", {})
+        set_test_command(self.repo, "chmod 644 tests/test_a.py; " + ECHO_ALL)
+        before = self.snapshot()
+        self.assertEqual(self.batched(self.ALL), ([], 1))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+        self.assert_untouched(before)
+
+    def test_the_previous_signal_handlers_are_put_back(self):
+        set_test_command(self.repo, ECHO_ALL)
+        before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        self.batched(self.ALL)
+        after = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP))
+        self.assertEqual(after, before)
+
+    def test_the_default_probe_overwrites_one_file_at_a_time(self):
+        set_test_command(self.repo, ECHO_ALL)
+        lines = []
+        self.assertEqual(self.probe(self.ALL, lines.append), [])
+        self.assertIn("in turn", lines[0])
+        self.assertNotIn("together", lines[0])
 
 
 if __name__ == "__main__":

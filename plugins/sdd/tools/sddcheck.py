@@ -29,7 +29,9 @@ Usage:
         run all four checks, write report.md, print a summary (exit 0 only when the
         report reads `pass`; any error marks an existing report `fail`). The base is
         the note's `base:`; a `--base` must name that same commit (any other base
-        changes what the checks judge)
+        changes what the checks judge). Its collection probe overwrites the test
+        files naming a criterion the change touched one at a time, one run each; for
+        the change `backfill` (every criterion) it is batched, as in verify-all
     sddcheck.py [--root DIR] unfinished CHANGE [--base SHA]
         print chunk work a dead run left after the last boundary commit (plan, close,
         amend plan, reclassify sabotage entries, land review finding, re-plan), also
@@ -38,7 +40,12 @@ Usage:
         earlier one only searches further back)
     sddcheck.py [--root DIR] verify-all
         coverage plus the collection probe over every test file naming a criterion,
-        for a scheduled or CI run (exit 1 on any finding); the gate does not run it
+        for a scheduled or CI run (exit 1 on any finding); the gate does not run it.
+        The probe is batched: every file is overwritten at once, each with a line
+        carrying a token of its own, and a failing run whose output holds a file's
+        token proves that file read; rounds repeat over the unproven files until one
+        proves none, and those left are then probed one at a time (at most one run
+        more than probing each file alone; usually one or two runs in all)
     sddcheck.py --help
 
 `--root` is the repository root (default: the current directory). Every subcommand
@@ -85,7 +92,9 @@ import argparse
 import hashlib
 import json
 import re
+import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tomllib
@@ -1183,71 +1192,207 @@ def probe_targets(root: Path, cfg: Config, ids: set[str]) -> dict[str, set[str]]
     }
 
 
+def _probe_token() -> str:
+    """A fresh token for one file of one batched probe: 128 random bits, so no
+    project's own output holds it by chance. Not derived from the file's path (a runner
+    that prints paths proves nothing). A module function so that tests can replace it.
+    """
+    return f"sddprobe{secrets.token_hex(16)}"
+
+
+def _poison(token: str) -> bytes:
+    """What the batched probe writes over a test file: `_UNLOADABLE`'s shape, with
+    `token` on the offending line, so a runner that quotes the line it cannot parse
+    prints the token."""
+    return (
+        b")]}>'\"`(((<<sdd collection probe "
+        + token.encode("ascii")
+        + b": this file must fail to load\n"
+    )
+
+
+@dataclass
+class _Original:
+    """A test file's bytes and permission bits, taken before the probe touches it."""
+
+    data: bytes
+    mode: int
+
+
+def _snapshot(path: Path) -> _Original:
+    return _Original(path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+
+
+def _restore(root: Path, rel: str, original: _Original) -> None:
+    """Put back a probed file's bytes and mode, and prove it (SddError if it did not
+    hold): the gate must never leave a test file changed."""
+    path = root / rel
+    try:
+        path.write_bytes(original.data)
+        if stat.S_IMODE(path.stat().st_mode) != original.mode:
+            path.chmod(original.mode)  # the test command changed it
+        held = (
+            path.read_bytes() == original.data
+            and stat.S_IMODE(path.stat().st_mode) == original.mode
+        )
+    except OSError:
+        held = False
+    if not held:
+        raise SddError(f"could not restore {rel} after the collection probe")
+
+
+def _run_probe_command(root: Path, cfg: Config, what: str) -> subprocess.CompletedProcess[bytes]:
+    """One run of the test command for the probe, output captured. `what` names the
+    run in the error when the command cannot be started."""
+    try:
+        # subprocess.run kills the child when an exception (ours) interrupts it.
+        return subprocess.run(cfg.test_command, shell=True, cwd=root, capture_output=True)
+    except OSError as exc:
+        raise SddError(f"cannot run the test command while probing {what}: {exc}") from None
+
+
+def _probe_one_at_a_time(root: Path, cfg: Config, rels: list[str]) -> set[str]:
+    """Overwrite each file of `rels` in turn with `_UNLOADABLE` for one run of the test
+    command; return the files whose corruption left the command passing (not run)."""
+    unrun: set[str] = set()
+    for rel in rels:
+        original = _snapshot(root / rel)
+        try:
+            (root / rel).write_bytes(_UNLOADABLE)
+            done = _run_probe_command(root, cfg, rel)
+        except OSError as exc:
+            raise SddError(f"cannot overwrite {rel} for the collection probe: {exc}") from None
+        finally:
+            _restore(root, rel, original)  # whatever happened above
+        if done.returncode == 0:
+            unrun.add(rel)
+    return unrun
+
+
+def _probe_in_batches(root: Path, cfg: Config, rels: list[str], say) -> list[str]:
+    """The batched rounds: return the files of `rels` the command's output did not prove.
+
+    Every file is overwritten at once with `_poison` of a token of its own. Each round
+    runs the test command once; when it exits non-zero, a file whose token is in the
+    captured output (stdout and stderr) is proven read, and is restored. The rest stay
+    overwritten for the next round (many runners stop at the first error). The rounds
+    end when every file is proven or a round proves none. A round that exits 0 proves
+    none, even when tokens appear in its output: the command read those files yet
+    passed, which only the one-at-a-time probe can judge (and with nothing failing, the
+    files still overwritten may also be ones it never reads). Each round costs one run
+    and, but for the last, proves at least one file, so with the one-at-a-time probe of
+    what is left the whole costs at most one run more than probing every file alone.
+    Every overwritten file is restored on the way out, whatever happens.
+    """
+    originals = {rel: _snapshot(root / rel) for rel in rels}
+    tokens = {rel: _probe_token() for rel in rels}
+    if len(set(tokens.values())) != len(tokens):
+        raise SddError("the collection probe drew the same token twice; run it again")
+    overwritten: list[str] = []
+    left = list(rels)
+    try:
+        for rel in rels:
+            overwritten.append(rel)  # first, so a partial write is restored too
+            try:
+                (root / rel).write_bytes(_poison(tokens[rel]))
+            except OSError as exc:
+                raise SddError(f"cannot overwrite {rel} for the collection probe: {exc}") from None
+        round_no = 0
+        while left:
+            round_no += 1
+            done = _run_probe_command(root, cfg, f"{len(left)} files together")
+            output = (done.stdout + done.stderr).decode("utf-8", errors="replace")
+            proven = (
+                [rel for rel in left if tokens[rel] in output] if done.returncode != 0 else []
+            )
+            say(
+                f"collection probe round {round_no}: {len(left)} test files overwritten, "
+                f"test command exit {done.returncode}, {len(proven)} proven read by "
+                "their token in its output"
+            )
+            if not proven:
+                break
+            for rel in proven:
+                _restore(root, rel, originals[rel])
+                overwritten.remove(rel)
+            left = [rel for rel in left if rel not in proven]
+    finally:
+        # Try every file before reporting one that would not restore.
+        failed = None
+        for rel in overwritten:
+            try:
+                _restore(root, rel, originals[rel])
+            except SddError as exc:
+                failed = failed or exc
+        if failed is not None:
+            raise failed
+    return left
+
+
 def probe_collection(
-    root: Path, cfg: Config, ids: set[str], announce=None
+    root: Path, cfg: Config, ids: set[str], announce=None, batched: bool = False
 ) -> list[str]:
     """The collection probe of gate check 2: its findings.
 
     Check 2 counts a criterion as covered when a test file names it, but a file the
     test command never runs (a wrong name for the runner, a note under the test globs)
-    covers nothing. The probe costs one whole-suite run per file, so it runs only on
-    the tracked test files naming one of `ids` (the criteria a change touched). Each
-    such file is, in turn, overwritten in place with `_UNLOADABLE` while the test command runs, and the
-    command must then exit non-zero. A file whose corruption leaves the command passing
-    is a finding, and the ids of `ids` named only in such files count as uncovered (added
-    after the file findings, in area then number order). The original bytes are restored in a
-    `finally`, and the restore is verified by hash (SddError if it did not hold).
+    covers nothing. The probe runs on the tracked test files naming one of `ids` (the
+    criteria a change touched; every criterion for a backfill and for verify-all).
+    One at a time (the default), each such file is, in turn, overwritten in place with
+    `_UNLOADABLE` while the test command runs, and the command must then exit non-zero:
+    one whole-suite run per file. `batched` (a backfill's gate, verify-all) first runs
+    `_probe_in_batches`, which proves files read from the command's output in a run or
+    two, and then probes one at a time only the files it did not prove, so the findings
+    are those of the one-at-a-time probe. A file whose corruption leaves the command
+    passing is a finding, and the ids of `ids` named only in such files count as
+    uncovered (added after the file findings, in area then number order). Every file's
+    bytes and mode are restored in a `finally` and the restore is verified (SddError
+    if it did not hold).
     The caller runs this only on a clean tree whose test command passes, so a
-    non-zero exit can only come from the corrupted file.
+    non-zero exit can only come from the corrupted files.
     For the probe's duration SIGTERM and SIGHUP raise instead of killing the process,
-    so the restore still runs (then SddError, "interrupted"); the previous handlers
-    are put back afterwards. SIGKILL cannot be caught, so before the first overwrite
-    `announce` (when given) receives one line naming the files and the
-    `git checkout` that recovers them.
+    so the restore still runs (then SddError, "interrupted"); SIGINT's
+    KeyboardInterrupt passes through the same `finally`; the previous handlers are put
+    back afterwards. SIGKILL cannot be caught, so before the first overwrite `announce`
+    (when given) receives one line naming the files, how they are overwritten, and the
+    `git checkout` that recovers them; the batched probe also announces each round and
+    the fallback.
     """
     by_file = probe_targets(root, cfg, ids)
-    if by_file and announce is not None:
-        paths = " ".join(by_file)
-        announce(
-            f"collection probe: overwriting in turn {paths}; "
+    say = announce if announce is not None else (lambda _line: None)
+    rels = list(by_file)
+    if rels:
+        paths = " ".join(rels)
+        how = (
+            f"overwriting {len(rels)} test files together, then one at a time any the "
+            f"output does not prove read: {paths}"
+            if batched
+            else f"overwriting in turn {paths}"
+        )
+        say(
+            f"collection probe: {how}; "
             f"if this gate is killed, recover them with: git checkout -- {paths}"
         )
-    findings: list[str] = []
-    run_ids: set[str] = set()
-    unrun_ids: set[str] = set()
     previous = _trap_termination()
     try:
-        for rel, ids in by_file.items():
-            path = root / rel
-            original = path.read_bytes()
-            digest = hashlib.sha256(original).hexdigest()
-            try:
-                path.write_bytes(_UNLOADABLE)
-                # subprocess.run kills the child when an exception (ours) interrupts it.
-                done = subprocess.run(
-                    cfg.test_command, shell=True, cwd=root, capture_output=True
-                )
-            except OSError as exc:
-                raise SddError(
-                    f"cannot run the test command while probing {rel}: {exc}"
-                ) from None
-            finally:
-                # Restore whatever happened above, and prove it: the gate must never
-                # leave a test file changed.
-                path.write_bytes(original)
-                if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                    raise SddError(f"could not restore {rel} after the collection probe")
-            if done.returncode == 0:
-                findings.append(f"{rel} names criteria but the test command does not run it")
-                unrun_ids |= ids
-            else:
-                run_ids |= ids
+        if batched and rels:
+            rels = _probe_in_batches(root, cfg, rels, say)
+            if rels:
+                say(f"collection probe: probing one at a time: {' '.join(rels)}")
+        unrun = _probe_one_at_a_time(root, cfg, rels)
     except _Terminated as exc:
         # Caught here, not per file, so a signal between two files is handled too;
-        # the inner `finally` has already restored the file being probed.
+        # the inner `finally` blocks have already restored every file overwritten.
         raise SddError(f"interrupted by signal {exc.args[0]}; test files restored") from None
     finally:
         _restore_handlers(previous)
+    findings = [
+        f"{rel} names criteria but the test command does not run it"
+        for rel in by_file
+        if rel in unrun
+    ]
+    run_ids = set().union(*(named for rel, named in by_file.items() if rel not in unrun))
+    unrun_ids = set().union(*(named for rel, named in by_file.items() if rel in unrun))
     findings += [
         f"{ac} is named only by test files the test command does not run"
         for ac in sorted(unrun_ids - run_ids, key=_id_key_str)
@@ -2179,7 +2324,8 @@ def run_gate(
     licenses the history check, and names the
     criteria the collection probe checks (`touched_ids`). The probe (`probe_collection`)
     adds to the coverage check and runs only when the tests, coverage and integrity
-    checks found nothing: it costs a whole-suite run per file, it needs a passing test
+    checks found nothing: it costs a whole-suite run per file (batched for the change
+    `backfill`, whose delta reaches every naming file), it needs a passing test
     command so that a failure can only come from the overwritten file, and a clean tree
     so that the announced `git checkout` recovery loses nothing.
     """
@@ -2214,7 +2360,11 @@ def run_gate(
     if not (checks["tests"] or checks["coverage"] or checks["integrity"]):
         ids = touched_ids(delta, note)
         probed = list(probe_targets(root, cfg, ids))
-        checks["coverage"] += probe_collection(root, cfg, ids, announce)
+        # A backfill's delta adds every criterion, so it probes every naming file:
+        # batched, as verify-all is. Any other change probes a few, one at a time.
+        checks["coverage"] += probe_collection(
+            root, cfg, ids, announce, batched=note.name == BACKFILL
+        )
     status = "pass" if not any(checks.values()) else "fail"
     # Record the resolved shas, not the ref names as passed: a branch name moves.
     changed = _changed_tests(root, cfg, base_sha, head_sha)
@@ -2226,7 +2376,8 @@ def verify_all(root: Path, cfg: Config, announce=None) -> list[str]:
 
     The gate probes only files naming a criterion its change touched; this probes every
     tracked test file naming any criterion of the specification, for a scheduled or CI
-    run. Findings: `check_coverage`'s, then the probe's. The probe needs a passing test
+    run, with the batched probe (`_probe_in_batches`, then one at a time for what it
+    leaves). Findings: `check_coverage`'s, then the probe's. The probe needs a passing test
     command and a clean tree (see `run_gate`), so a failing command (`test command
     exits <code>; the collection probe needs a passing suite`) or an uncommitted path
     (`working tree has uncommitted changes: <path>`) is a finding instead, and the
@@ -2245,7 +2396,9 @@ def verify_all(root: Path, cfg: Config, announce=None) -> list[str]:
         )
     if blockers:
         return findings + blockers
-    return findings + probe_collection(root, cfg, set(_spec_ids(spec)), announce)
+    return findings + probe_collection(
+        root, cfg, set(_spec_ids(spec)), announce, batched=True
+    )
 
 
 def _gate_section(result: GateResult) -> str:
@@ -2379,7 +2532,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sabotage = sub.add_parser("sabotage", help="print each open sabotage-ledger entry")
     sabotage.add_argument("change")
     gate = sub.add_parser(
-        "gate", help="run all four checks, write report.md, exit 0 only on pass"
+        "gate",
+        help="run all four checks, write report.md, exit 0 only on pass "
+        "(the probe is batched for the change backfill)",
     )
     gate.add_argument("change")
     gate.add_argument(
@@ -2394,7 +2549,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub.add_parser(
         "verify-all",
-        help="coverage plus the collection probe over every test file naming a criterion",
+        help="coverage plus the collection probe, batched, over every test file naming "
+        "a criterion",
     )
     return parser
 

@@ -119,7 +119,11 @@ its features covered) into a scratch directory (`git clone <project>
 <scratch>/<name>`; never in the original) and work on a separate branch. If its
 suite is slow, commit `focused_test_command` in `.sdd/config.toml` first, as its
 own commit. Run `/sdd:migrate`, approve the derived specification, then
-`/sdd:backfill`, settling each dispute and unspecified entry. It passes when
+`/sdd:backfill`, settling each dispute and unspecified entry. `gate backfill`
+batches its collection probe: record how many rounds its `collection probe
+round` lines show against the number of files it listed, and whether it fell
+back to one run per file (a runner that echoes no unparseable line does), since
+that decides how long the gate takes on a slow suite. It passes when
 `sddcheck.py status` prints a `migrating` line from the first commit that
 tracks the index `docs/sdd/spec/README.md`, an area file or the backfill note
 (normally `chore(sdd): lay out the specification`) until `gate backfill` passes, and `docs/.sdd-version` reads `6` only

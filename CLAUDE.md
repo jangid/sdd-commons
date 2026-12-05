@@ -85,7 +85,11 @@ the authority. It first requires the note approved, `contract_sha256` current an
    collection probe (overwrite each naming file in turn, expect the command to
    fail, restore) runs only on files naming a criterion the change added or
    modified or a defect names; `verify-all` probes every naming file, for CI,
-   and is not part of the gate. An empty specification is not a finding.
+   and is not part of the gate. `verify-all` and the gate of `backfill` batch the
+   probe: every file overwritten at once with a line holding its own token, a
+   file proven read when its token is in a failing run's output, rounds over the
+   unproven until one proves none, then those left one at a time (at most one
+   run more). An empty specification is not a finding.
 3. A test file that existed at the base changes only in a `test(<change>):`
    commit, and only if at the base it named a criterion the delta modifies or
    removes or a defect names, or it is listed under `## Other tests that change`.
@@ -200,7 +204,9 @@ rebase onto the default branch, move `base:` and re-approve (a merge fails the
 gate for good; whether to exempt it is open), while ones in different areas
 need nothing; any `.sdd/config.toml` edit after a change's base fails the gate
 (in a backfill only a branch rewrite can put it before the base); the run
-stops at its first pause; `verify-all` is not part of the gate; test
+stops at its first pause; `verify-all` is not part of the gate; the batched
+probe accepts a file whose token a failing run printed, even if the runner
+only warned about it, and a silent runner falls back to a run per file; test
 configuration outside the test globs is not protected; a coverage failure is
 not repaired automatically; a re-plan of one chunk during a build cannot
 change its `Depends on:` and an additive amendment only appends chunks (only a

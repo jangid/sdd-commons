@@ -117,9 +117,11 @@ stop; never re-run the gate unchanged.
    criterion, and that a later change takes it as a `## Defects` entry.
 2. **Run the gate**:
    `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" gate backfill`. Its probe
-   runs the whole test command once per test file naming a derived criterion
-   (it lists them first): tell the operator how many, and run it in the
-   background when that may pass ten minutes.
+   covers every test file naming a derived criterion (it lists them first) and
+   is batched: usually one or two runs of the whole test command, but one per
+   file, plus one, when the runner prints nothing about a file it cannot load.
+   Tell the operator how many files, and run it in the background when even a
+   few runs may pass ten minutes.
 3. **Commit** the report as `chore(backfill): gate`, and relay the gate's output.
 4. **Only when the gate passes**, write `6` to `docs/.sdd-version` and stage by
    name every uncommitted path of the migration's own outputs (as `sdd:migrate`

@@ -398,10 +398,13 @@ class SkillShapeTest(unittest.TestCase):
         self.assertLess(text.index("## Expected failures", text.index("## Report")), gate)
 
     def test_backfill_warns_of_the_probe_cost(self):
-        # The gate probes every test file naming a derived criterion, one whole-suite
-        # run each; check 2 is not weakened, the operator is told.
+        # The gate probes every test file naming a derived criterion, batched, but
+        # one whole-suite run each (plus one) when the runner echoes nothing; the
+        # operator is told.
         flat = " ".join(skill_text("backfill").split())
-        self.assertIn("once per test file naming a derived criterion", flat)
+        self.assertIn("every test file naming a derived criterion", flat)
+        self.assertIn("is batched", flat)
+        self.assertIn("one per file, plus one", flat)
         self.assertIn("in the background", flat)
 
     def test_status_reads_a_migration(self):
