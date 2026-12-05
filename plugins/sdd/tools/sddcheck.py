@@ -1638,6 +1638,25 @@ def builds_nothing(delta: Delta, change: Change) -> bool:
     return not (delta.added or delta.modified or delta.removed or change.defects)
 
 
+def built_paths(root: Path, cfg: Config, base: str, head: str) -> list[str]:
+    """Findings for a change that builds nothing: each path `base..head` touches that
+    matches a source or a test glob (`the contract has nothing to build, but <path>
+    changed`), in diff order; a rename yields both its paths.
+
+    The "nothing to build" exemption (no chunk, no ledger) is sound only while nothing
+    was built: a source or test edit on such a branch would otherwise reach the gate
+    with no chunk, no sabotage and no review behind it. The area files, the note, the
+    plan and the ledger match neither glob in a sound configuration.
+    """
+    globs = [_glob_regex(g) for g in cfg.source_globs + cfg.test_globs]
+    found: list[str] = []
+    for _status, paths in _name_status(root, base, head):
+        for rel in paths:
+            if any(g.fullmatch(rel) for g in globs):
+                found.append(f"the contract has nothing to build, but {rel} changed")
+    return found
+
+
 def _builds_nothing_on_disk(root: Path, change: str) -> bool:
     """`builds_nothing` for `change` as it stands, measured from its note's base."""
     note = load_change(root, change)
@@ -1881,7 +1900,8 @@ def run_gate(
     output captured; a non-zero exit reports `exit <code>` (127
     when the shell cannot find the command). The coverage check is `check_coverage`
     over the whole specification. The integrity check is `check_history` over
-    `base..HEAD`, plus the approved-state findings (`_approved_state`), plus one
+    `base..HEAD`, plus the approved-state findings (`_approved_state`), plus, for a
+    contract that builds nothing, every source or test path it changed (`built_paths`), plus one
     finding per uncommitted path: the other checks read the working tree, so the tree
     must be exactly what HEAD holds for the history check to speak for it. The sabotage
     check is `check_sabotage`.
@@ -1906,6 +1926,9 @@ def run_gate(
         raise SddError(f"cannot run the test command: {exc}") from None
     integrity = check_history(root, cfg, note, base_sha, head_sha, delta)
     integrity += _approved_state(root, note, delta)
+    if builds_nothing(delta, note):
+        # Exempt from chunks and sabotage, so it may carry no source or test change.
+        integrity += built_paths(root, cfg, base_sha, head_sha)
     integrity += [
         f"working tree has uncommitted changes: {p}" for p in _dirty_paths(root, change)
     ]

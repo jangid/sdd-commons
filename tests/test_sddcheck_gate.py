@@ -458,6 +458,33 @@ class ApprovedStateTests(GateBase):
         self.assertEqual(check_sabotage(self.repo, "l"), [])
         self.assertEqual(run_gate(self.repo, "l").status, "pass")
 
+    def test_a_left_open_only_change_may_not_change_source(self):
+        # Its exemption from chunks and sabotage holds only while nothing was built:
+        # a source edit on its branch would reach the gate with no test or sabotage.
+        self.passing()
+        self.left_open_only("l", ["the wording of errors"])
+        commit(self.repo, "feat(l): sneak", {"src/app.py": "x = 2\n"})
+        self.assertEqual(
+            self.integrity("l"), ["the contract has nothing to build, but src/app.py changed"]
+        )
+        self.assertEqual(run_gate(self.repo, "l").status, "fail")
+
+    def test_a_left_open_only_change_may_not_add_a_test(self):
+        self.passing()
+        self.left_open_only("l", ["the wording of errors"])
+        commit(self.repo, "test(l): extra", {"tests/test_l.py": "# AC-p-1\n"})
+        self.assertEqual(
+            self.integrity("l"), ["the contract has nothing to build, but tests/test_l.py changed"]
+        )
+
+    def test_a_left_open_only_change_with_only_its_documents_is_clean(self):
+        # The area file, the note, the plan and the ledger are its own documents: they
+        # match neither glob, so they are no finding.
+        self.passing()
+        self.left_open_only("l", ["the wording of errors"], ledger=[])
+        commit(self.repo, "docs: a note", {"docs/notes.md": "prose\n"})
+        self.assertEqual(self.integrity("l"), [])
+
     def test_removing_a_left_open_line_alone_also_needs_no_chunk(self):
         self.passing()
         self.left_open_only("a", ["the order of results"])  # adds the line
