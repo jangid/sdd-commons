@@ -57,7 +57,8 @@ Phases of a change, in the order they are decided (first match wins):
     built, then the report's own status (pass | fail).
     Before all of these, a report reading `pass` whose `head:` is HEAD or an ancestor
     of it is judged at that head (the note, plan and delta there): if it holds there
-    the phase is `pass`, whatever later commits (a stacked change, a merge) added. This
+    and the note on disk is still approved with the same hash, the phase is `pass`,
+    whatever later commits (a stacked change, a merge) added. This
     is the known limit "a `pass` is not re-checked against later commits" made
     explicit; the gate itself always measures the working tree.
 
@@ -705,7 +706,10 @@ def _passed_at_head(root: Path, change: str) -> bool:
     the recorded hash would read stale there. So a report saying `status: pass` whose
     `head:` is HEAD or an ancestor of HEAD is judged at that head: the note and plan as
     they were there, the delta `base..head`. The hash must match, the plan be current
-    and fully ticked (or empty, for a contract with nothing to build). Anything else
+    and fully ticked (or empty, for a contract with nothing to build), and the note in
+    the working tree still read `status: approved` with that same `contract_sha256`
+    (an amendment sets it back to draft first; approving again changes the hash; an
+    amendment's area edits alone cannot be told from a later change's). Anything else
     (no such head, not an ancestor, a mismatch, an unreadable file) is False, and the
     caller reads the working tree as before. The gate never uses this: it always
     measures the working tree at the change's tip.
@@ -737,6 +741,15 @@ def _passed_at_head(root: Path, change: str) -> bool:
     if note.status != "approved" or note.contract_sha256 != _hash_contract(delta, note, base_sha):
         return False
     if plan.contract_sha256 != note.contract_sha256:
+        return False
+    # The note as it stands must still carry that approval: an amendment begins by
+    # setting it back to draft (sdd:spec), and approving again writes a new hash, so
+    # either makes the pass at the head no longer the change's state.
+    try:
+        now = load_change(root, change)
+    except SddError:
+        return False
+    if now.status != "approved" or now.contract_sha256 != note.contract_sha256:
         return False
     if not plan.chunks:
         return builds_nothing(delta, note)

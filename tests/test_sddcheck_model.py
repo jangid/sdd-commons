@@ -432,6 +432,21 @@ class StackedPassTests(unittest.TestCase):
                                                   note.read_text() + "\n## Notes\n\nLate.\n"})
         self.assertEqual(change_phase(self.repo, "a"), "pass")
 
+    def test_a_passed_change_set_back_to_draft_reads_draft(self):
+        # sdd:spec begins an amendment by setting the note back to draft: the working
+        # tree's note must agree with the one at the head for the pass to stand.
+        self.finish("a", {1: "one", 2: "two"})
+        note = self.repo / "docs/sdd/changes/a/change.md"
+        note.write_text(note.read_text().replace("status: approved", "status: draft"))
+        self.assertEqual(change_phase(self.repo, "a"), "draft")
+
+    def test_a_passed_change_amended_and_approved_again_is_not_pass(self):
+        # A new contract hash at HEAD: read the working tree, where the plan is stale.
+        self.finish("a", {1: "one", 2: "two"})
+        write_area(self.repo, "p", {1: "one", 2: "two, amended"})
+        approve(self.repo, "a")
+        self.assertEqual(change_phase(self.repo, "a"), "plan-stale")
+
     def test_a_pass_whose_hash_fails_at_its_head_falls_back(self):
         # The report names a head where the recorded hash does not match: read as today.
         head = self.finish("a", {1: "one", 2: "two"})
