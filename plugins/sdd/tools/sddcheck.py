@@ -4,7 +4,7 @@
 Usage:
     sddcheck.py [--root DIR] status [CHANGE]    one `<change>\\t<phase>` line per change
     sddcheck.py [--root DIR] spec-hash FEATURE  print the sha256 of the feature's spec.md
-    sddcheck.py [--root DIR] ac-coverage FEATURE  print each criterion id no test names (exit 1 if any)
+    sddcheck.py [--root DIR] coverage            print criteria no test names and test tokens the spec lacks (exit 1 if any)
     sddcheck.py [--root DIR] test-integrity --role ROLE --start SHA --head REF
                                               [--feature FEATURE] [--base SHA]
                                               print each path ROLE may not change (exit 1 if any)
@@ -761,40 +761,14 @@ def _tracked_files(root: Path) -> list[str]:
     return [p for p in out.decode("utf-8", errors="replace").split("\0") if p]
 
 
-def _whole_token(core: str) -> str:
-    """Wrap regex `core` so it matches only as a whole token.
+def _tokens_by_test_file(root: Path, cfg: Config) -> dict[str, set[str]]:
+    """Each tracked test file that holds any criterion token -> the ids it names.
 
-    A match counts only when neither neighbouring character is a letter, digit or
-    hyphen, so `AC-auth-1` is not found inside `AC-auth-10`, `AC-auth-v2-1` or
-    `XAC-auth-1`. Shared by the coverage check and the implementer-token check.
-    """
-    return rf"(?<![A-Za-z0-9-]){core}(?![A-Za-z0-9-])"
-
-
-# Any acceptance-criterion token, whatever its feature: AC-<feature>-<n>.
-_ANY_AC_RE = re.compile(_whole_token(r"AC-[a-z0-9]+(?:-[a-z0-9]+)*-\d+"))
-
-
-def check_ac_coverage(root: Path, cfg: Config, spec: Spec) -> list[str]:
-    """Gate check 2: the spec's criterion ids that no tracked test file names.
-
-    Matching rule: only tracked files matching `test_globs` count (so a token in
-    source, docs or an untracked scratch file never satisfies a criterion). A token
-    matches only when neither neighbouring character is a letter, digit or hyphen,
-    so `AC-auth-1` is not found inside `AC-auth-10`, `AC-auth-v2-1` or `XAC-auth-1`.
-    Files are read as UTF-8 with undecodable bytes ignored. Returns the missing ids
-    in spec order.
-    """
-    if not spec.ac_ids:
-        return ["spec has no acceptance criteria"]  # nothing to cover is not "covered"
-    named: set[str] = set().union(*_criteria_by_test_file(root, cfg, spec).values())
-    return [ac for ac in spec.ac_ids if ac not in named]
-
-
-def _criteria_by_test_file(root: Path, cfg: Config, spec: Spec) -> dict[str, set[str]]:
-    """Each tracked test file that names at least one of the spec's criteria -> those ids.
-
-    The matching rule of `check_ac_coverage`; sorted by path so findings are stable.
+    Only tracked files matching `test_globs` count (so a token in source, docs or an
+    untracked scratch file never satisfies a criterion). A token is matched whole by
+    `TOKEN_RE`: `AC-auth-1` is not found inside `AC-auth-10`, `AC-auth-v2-1` or
+    `XAC-auth-1`. Each file is read once, as UTF-8 with undecodable bytes ignored;
+    the result is in path order so findings are stable.
     """
     found: dict[str, set[str]] = {}
     for rel in sorted(_tracked_files(root)):
@@ -805,10 +779,57 @@ def _criteria_by_test_file(root: Path, cfg: Config, spec: Spec) -> dict[str, set
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue  # an unreadable test file names nothing
-        ids = {ac for ac in spec.ac_ids if re.search(_whole_token(re.escape(ac)), text)}
+        ids = {f"AC-{m.group(1)}-{m.group(2)}" for m in TOKEN_RE.finditer(text)}
         if ids:
             found[rel] = ids
     return found
+
+
+def _id_key_str(ac: str) -> tuple[str, int]:
+    """Order id strings by area, then number as a number (AC-p-2 before AC-p-10)."""
+    area, _, number = ac[len("AC-"):].rpartition("-")
+    return (area, int(number) if number.isdigit() else 0)
+
+
+def _spec_ids(spec: dict[str, Area]) -> list[str]:
+    """Every criterion id of the specification, by area name then number."""
+    return [c.id for name in sorted(spec) for c in spec[name].criteria]
+
+
+def check_coverage(root: Path, cfg: Config, spec: dict[str, Area]) -> list[str]:
+    """Gate check 2, static part: coverage of the whole specification.
+
+    One finding per criterion (in any area) that no tracked test file names, in area
+    then number order, then one per file and id where a test file names an id the
+    specification lacks (a removed criterion's token left behind, or a typo). An
+    empty specification is itself a finding: nothing to cover is not "covered".
+    """
+    by_file = _tokens_by_test_file(root, cfg)
+    known = _spec_ids(spec)
+    if not known:
+        return ["the specification has no criteria"]
+    named: set[str] = set().union(*by_file.values())
+    findings = [f"{ac} is named by no tracked test file" for ac in known if ac not in named]
+    known_set = set(known)
+    for rel, ids in by_file.items():
+        findings += [
+            f"{rel} names {ac}, which the specification does not define (dangling)"
+            for ac in sorted(ids - known_set)
+        ]
+    return findings
+
+
+def touched_ids(delta: Delta, change: Change) -> set[str]:
+    """The ids a change makes the collection probe check: added, modified, defects.
+
+    A modified criterion counts by its id after the change; a defect is a criterion
+    the change repairs, so its tests are the ones that must really run.
+    """
+    return (
+        {c.id for c in delta.added}
+        | {after.id for _before, after in delta.modified}
+        | set(change.defects)
+    )
 
 
 # What the collection probe writes over a test file: unbalanced brackets and quotes,
@@ -855,17 +876,18 @@ def _restore_handlers(previous: dict[int, object]) -> None:
 
 
 def probe_collection(
-    root: Path, cfg: Config, spec: Spec, announce=None
-) -> tuple[list[str], list[str]]:
-    """The collection probe of gate check 2: `(findings, probed paths)`.
+    root: Path, cfg: Config, ids: set[str], announce=None
+) -> list[str]:
+    """The collection probe of gate check 2: its findings.
 
     Check 2 counts a criterion as covered when a test file names it, but a file the
     test command never runs (a wrong name for the runner, a note under the test globs)
-    covers nothing. So each tracked test file naming one of the spec's criteria is, in
-    turn, overwritten in place with `_UNLOADABLE` while the test command runs, and the
+    covers nothing. The probe costs one whole-suite run per file, so it runs only on
+    the tracked test files naming one of `ids` (the criteria a change touched). Each
+    such file is, in turn, overwritten in place with `_UNLOADABLE` while the test command runs, and the
     command must then exit non-zero. A file whose corruption leaves the command passing
-    is a finding, and the criteria named only in such files count as uncovered (added
-    after the file findings, in spec order). The original bytes are restored in a
+    is a finding, and the ids of `ids` named only in such files count as uncovered (added
+    after the file findings, in area then number order). The original bytes are restored in a
     `finally`, and the restore is verified by hash (SddError if it did not hold).
     The caller runs this only on a clean tree whose test command passes, so a
     non-zero exit can only come from the corrupted file.
@@ -875,7 +897,12 @@ def probe_collection(
     `announce` (when given) receives one line naming the files and the
     `git checkout` that recovers them.
     """
-    by_file = _criteria_by_test_file(root, cfg, spec)
+    # Only files naming a touched id are probed; each maps to the touched ids it names.
+    by_file = {
+        rel: named & ids
+        for rel, named in _tokens_by_test_file(root, cfg).items()
+        if named & ids
+    }
     if by_file and announce is not None:
         paths = " ".join(by_file)
         announce(
@@ -918,8 +945,11 @@ def probe_collection(
         raise SddError(f"interrupted by signal {exc.args[0]}; test files restored") from None
     finally:
         _restore_handlers(previous)
-    findings += [ac for ac in spec.ac_ids if ac in unrun_ids and ac not in run_ids]
-    return findings, list(by_file)
+    findings += [
+        f"{ac} is named only by test files the test command does not run"
+        for ac in sorted(unrun_ids - run_ids, key=_id_key_str)
+    ]
+    return findings
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -1282,6 +1312,8 @@ def run_gate(root: Path, feature: str, base: str, announce=None) -> GateResult:
     # Task 5: `load_spec` is gone in 2.0 (NameError if reached); the gate is rewritten
     # against the change's contract.
     spec = load_spec(root, feature)
+    # Task 5: coverage becomes `check_coverage(root, cfg, load_system_spec(root))`, and
+    # the probe takes `touched_ids(delta, change)` and returns findings only.
     try:
         done = subprocess.run(cfg.test_command, shell=True, cwd=root, capture_output=True)
     except OSError as exc:
@@ -1293,12 +1325,13 @@ def run_gate(root: Path, feature: str, base: str, announce=None) -> GateResult:
     ]
     checks = {
         "tests": [f"exit {done.returncode}"] if done.returncode != 0 else [],
-        "coverage": check_ac_coverage(root, cfg, spec),
+        "coverage": check_ac_coverage(root, cfg, spec),  # Task 5: check_coverage
         "integrity": integrity,
         "sabotage": check_sabotage(root, feature),
     }
     probed = None
     if not checks["tests"] and not checks["integrity"]:
+        # Task 5: `probe_collection(root, cfg, ids, announce)` now returns findings only.
         findings, probed = probe_collection(root, cfg, spec, announce)
         checks["coverage"] += [f for f in findings if f not in checks["coverage"]]
     status = "pass" if not any(checks.values()) else "fail"
@@ -1415,10 +1448,10 @@ def _build_parser() -> argparse.ArgumentParser:
     status.add_argument("feature", nargs="?")
     spec_hash = sub.add_parser("spec-hash", help="print the sha256 of a feature's spec.md")
     spec_hash.add_argument("feature")
-    coverage = sub.add_parser(
-        "ac-coverage", help="print each acceptance-criterion id that no test names"
+    sub.add_parser(
+        "coverage",
+        help="print each criterion no test names and each test token the spec lacks",
     )
-    coverage.add_argument("feature")
     integrity = sub.add_parser(
         "test-integrity", help="print each path a role changed that it may not"
     )
@@ -1463,12 +1496,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "spec-hash":
             # Task 5: replaced by `contract-hash`; `load_spec` is gone (NameError if reached).
             print(load_spec(args.root, args.feature).sha256)
-        elif args.command == "ac-coverage":
-            # Task 3: replaced by `coverage` over the whole specification.
-            missing = check_ac_coverage(args.root, cfg, load_spec(args.root, args.feature))
-            for ac in missing:
-                print(ac)
-            return 1 if missing else 0
+        elif args.command == "coverage":
+            found = check_coverage(args.root, cfg, load_system_spec(args.root))
+            for line in found:
+                print(line)
+            return 1 if found else 0
         elif args.command == "test-integrity":
             found = check_branch(
                 args.root, cfg, args.role, args.start, args.head, args.feature, args.base
