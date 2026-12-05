@@ -22,10 +22,11 @@ const CONTRACT = {
   modified: [{ id: 'AC-f-2', before: 'BEFORE-TEXT', after: 'AFTER-TEXT' }],
   removed: [{ id: 'AC-f-3', text: 'REMOVED-TEXT' }],
   leftOpenAdded: [{ area: 'f', line: 'LEFT-OPEN-LINE' }],
+  leftOpenRemoved: [{ area: 'f', line: 'CLOSED-LINE' }],
   defects: [{ id: 'AC-f-4', detail: 'DEFECT-DETAIL' }],
 }
 /** An empty contract, for overriding one kind at a time. */
-const NONE = { added: [], modified: [], removed: [], leftOpenAdded: [], defects: [] }
+const NONE = { added: [], modified: [], removed: [], leftOpenAdded: [], leftOpenRemoved: [], defects: [] }
 
 /** The run's args, with overrides. */
 const A = (over = {}) => ({
@@ -1412,7 +1413,7 @@ test('survivors on a block other than kill exhaustion say why they are open', as
   assert.match(classify.result.sabotage[0].reason, /^not attempted/)
 })
 
-test('the header lists suite among the agents that commit on the feature branch', async () => {
+test('the header lists suite among the agents that commit on the change branch', async () => {
   const source = await readFile(BUILD, 'utf8')
   assert.ok(source.includes('(plan, merge, suite, replan, close, rewind)'))
 })
@@ -1497,14 +1498,37 @@ test('the classifier may answer unspecified, which is recorded and does not bloc
   assert.match(p, /neither requires nor releases/)
 })
 
-test('an unspecified ruling without a question leaves the survivor real', async () => {
+test('an unspecified ruling without a question is still unspecified, with a question built from its behaviour', async () => {
+  // The classifier has said the specification does not decide the behaviour: a
+  // kill test would invent a requirement, whatever the question field holds.
   const { result, calls } = await build(
     { chunks: [C('C1')] },
     { sabotage: SAB(E('B1', false)), classify: { rulings: [{ id: 'C1-1', ruling: 'unspecified', reason: '', question: ' ' }] } },
   )
-  assert.ok(labels(calls).includes('kill-test:C1:C1-1'))
-  assert.equal(result.sabotage[0].outcome, 'test-added')
-  assert.ok(!('question' in result.sabotage[0]))
+  assert.ok(!labels(calls).some((l) => l.startsWith('kill-test:')))
+  assert.equal(result.sabotage[0].outcome, 'unspecified')
+  assert.ok(result.sabotage[0].question.includes('B1'), result.sabotage[0].question)
+  assert.match(result.sabotage[0].question, /specification/)
+})
+
+test('the classifier and the saboteur are told not to quote a criterion', async () => {
+  const { calls } = await build({ chunks: [C('C1')] }, { sabotage: SAB(E('B1', false)) })
+  for (const label of ['classify:C1', 'sabotage:C1']) {
+    assert.ok(prompt(calls, label).includes("Describe behaviour in your own words; do not quote a criterion's text"), label)
+  }
+})
+
+test('the reviewer is given this run\'s unspecified entries, as advisory only', async () => {
+  const { calls } = await build(
+    { chunks: [C('C1')] },
+    { sabotage: SAB(E('B-OPEN', false)), classify: { rulings: [{ id: 'C1-1', ruling: 'unspecified', reason: '', question: 'Q-OPEN' }] } },
+  )
+  const p = prompt(calls, 'review:1')
+  assert.ok(p.includes('C1-1') && p.includes('B-OPEN') && p.includes('Q-OPEN'))
+  assert.match(p, /does not decide[^\n]*advisory, never a behaviour finding/)
+  // With none, nothing about them is said.
+  const none = await build({ chunks: [C('C1')] })
+  assert.ok(!prompt(none.calls, 'review:1').includes('advisory, never a behaviour finding'))
 })
 
 test('the classifier is shown the left-open lines of the areas', async () => {
@@ -1527,10 +1551,32 @@ test('a chunk with no source diff is sabotaged through its Paths', async () => {
   assert.match(p, /changed no source file/)
   assert.ok(!p.includes('git diff --name-only sha-head..'), 'the empty chunk diff is not the place to plant')
   assert.ok(prompt(calls, 'verify-kill:C1:C1-1').includes('src/price.py'))
+  // Its ledger entries are recorded as usual.
+  assert.deepEqual(result.sabotage.map((e) => [e.id, e.outcome]), [['C1-1', 'test-added']])
+  assert.ok(prompt(calls, 'close:C1').includes('"C1-1"'))
   // With a source diff the chunk diff is used, as in 1.x.
   const normal = await build({ chunks: [chunk] })
   assert.ok(prompt(normal.calls, 'sabotage:C1').includes('git diff --name-only sha-head..sha-merge:C1-1'))
   assert.ok(!/changed no source file/.test(prompt(normal.calls, 'sabotage:C1')))
+})
+
+test('the planner names, for every chunk, the source files that carry its criteria', async () => {
+  const { calls } = await build({ chunks: null })
+  assert.match(prompt(calls, 'plan'), /every chunk's `Paths:` names the source files that carry its criteria's behaviour, whether or not the chunk edits them/i)
+})
+
+test('a tests-only chunk whose Paths name no source file blocks as a planning error', async () => {
+  const chunk = C('C1', { acs: ['AC-f-2'], paths: ['tests/test_price.py'] })
+  const { result, calls } = await build({ chunks: [chunk] }, { merge: { ...PASS, sourceChanged: false }, sabotage: SAB() })
+  assert.equal(result.status, 'blocked')
+  assert.equal(result.blocked.kind, 'plan')
+  assert.equal(result.blocked.where, 'sabotage:C1')
+  assert.match(result.blocked.detail, /the plan named no source file for C1/)
+  assert.ok(result.blocked.detail.includes('tests/test_price.py'), 'the Paths line it gave is quoted')
+  assert.ok(!labels(calls).includes('close:C1'))
+  // A chunk with a source diff whose saboteur planted nothing is still integrity.
+  const plain = await build({ chunks: [C('C1')] }, { sabotage: SAB() })
+  assert.equal(plain.result.blocked.kind, 'integrity')
 })
 
 test('the merge reports whether the chunk changed a source file', async () => {
@@ -1543,11 +1589,53 @@ test('the merge reports whether the chunk changed a source file', async () => {
 test('a contract with nothing in it is refused', async () => {
   await assert.rejects(() => build({ chunks: [C('C1')], contract: NONE }), /contract/)
   await assert.rejects(() => build({ chunks: [C('C1')], contract: undefined }), /args\.contract is required/)
-  // A left-open line alone gives no chunk to build: refused too (see the header).
-  await assert.rejects(() => build({ chunks: [C('C1')], contract: { ...NONE, leftOpenAdded: [{ area: 'f', line: 'L' }] } }), /contract/)
   // Any one kind on its own is enough.
   for (const kind of ['added', 'modified', 'removed', 'defects']) {
     const { result } = await build({ chunks: [C('C1')], contract: { ...NONE, [kind]: CONTRACT[kind] } })
     assert.equal(result.status, 'built', kind)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Nothing to build: a contract of left-open lines only (design §7.6)
+// ---------------------------------------------------------------------------
+
+test('a left-open-only contract gets an empty plan and nothing else', async () => {
+  for (const kind of ['leftOpenAdded', 'leftOpenRemoved']) {
+    const contract = { ...NONE, [kind]: CONTRACT[kind] }
+    const { result, calls } = await build({ chunks: null, contract }, { plan: { chunks: [], head: 'sha-empty-plan' } })
+    assert.deepEqual(labels(calls), ['plan'], kind)
+    assert.equal(result.status, 'built')
+    assert.equal(result.blocked, null)
+    assert.equal(result.head, 'sha-empty-plan')
+    assert.deepEqual(result.chunks, [])
+    assert.deepEqual(result.sabotage, [])
+    assert.match(result.note, /nothing to build/)
+    const p = prompt(calls, 'plan')
+    assert.match(p, /no chunk lines/)
+    assert.ok(p.includes('contract_sha256:') && p.includes('chore(f): plan'))
+    assert.ok(p.includes(CONTRACT[kind][0].line), 'the planner sees the line')
+  }
+})
+
+test('a resumed left-open-only change runs nothing at all', async () => {
+  const { result, calls } = await build({ chunks: [], contract: { ...NONE, leftOpenAdded: CONTRACT.leftOpenAdded } })
+  assert.deepEqual(calls, [])
+  assert.equal(result.status, 'built')
+  assert.match(result.note, /nothing to build/)
+})
+
+test('a planner that gives chunks to a left-open-only contract blocks', async () => {
+  const { result } = await build({ chunks: null, contract: { ...NONE, leftOpenAdded: CONTRACT.leftOpenAdded } })
+  assert.equal(result.status, 'blocked')
+  assert.equal(result.blocked.kind, 'integrity')
+  assert.match(result.blocked.detail, /changes no criterion/)
+})
+
+test('a normal build carries an empty note, and removed left-open lines reach the prompts', async () => {
+  const { result, calls } = await build({ chunks: null }, { sabotage: SAB(E('B1', false)) })
+  assert.equal(result.note, '')
+  for (const label of ['plan', 'tests:C1', 'classify:C1']) {
+    assert.ok(prompt(calls, label).includes('CLOSED-LINE'), label)
   }
 })

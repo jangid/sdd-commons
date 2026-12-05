@@ -65,15 +65,18 @@ export const meta = {
 //                        when the run starts
 //   contract             {added: [{id, text}], modified: [{id, before, after}],
 //                         removed: [{id, text}], leftOpenAdded: [{area, line}],
-//                         defects: [{id, detail}]}: `sddcheck.py delta` plus the
-//                        note's `## Defects`. Required. One that adds, modifies
-//                        and removes no criterion and names no defect is refused:
-//                        a left-open line alone gives no chunk to build.
+//                         leftOpenRemoved: [{area, line}], defects: [{id, detail}]}:
+//                        `sddcheck.py delta` plus the note's `## Defects`.
+//                        Required; a kind left out is empty. A contract with
+//                        nothing in it is refused. One holding only left-open
+//                        lines is "nothing to build" (design §7.6): the planner
+//                        writes a plan with no chunk lines, and no chunk,
+//                        sabotage or review stage runs.
 //   testCommand          the project's whole test command
 //   mutationCommand      the project's diff-scoped mutation command, or ''
 //   focusedTestCommand   optional: a command with a `{files}` placeholder that
 //                        runs only the test files it is given. The sabotage
-//                        runs use it over the feature's own test files, so a
+//                        runs use it over the change's own test files, so a
 //                        slow whole-suite command is not paid once per planted
 //                        edit. '' (the default): they use testCommand. Merges,
 //                        repairs and the gate always use testCommand.
@@ -88,8 +91,11 @@ export const meta = {
 // Returns:
 //   {status: 'built' | 'blocked',
 //    head,                              the change-branch tip the run ended at
-//    blocked: null | {kind: 'spec' | 'attempts' | 'agent-died' | 'integrity',
+//    blocked: null | {kind: 'spec' | 'plan' | 'attempts' | 'agent-died' | 'integrity',
 //                     where, detail, rewound},
+//                                       `plan`: the plan gave a tests-only chunk
+//                                       no source file to sabotage on its Paths
+//                                       line; amend the plan and build again
 //    chunks: [{id, attempts}],          one entry per chunk this run worked on
 //    sabotage: [{id, chunk, behaviour, outcome, reason}],
 //                                       an `unspecified` entry also carries
@@ -107,9 +113,11 @@ export const meta = {
 //                                       as the chunk is rebuilt on the next run
 //    crashed,                           edits that only crashed the suite
 //                                       before any test ran; not in `sabotage`
-//    review: {rounds, confirmed, dropped, unverified, advisory}}
+//    review: {rounds, confirmed, dropped, unverified, advisory},
 //                                       rounds run, and the findings of each
 //                                       kind as {id, kind, chunk, claim, behaviour}
+//    note}                              '' normally; for a left-open-only
+//                                       contract, says there was nothing to build
 //
 // The change-branch tip. A worktree agent does not start at the session's
 // commit (it starts at the remote default branch), so every worktree agent is
@@ -139,16 +147,19 @@ if (typeof input.contract !== 'object' || input.contract === null) {
   throw new Error('build: args.contract is required')
 }
 const CONTRACT = {}
-for (const kind of ['added', 'modified', 'removed', 'leftOpenAdded', 'defects']) {
+for (const kind of ['added', 'modified', 'removed', 'leftOpenAdded', 'leftOpenRemoved', 'defects']) {
   const list = input.contract[kind] ?? []
   if (!Array.isArray(list)) throw new Error(`build: args.contract.${kind} must be a list`)
   CONTRACT[kind] = list
 }
-// The gate refuses an empty contract; a contract whose only content is a
-// left-open line has nothing for a chunk to build or a test to name.
-if (['added', 'modified', 'removed', 'defects'].every((kind) => CONTRACT[kind].length === 0)) {
-  throw new Error('build: the contract adds, modifies and removes no criterion and names no defect')
+// The gate refuses an empty contract, so the build does too.
+if (Object.values(CONTRACT).every((list) => list.length === 0)) {
+  throw new Error('build: the contract is empty: it changes no criterion or left-open line and names no defect')
 }
+// A contract that changes no criterion and names no defect (only left-open
+// lines) asks for no code and no test: nothing to build (design §7.6). The gate
+// accepts its chunkless plan and empty ledger, and for no other contract.
+const NOTHING_TO_BUILD = ['added', 'modified', 'removed', 'defects'].every((kind) => CONTRACT[kind].length === 0)
 const FOCUSED = input.focusedTestCommand ?? ''
 if (typeof FOCUSED !== 'string' || (FOCUSED !== '' && !FOCUSED.includes('{files}'))) {
   throw new Error('build: args.focusedTestCommand must contain {files}')
@@ -684,7 +695,19 @@ async function sabotage(chunk, entry) {
   }
   // The gate rejects an empty ledger. A chunk with no source diff was already
   // sent to its Paths, so this is a chunk whose Paths name no source either.
-  if (report.edits.length === 0) throw new Blocked('integrity', label, 'saboteur planted no edits')
+  if (report.edits.length === 0) {
+    // A tests-only chunk is planted through its Paths; nothing planted there
+    // means the plan named no source file carrying its criteria, which the
+    // operator settles by amending the plan, not by repairing code or tests.
+    if (chunk.sourceChanged === false) {
+      throw new Blocked(
+        'plan',
+        label,
+        `the plan named no source file for ${chunk.id}: it changed no source file, so it is sabotaged through the source files its Paths line names, and the saboteur found none to plant in (Paths: ${chunk.paths.join(', ') || 'empty'}). Amend ${planPath()} so ${chunk.id}'s Paths names the source files that carry the behaviour of ${chunk.acs.join(', ')}, then build again.`,
+      )
+    }
+    throw new Blocked('integrity', label, 'saboteur planted no edits')
+  }
   const ran = report.edits.filter((e) => !e.crashed)
   chunk.crashed = report.edits.length - ran.length
   // Edits that all crashed measured nothing: 0 survivors must not read as tests
@@ -760,15 +783,18 @@ async function classify(chunk, survivors, label) {
       e.outcome = 'equivalent'
       e.reason = r.reason
     }
-    // An unspecified ruling is recorded with its question and gets no kill
-    // test: no test can be written for behaviour the specification does not
-    // decide. The build goes on; gate check 4 fails on the entry until the
-    // operator amends the specification. Without a question there is nothing
-    // to put to the operator, so the survivor stays real.
-    if (r.ruling === 'unspecified' && r.question.trim() !== '') {
+    // An unspecified ruling is recorded with its question and never gets a
+    // kill test: a test for behaviour the specification does not decide would
+    // invent a requirement. The build goes on; gate check 4 fails on the entry
+    // until the operator amends the specification. A blank question falls
+    // back to one built from the behaviour, so the operator still has one.
+    if (r.ruling === 'unspecified') {
       e.outcome = 'unspecified'
       e.reason = r.reason
-      e.question = r.question
+      e.question =
+        r.question.trim() !== ''
+          ? r.question
+          : `The specification neither requires nor releases this behaviour: ${e.behaviour} Which result should hold, or should it be left open on purpose?`
     }
   }
   // A `test` ruling, an unusable one, or none at all leaves the entry
@@ -993,6 +1019,8 @@ let crashed = 0
 const survivorsOf = (entries) => entries.filter((e) => e.outcome === 'survived')
 // The review's counts and findings, filled in as the review runs.
 const reviewLog = {rounds: 0, confirmed: [], dropped: [], unverified: [], advisory: []}
+// The result's `note` for a contract that asks for nothing to be built.
+const NOTHING_NOTE = 'nothing to build: the contract changes only `## Left open on purpose` lines, so the plan has no chunks and no chunk, sabotage or review stage ran'
 
 try {
   phase('Plan')
@@ -1001,6 +1029,16 @@ try {
     const planned = await dispatch('plan', planPrompt(), {phase: 'Plan', schema: PLAN})
     chunks = planned.chunks
     tip = planned.head
+  }
+  if (NOTHING_TO_BUILD) {
+    // Only left-open lines changed: the plan has no chunks, and no chunk,
+    // sabotage or review stage runs. A plan with chunks here disagrees with
+    // the contract, which the gate would refuse anyway.
+    if (chunks.length > 0) {
+      throw new Blocked('integrity', 'plan', `the contract changes no criterion and names no defect, but the plan has chunks: ${chunks.map((c) => c.id).join(', ')}`)
+    }
+    log('nothing to build: the contract changes only left-open lines')
+    return {status: 'built', head: tip, blocked: null, chunks: [], sabotage: [], survivors: [], unfinishedSurvivors: [], crashed: 0, review: reviewLog, note: NOTHING_NOTE}
   }
   // Copies, so the bookkeeping fields added below never touch the caller's args.
   chunks = chunks.map((c) => ({...c, dependsOn: [...(c.dependsOn ?? [])]}))
@@ -1018,7 +1056,7 @@ try {
   }
 
   await review(chunks)
-  return {status: 'built', head: tip, blocked: null, chunks: chunkLog, sabotage: ledger, survivors: survivorsOf(ledger), unfinishedSurvivors: [], crashed, review: reviewLog}
+  return {status: 'built', head: tip, blocked: null, chunks: chunkLog, sabotage: ledger, survivors: survivorsOf(ledger), unfinishedSurvivors: [], crashed, review: reviewLog, note: ''}
 } catch (err) {
   if (!(err instanceof Blocked)) throw err // a bug in this script: fail loudly
   log(`blocked (${err.kind}) at ${err.where}`)
@@ -1040,6 +1078,7 @@ try {
     unfinishedSurvivors: survivorsOf(unfinished),
     crashed: crashed + unfinishedCrashed,
     review: reviewLog,
+    note: '',
   }
 }
 
@@ -1087,6 +1126,10 @@ function describeContract() {
   section(
     'Lines added under `## Left open on purpose` (what they name is deliberately not pinned)',
     CONTRACT.leftOpenAdded.map((l) => `- ${l.area}: ${l.line}`),
+  )
+  section(
+    'Lines removed from `## Left open on purpose` (what they named is no longer deliberately unpinned)',
+    CONTRACT.leftOpenRemoved.map((l) => `- ${l.area}: ${l.line}`),
   )
   section(
     'Defects (an existing criterion the code violates, with the input that shows it; the criterion is unchanged)',
@@ -1180,6 +1223,7 @@ function describeRulings(rulings) {
 }
 
 function planPrompt() {
+  if (NOTHING_TO_BUILD) return emptyPlanPrompt()
   return `You are planning the build of the sdd change \`${CHANGE}\`. You work in the session's checkout, on the change branch; do not switch branches or push, and edit neither the specification (${SPEC_DIR}) nor the change note (${notePath()}).
 
 ${describeContract()}
@@ -1195,7 +1239,7 @@ Read the change note (${notePath()}), the area files the contract touches and th
     - [ ] **C1** — <title>
       AC: AC-<area>-1, AC-<area>-2
       Interface: <the public signatures this chunk exposes>
-      Paths: <files this chunk is expected to touch>
+      Paths: <the source files that carry this chunk's criteria, and files it is expected to touch>
       Depends on: <chunk ids, or none>
 
 One \`- [ ] **C<n>**\` line per chunk, numbered from C1, each followed by its four indented lines.
@@ -1203,12 +1247,34 @@ One \`- [ ] **C<n>**\` line per chunk, numbered from C1, each followed by its fo
 - Every added, modified and removed criterion and every defect in the contract is covered by at least one chunk; each chunk's \`AC:\` line names, by id, the criteria it covers (a defect by the id of the criterion it violates). A modified or removed criterion's chunk changes or deletes the existing tests that name it and makes the code follow; a chunk may change tests only, when the code already does what its criteria say.
 - Plan nothing for a left-open line alone: it relaxes what the tests are held to and asks for no code.
 - \`Interface:\` fixes the public names and signatures the chunk exposes. An implementer and a test writer will work from it separately, neither seeing the other's work, so it must be exact enough for both.
-- \`Paths:\` is advisory. \`Depends on:\` names only earlier chunks whose interface this one uses; chunks with no dependency between them are built in parallel, so do not chain them needlessly.
+- Every chunk's \`Paths:\` names the source files that carry its criteria's behaviour, whether or not the chunk edits them, as well as the files it is expected to touch. A chunk that changes tests only is checked by planting breakage in those source files, so its Paths must name at least one. Otherwise \`Paths:\` is advisory. \`Depends on:\` names only earlier chunks whose interface this one uses; chunks with no dependency between them are built in parallel, so do not chain them needlessly.
 - If the project has no test runner that \`${input.testCommand}\` can run, the first chunk sets one up. No chunk may change .sdd/config.toml: the gate fails a change that edits it.
 
 Commit plan.md alone with the subject \`chore(${CHANGE}): plan\`. Leave the working tree clean.
 
 Return \`chunks\` in plan order, each as {id, title, acs, interface, paths, dependsOn, done: false}, and \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+}
+
+/**
+ * The planner's prompt for a contract that changes only left-open lines: a
+ * plan.md with the usual frontmatter and no chunk lines (design §7.6).
+ */
+function emptyPlanPrompt() {
+  return `You are planning the build of the sdd change \`${CHANGE}\`. You work in the session's checkout, on the change branch; do not switch branches or push, and edit neither the specification (${SPEC_DIR}) nor the change note (${notePath()}).
+
+${describeContract()}
+
+This contract changes no criterion and names no defect, so there is nothing to build: write ${planPath()} with this frontmatter and no chunk lines after it:
+
+    ---
+    change: ${CHANGE}
+    contract_sha256: <the output of: python3 "${input.pluginRoot}/tools/sddcheck.py" contract-hash ${CHANGE}>
+    base: ${input.base}
+    ---
+
+Commit plan.md alone with the subject \`chore(${CHANGE}): plan\`. Leave the working tree clean.
+
+Return \`chunks\` as an empty list, and \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
 }
 
 function implPrompt(chunk) {
@@ -1471,6 +1537,7 @@ ${plantWhere(chunk)}
 
 ${sabotageCommand()} Run it once on the clean tree first. Report \`baselinePassed\`: true only if it exits 0. If it does not, put its last lines in \`baselineOutput\`, plant nothing and return no edits; otherwise \`baselineOutput\` may be empty.
 ${mutation}
+Describe behaviour in your own words; do not quote a criterion's text (it is recorded in sabotage.json).
 Return every edit you planted in \`edits\`, each as {behaviour, caught, crashed}: \`behaviour\` gives the input, the wrong result the edit produces and the right result the spec requires, never quoting code or naming the line; \`caught\` is true only if a test failed; \`crashed\` is true if the suite failed before any test ran (an import or syntax error), which shows nothing about behaviour, with \`caught\` false. Commit nothing, publish no branch, and leave the tree clean.`
 }
 
@@ -1484,6 +1551,7 @@ ${describeContract()}
 
 The specification is every area file under ${SPEC_DIR}: its criteria, and its \`## Left open on purpose\` section, which names aspects the project deliberately does not pin. Read them, the change note (${notePath()}), the plan (${planPath()}) and the code in the session's checkout. Change nothing: no edits, no commits, no branch switches.
 
+Describe behaviour in your own words; do not quote a criterion's text (\`reason\` and \`question\` are recorded in sabotage.json).
 Give one ruling per id, with \`reason\` and \`question\` always present (empty when not asked for):
 - \`equivalent\`: the change described alters no result a caller could observe, for any input, or only something a \`## Left open on purpose\` line names. \`reason\` says why, in terms of behaviour (naming the line, if one applies).
 - \`unspecified\`: a caller could observe the change, and the specification neither requires nor releases the behaviour it alters: no criterion decides it and no left-open line names it. \`question\` is the question the operator must settle, in plain words (for example, what result a given input should have); \`reason\` may say what was looked at. No test is written; the specification will be amended.
@@ -1552,6 +1620,19 @@ Earlier rounds of this review settled these claims. They are settled: do not rai
 ${earlier.join('\n')}
 `
       : ''
+  // Behaviour the specification does not decide cannot be a behaviour finding:
+  // there is no required result for a test to pin. The operator settles it.
+  const open = ledger.filter((e) => e.outcome === 'unspecified')
+  const unspecified =
+    open.length > 0
+      ? `
+The sabotage check found behaviour the specification does not decide; each is recorded for the operator with its question:
+
+${open.map((e) => `- ${e.id}: ${e.behaviour}\n  Question: ${e.question}`).join('\n')}
+
+Behaviour the specification does not decide, these or any other, is advisory, never a behaviour finding.
+`
+      : ''
   return `Review the sdd change \`${CHANGE}\` cold. Its spec is the contract below together with the system specification (${SPEC_DIR}); its note is ${notePath()}. The change is everything from ${input.base}, the note's base, where the change branch started, to ${tip}, the change-branch tip:
 
 ${describeContract()}
@@ -1565,7 +1646,7 @@ You work in the session's checkout, at that tip. Change nothing, commit nothing,
 Report each finding with its \`kind\`:
 - \`behaviour\`: the code does something the spec rules out, or fails to do something it requires. \`claim\` says what is wrong in one sentence. \`behaviour\` gives a concrete input, the result the spec requires (cite the criterion or passage), the result the code produces, and whether you saw that result by running it or worked it out by reading. \`chunk\` names the earliest chunk in ${planPath()} whose code is involved (its id, such as C1).
 - \`advisory\`: anything else worth the operator's attention (naming, structure, clarity, a risk you cannot pin to an input). \`behaviour\` and \`chunk\` may be empty.
-${settled}
+${unspecified}${settled}
 If nothing is wrong, return an empty \`findings\` list.`
 }
 
