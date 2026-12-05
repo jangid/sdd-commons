@@ -575,7 +575,7 @@ test('the conflict prompt names the implementer exception, which its agent file 
   )
   assert.ok(prompt(calls, 'fix-code:C1').includes('conflicts with the tip'))
   const agentFile = await readFile(fileURLToPath(new URL('../plugins/sdd/agents/implementer.md', import.meta.url)), 'utf8')
-  assert.match(agentFile, /never .*merge into the feature branch/is)
+  assert.match(agentFile, /never .*merge into the change branch/is)
   assert.match(agentFile, /conflicts with the tip/)
   assert.ok(!/Never\s+push, merge, or switch branches/.test(agentFile), 'the blanket no-merge rule is gone')
 })

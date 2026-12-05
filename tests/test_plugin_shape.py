@@ -90,7 +90,9 @@ class SkillShapeTest(unittest.TestCase):
                 self.assertLessEqual(found, real, f"{f.relative_to(PLUGIN)} names {found - real}")
                 named |= found
         # The skills drive at least these; an empty match would make the check vacuous.
-        self.assertLessEqual({"status", "spec-hash", "gate"}, named)
+        self.assertLessEqual(
+            {"status", "delta", "contract-hash", "amendment", "unfinished", "gate"}, named
+        )
 
     def test_build_args_match_what_build_js_reads(self):
         # Every key build.js requires is passed; every key passed is one build.js
@@ -110,7 +112,51 @@ class SkillShapeTest(unittest.TestCase):
             text.index("Workflow tool is available"),
         )
         self.assertLess(last_refusal, text.index("git rm"))
-        self.assertIn('git commit -m "chore(<feature>): re-plan" --', text)
+        self.assertIn('git commit -m "chore(<change>): re-plan" --', text)
+
+    def test_build_skill_refuses_a_stale_approval(self):
+        # An edit after approval makes the recorded contract hash wrong (design §7.3):
+        # the build refuses before launching, and points back to sdd:spec.
+        text = skill_text("build")
+        before_launch = text[: text.index("## Launching")]
+        self.assertIn("approval-stale", before_launch)
+        self.assertIn("sdd:spec", paragraph_with(before_launch, "approval-stale"))
+
+    def test_build_skill_passes_the_contract_from_the_delta(self):
+        # The contract is `sddcheck.py delta` plus the note's defects (design §7.3);
+        # the starting ledger is passed on every launch (build.js requires it).
+        text = skill_text("build")
+        self.assertIn('sddcheck.py" delta <change>', text)
+        self.assertIn("## Defects", text)
+        self.assertLessEqual({"contract", "ledger"}, skill_arg_keys("build"))
+
+    def test_build_skill_amends_an_additive_amendment_and_replans_otherwise(self):
+        # Design §7.6: an additive amendment launches with `amend`; any other
+        # amendment re-plans, and the amendment check comes before the re-plan.
+        text = skill_text("build")
+        flat = " ".join(text.split())
+        self.assertIn('sddcheck.py" amendment <change>', text)
+        self.assertIn("amend", skill_arg_keys("build"))
+        self.assertLess(text.index('sddcheck.py" amendment'), text.index("git rm"))
+        self.assertIn("Otherwise ask whether to re-plan", flat)
+
+    def test_build_report_lists_unspecified_behaviour_between_sabotage_and_review(self):
+        text = skill_text("build")
+        self.assertLess(text.index("`## Sabotage`"), text.index("`## Unspecified behaviour`"))
+        self.assertLess(text.index("`## Unspecified behaviour`"), text.index("`## Review`"))
+        # The two ways to settle an entry, both through sdd:spec.
+        flat = " ".join(paragraph_with(text, "`## Unspecified behaviour`").split())
+        self.assertIn("## Left open on purpose", flat)
+        self.assertIn("sdd:spec", flat)
+
+    def test_build_skill_measures_from_the_notes_base(self):
+        # The gate and unfinished take the base from the note; a `--base` that
+        # differs is refused, so the skill passes none.
+        text = skill_text("build")
+        self.assertIn('sddcheck.py" gate <change>', text)
+        self.assertIn('sddcheck.py" unfinished <change>', text)
+        # `gh pr create --base` is another command; no sddcheck call carries one.
+        self.assertIsNone(re.search(r'sddcheck\.py"?[^\n`]*--base', text))
 
     def test_build_skill_launches_the_workflow_by_name(self):
         text = skill_text("build")
@@ -129,7 +175,7 @@ class SkillShapeTest(unittest.TestCase):
         self.assertNotIn("git push", text)
 
     def test_build_skill_names_the_result_file(self):
-        self.assertIn("docs/sdd/<feature>/report.md", skill_text("build"))
+        self.assertIn("docs/sdd/changes/<change>/report.md", skill_text("build"))
 
     def test_migrate_writes_marker_last(self):
         # The marker is what says "migrated": a run interrupted before it must
@@ -204,11 +250,37 @@ class SkillShapeTest(unittest.TestCase):
         text = (PLUGIN / "agents" / "saboteur.md").read_text()
         self.assertIn("baseline", text)
 
-    def test_spec_skill_states_the_token_format(self):
+    def test_spec_skill_states_the_area_format(self):
+        # Design §7.2: criteria live in area files of the one system specification.
         text = skill_text("spec")
-        self.assertIn("AC-<feature>-<n>", text)
-        self.assertIn("## Acceptance criteria", text)
-        self.assertIn("## Behaviour that changes", text)
+        for phrase in ("docs/sdd/spec/", "AC-<area>-<n>", "## Criteria", "next:",
+                       "## Left open on purpose", "[a-z0-9]+(-[a-z0-9]+)*"):
+            self.assertIn(phrase, text)
+        self.assertNotIn("## Behaviour that changes", text)
+
+    def test_spec_skill_writes_the_change_note_and_approves_by_hash(self):
+        # Design §7.2 and §7.4: the note's sections, and approval writing the
+        # contract hash after `base:`, which the hash covers.
+        text = skill_text("spec")
+        flat = " ".join(text.split())
+        for phrase in ("change.md", "## Intent", "## Non-goals", "## Assumptions",
+                       "## Defects", "## Other tests that change", "approved_by: operator",
+                       "docs(<change>): approve"):
+            self.assertIn(phrase, text)
+        approval = text[text.index("## Approval"):]
+        self.assertIn('sddcheck.py" contract-hash <change>', approval)
+        self.assertIn("contract_sha256", approval)
+        self.assertIn("the hash covers `base:`", " ".join(approval.split()))
+        self.assertIn("no criterion text", flat)
+
+    def test_spec_skill_points_a_project_with_code_to_migrate(self):
+        # A project with code that never used sdd needs its specification derived
+        # first (design §7.4); one with no source code yet is set up here.
+        text = skill_text("spec")
+        flat = " ".join(paragraph_with(text, "matches the source globs").split())
+        self.assertIn("sdd:migrate", flat)
+        self.assertIn("docs/.sdd-version", text)
+        self.assertIn("focused_test_command", text)
 
     def test_focused_test_command_reaches_the_workflow_from_the_config(self):
         # The setting is offered where the config is written and passed on by
@@ -217,18 +289,52 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("focused_test_command", skill_text("migrate"))
         self.assertIn('focusedTestCommand: "<focused_test_command', skill_text("build"))
 
-    def test_spec_skill_splits_a_larger_idea_into_a_feature_map(self):
-        # An input holding several features is split, confirmed by the operator
-        # and recorded before any spec is written; one feature is specced per run.
+    def test_spec_skill_splits_a_larger_input_into_a_run_plan(self):
+        # An input holding several changes is split into a run plan the operator
+        # confirms; one change is specced per conversation, sdd:run drives the rest.
         text = " ".join(skill_text("spec").split())  # line breaks read as spaces
-        self.assertIn("docs/sdd/features.md", text)
-        self.assertIn("| Feature | Scope | Source | Depends on |", text)
+        self.assertIn("docs/sdd/runs/<run>/plan.md", text)
+        self.assertIn("| Change | Scope | Source | Depends on |", text)
         self.assertIn("ask the operator to confirm", text)
-        self.assertIn("spec one feature in this run", text)
-        # The map carries no status of its own: sdd:status derives it from disk
-        # and reports mapped features that have no spec yet.
-        self.assertIn("It holds no status", text)
-        self.assertIn("docs/sdd/features.md", skill_text("status"))
+        self.assertIn("spec one change in this conversation", text)
+        self.assertIn("sdd:run <run>", text)
+        # The plan carries no status per change: sdd:status derives it from disk.
+        self.assertIn("no status per change", text)
+        self.assertNotIn("features.md", text)
+
+    def test_status_reads_changes_runs_and_the_specification(self):
+        text = skill_text("status")
+        flat = " ".join(text.split())
+        for phase in ("draft", "approval-stale", "approved", "plan-stale", "building",
+                      "built", "pass", "fail", "blocked"):
+            self.assertIn(f"| `{phase}` |", text)
+        self.assertIn("run\\t<run>", text)
+        self.assertIn("spec\\t<areas>\\t<criteria>", text)
+        self.assertIn("totals", flat)
+        self.assertIn("error: <message>", text)
+        self.assertNotIn("features.md", text)
+
+    def test_test_writer_changes_tests_of_modified_or_removed_criteria(self):
+        # That is check 3's licence (design §7.6).
+        text = " ".join((PLUGIN / "agents" / "test-writer.md").read_text().split())
+        self.assertIn(
+            "changes or deletes the existing tests that name a modified or removed criterion", text
+        )
+        self.assertIn("AC-<area>-<n>", text)
+        self.assertIn("## Other tests that change", text)
+
+    def test_reviewer_knows_the_cold_check_of_a_change(self):
+        # Its second job, given by prompt (design §7.7 step 3, §7.8).
+        text = " ".join((PLUGIN / "agents" / "reviewer.md").read_text().split())
+        self.assertIn("cold check of a change", text)
+        for phrase in ("no test could fail on", "contradict", "outside the plan"):
+            self.assertIn(phrase, text)
+
+    def test_agents_speak_of_changes_not_features(self):
+        for p in sorted((PLUGIN / "agents").glob("*.md")):
+            text = p.read_text()
+            self.assertNotIn("<feature>", text, p.name)
+            self.assertNotIn("spec.md", text, p.name)
 
 
 # --- Helpers for the skill tests -----------------------------------------------
@@ -250,6 +356,14 @@ def skill_dirs() -> list[Path]:
 
 def skill_text(name: str) -> str:
     return (PLUGIN / "skills" / name / "SKILL.md").read_text()
+
+
+def paragraph_with(text: str, phrase: str) -> str:
+    """The blank-line-separated paragraph of `text` holding `phrase` (AssertionError if none)."""
+    for para in re.split(r"\n\s*\n", text):
+        if phrase in para:
+            return para
+    raise AssertionError(f"no paragraph holds {phrase!r}")
 
 
 def sddcheck_subcommands() -> set[str]:
