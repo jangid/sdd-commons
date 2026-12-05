@@ -255,7 +255,8 @@ a criterion the change added or modified, or one a defect names (restoring it
 byte for byte), to prove
 the test command reads it: the command must then fail. It does this one file at
 a time, one whole-suite run each, except for the change `backfill`, whose probe
-covers every naming test file and is batched as `verify-all`'s is (below).
+covers every test file naming a derived criterion and is batched as
+`verify-all`'s is (below).
 
 On the default branch, or on a schedule, run:
 
@@ -265,13 +266,15 @@ python3 <plugin>/tools/sddcheck.py verify-all
 
 It checks that every criterion of the specification is named by a test and no
 test names an undefined id, and runs that probe over every naming test file,
-which is why the gate does not. Over every file the probe is batched: it
+which is why the gate does not. Here the probe is batched: it
 overwrites all of them at once, each with an unparseable line carrying a token
 of its own, and runs the test command; when the command fails, each file whose
 token appears in its output is proven read and restored. It repeats with the
 files not yet proven (many runners stop at the first error) until a round proves
-none, then probes those left one at a time as the gate does. That is usually one
-or two runs in all, and at worst one more than one per file. The other
+none, then probes those left one at a time as the gate does. How many runs that
+takes depends on the runner: one when it reports every unparseable file with its
+offending line, one per file plus one when it reports none or stops at the
+first error, and never more. The other
 subcommands (`status`, `delta`, `contract-hash`, `amendment`, `coverage`,
 `test-integrity`, `sabotage`, `unfinished`) are listed by `--help`. CI runs
 checks only; it does not run agents. A command that only lints or type-checks
@@ -359,10 +362,11 @@ is what enforces the rule.
 - Expected-failure markers in a backfill rest on the merge agent's report of
   which markers the area's tests added.
 - The batched probe (a backfill's gate, `verify-all`) takes a file's token in
-  the output of a failing run as proof that the command reads it. A runner that
-  prints an unparseable file's line only as a warning, and fails in the batch
-  for another file, has that file accepted where the one-at-a-time probe would
-  report it. A runner that echoes nothing about the files it cannot load falls
+  the output of a failing run as proof that the command reads it. Anything in
+  the test command that prints a file's content without failing on it (a `cat`,
+  a verbose log, a report-only linter stage, a runner that only warns) gets that
+  file accepted when another file fails the round, where the one-at-a-time
+  probe would report it. A runner that echoes nothing about the files it cannot load falls
   back to one whole-suite run per file, plus one; `focused_test_command` speeds
   only the sabotage runs.
 - A gate failure on coverage is not repaired automatically.

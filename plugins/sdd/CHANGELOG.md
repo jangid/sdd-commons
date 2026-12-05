@@ -71,10 +71,12 @@ and writes it itself.
 - **Gate.** Check 2 covers the whole specification with a static scan, finds
   dangling tokens, and probes only files naming criteria the change added or
   modified or a defect names; `verify-all` probes every naming file for CI.
-  Where the probe covers every naming file (`verify-all`, `gate backfill`) it is
-  batched: all files overwritten at once, each with its own token, a file proven
-  read when a failing run prints its token, the rest probed one at a time, so
-  usually one or two whole-suite runs instead of one per file.
+  `verify-all`, and `gate backfill` (over every test file naming a derived
+  criterion), batch the probe: all files overwritten at once, each with its own
+  token, a file proven read when a failing run prints its token, the rest
+  probed one at a time. The number of whole-suite runs depends on the runner:
+  one when it reports every unparseable file with its offending line, one per
+  file plus one when it reports none or stops at the first.
   Check 3 licenses changes to an existing test from the delta (a test naming a
   modified or removed criterion, or one a defect names, or one listed under
   `## Other tests that change`); refuses a merge with a parent not descending

@@ -85,7 +85,8 @@ the authority. It first requires the note approved, `contract_sha256` current an
    collection probe (overwrite each naming file in turn, expect the command to
    fail, restore) runs only on files naming a criterion the change added or
    modified or a defect names; `verify-all` probes every naming file, for CI,
-   and is not part of the gate. `verify-all` and the gate of `backfill` batch the
+   and is not part of the gate. `verify-all` and the gate of `backfill` (over the
+   files naming a derived criterion) batch the
    probe: every file overwritten at once with a line holding its own token, a
    file proven read when its token is in a failing run's output, rounds over the
    unproven until one proves none, then those left one at a time (at most one
@@ -205,11 +206,13 @@ tip that does not, or merged-in edits to an existing test or the config, fail
 the gate for good and need a rebase, moved `base:` and re-approval (exempting
 that merge is open), while changes in different areas need nothing; the gate
 trusts the `approved_by: run` label (outside the hash), and a run's defects
-staying within its plan rests on the skill; any `.sdd/config.toml` edit after a change's base fails the gate
-(in a backfill only a branch rewrite can put it before the base); the run
-stops at its first pause; `verify-all` is not part of the gate; the batched
-probe accepts a file whose token a failing run printed, even if the runner
-only warned about it, and a silent runner falls back to a run per file; test
+staying within its plan rests on the skill; any `.sdd/config.toml` edit after
+a change's base fails the gate (in a backfill only a branch rewrite can put it
+before the base); the run stops at its first pause; `verify-all` is not part
+of the gate; the batched probe accepts a file whose content anything in the
+test command printed without failing on it (a `cat`, a verbose log, a
+report-only linter, a runner that only warns) when another file fails the
+round, and a silent runner falls back to a run per file; test
 configuration outside the test globs is not protected; a coverage failure is
 not repaired automatically; a re-plan of one chunk during a build cannot
 change its `Depends on:` and an additive amendment only appends chunks (only a

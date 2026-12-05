@@ -311,6 +311,8 @@ FIRST_ERROR = (
 # Fails on a corrupted file but prints nothing about it.
 SILENT = COLLECTING_COMMAND + " 2>/dev/null"
 PROBED = ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py")
+# Injected tokens in the shape `_probe_token` draws (`sddprobe` and 32 hex digits).
+TOKENS = tuple(f"sddprobe{n:032x}" for n in (1, 2, 3))
 
 
 class BatchedProbeTests(ProbeBase):
@@ -414,8 +416,8 @@ class BatchedProbeTests(ProbeBase):
     def test_a_file_is_proven_only_by_its_own_token(self):
         # Tokens are injectable: the command echoes the second file's token in every
         # run, so only that file is proven by output; the others fall back.
-        tokens = iter(["tok-one", "tok-two", "tok-three"])
-        set_test_command(self.repo, "echo tok-two; exit 1")
+        tokens = iter(TOKENS)
+        set_test_command(self.repo, f"echo {TOKENS[1]}; exit 1")
         lines = []
         with mock.patch.object(sddcheck, "_probe_token", lambda: next(tokens)):
             found, runs = self.batched(self.ALL, lines.append)
@@ -425,22 +427,93 @@ class BatchedProbeTests(ProbeBase):
 
     def test_each_file_carries_its_own_token_on_the_offending_line(self):
         out = self.tmp.parent / "out.txt"
-        tokens = iter(["tok-one", "tok-two", "tok-three"])
+        tokens = iter(TOKENS)
         set_test_command(self.repo, f"cat {' '.join(PROBED)} > '{out}'; cat '{out}'; exit 1")
         with mock.patch.object(sddcheck, "_probe_token", lambda: next(tokens)):
             self.assertEqual(self.batched(self.ALL), ([], 1))
         written = out.read_text().splitlines()
         self.assertEqual(len(written), 3)
-        for line, token in zip(written, ("tok-one", "tok-two", "tok-three")):
+        for line, token in zip(written, TOKENS):
             self.assertTrue(line.startswith(")]}>"), line)
             self.assertIn(f"collection probe {token}", line)
 
-    def test_a_repeated_token_is_refused_before_any_file_is_touched(self):
+    def test_a_repeated_or_misshapen_token_is_refused_before_any_file_is_touched(self):
         before = self.snapshot()
-        with mock.patch.object(sddcheck, "_probe_token", lambda: "same"):
-            with self.assertRaises(SddError):
+        for token in (TOKENS[0], "tok-one"):
+            with self.subTest(token=token):
+                with mock.patch.object(sddcheck, "_probe_token", lambda: token):
+                    with self.assertRaises(SddError):
+                        self.batched(self.ALL)
+                self.assert_untouched(before)
+
+    def interrupt_restore(self, exc, times=1):
+        """Patch `_restore` so the restore of test_b.py is cut short `times` times:
+        the file is emptied (a write cut off part-way), then `exc` is raised."""
+        real, cut = sddcheck._restore, []
+
+        def flaky(root, rel, original):
+            if rel == "tests/test_b.py" and len(cut) < times:
+                cut.append(rel)
+                (root / rel).write_bytes(b"")
+                raise exc
+            return real(root, rel, original)
+
+        return mock.patch.object(sddcheck, "_restore", flaky)
+
+    def test_a_second_signal_during_the_restore_leaves_no_file_overwritten(self):
+        # The command fails silently, so the batch proves nothing and its final
+        # restore loop runs; the restore of the middle file is interrupted.
+        set_test_command(self.repo, "exit 1")
+        before = self.snapshot()
+        with self.interrupt_restore(sddcheck._Terminated(15)):
+            with self.assertRaises(SddError) as ctx:
+                self.batched(self.ALL)
+        self.assertIn("interrupted by signal 15; test files restored", str(ctx.exception))
+        self.assert_untouched(before)
+
+    def test_a_second_interrupt_during_the_restore_leaves_no_file_overwritten(self):
+        set_test_command(self.repo, "exit 1")
+        before = self.snapshot()
+        with self.interrupt_restore(KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
                 self.batched(self.ALL)
         self.assert_untouched(before)
+
+    def test_one_file_failing_to_restore_does_not_stop_the_others(self):
+        # test_b.py never restores; the others must, and the error names test_b.py
+        # alone, with the command that recovers it, and claims no restoration.
+        set_test_command(self.repo, "exit 1")
+        before = self.snapshot()
+        with self.interrupt_restore(SddError("disk full"), times=99):
+            with self.assertRaises(SddError) as ctx:
+                self.batched(self.ALL)
+        message = str(ctx.exception)
+        self.assertIn("git checkout -- tests/test_b.py", message)
+        self.assertNotIn("test_a", message)
+        self.assertNotIn("test_c", message)
+        for rel in ("tests/test_a.py", "tests/test_c.py"):
+            self.assertEqual((self.repo / rel).read_bytes(), before[rel], rel)
+
+    def test_the_one_at_a_time_restore_survives_a_second_signal(self):
+        before = self.snapshot()
+        with self.interrupt_restore(sddcheck._Terminated(15)):
+            with self.assertRaises(SddError) as ctx:
+                self.probe(self.ALL)
+        self.assertIn("test files restored", str(ctx.exception))
+        self.assert_untouched(before)
+
+    def test_a_read_only_test_file_reports_why_it_cannot_be_overwritten(self):
+        # Opening it for writing fails before truncating it, so nothing needs
+        # restoring and the real cause surfaces, in both probes.
+        path = self.repo / "tests/test_a.py"
+        path.chmod(0o444)
+        self.addCleanup(path.chmod, 0o644)
+        before = self.snapshot()
+        for probe in (lambda: self.batched(self.ALL), lambda: self.probe(self.ALL)):
+            with self.assertRaises(SddError) as ctx:
+                probe()
+            self.assertIn("cannot overwrite tests/test_a.py", str(ctx.exception))
+            self.assert_untouched(before)
 
     def test_every_file_is_restored_when_the_test_command_raises(self):
         before = self.snapshot()

@@ -518,9 +518,9 @@ asked and one that may be assumed; `/sdd:migrate` on `alpha-tradr`.
   `approved_by: run` that lists other tests to change.
 - **§5**: the operator raised the skill line cap from 120 to 150 on
   2026-12-06; the agents' 60-line cap is unchanged.
-- **§5, §7.5 check 2**: where the collection probe covers the whole
-  specification (`verify-all`, and the gate of the change `backfill`) it is
-  batched (operator, 2026-12-06): every file is overwritten at once with a line
+- **§5, §7.5 check 2**: `verify-all` (every test file naming a criterion) and
+  the gate of the change `backfill` (every test file naming a derived criterion,
+  its delta) batch the collection probe (operator, 2026-12-06): every file is overwritten at once with a line
   carrying its own token, a file is proven read when a failing run's output
   holds its token, rounds repeat over the unproven files until one proves none,
   and those left are probed one at a time as before (at most one run more than
