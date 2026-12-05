@@ -7,8 +7,9 @@ description: Starts a project's move to marker 6, the one system specification â
 
 This never pushes, never deletes or rewrites an old document, and never edits
 code or tests (only the sdd:backfill workflow changes tests). It works on its
-own branch and commits each step; the marker is written last, by
-`sdd:backfill`, only after `gate backfill` passes. It resumes from disk: a step
+own branch and commits each step; the marker is written last: by
+`sdd:backfill` once `gate backfill` passes, or by step 3 when nothing is left to
+backfill and the suite and coverage are clean. It resumes from disk: a step
 whose commit is in `git log` is done, and once
 `docs/sdd/changes/backfill/plan.md` is committed the migration continues with
 `sdd:backfill`. Below, the migration's own outputs are exactly:
@@ -47,28 +48,23 @@ These refusals come first and change nothing; refuse unless each holds:
 If `.sdd/config.toml` exists, keep it. Otherwise detect what the repository
 declares (Makefile `test` target, `package.json` scripts, `pyproject.toml`,
 `pytest.ini`, `tox.ini`, `Cargo.toml`, `go.mod`, the source and test dirs),
-preferring its own entry point (`make test` over a bare `pytest`: it carries the
-environment setup). Ask the operator to confirm or correct the command and
-globs, then write `test_command`, `source_globs`, `test_globs` and
-`mutation_command` (`""` for none; globs as TOML lists). Offer
+preferring its own entry point (`make test` over a bare `pytest`). Ask the
+operator to confirm or correct, then write `test_command`, `source_globs`,
+`test_globs` and `mutation_command` (`""` for none; globs as lists). Offer
 `focused_test_command` (it must contain `{files}`): the backfill runs the tests
 after every edit it plants, so a slow suite needs it most here. Run
 `git check-ignore -q .sdd/config.toml` even when the file already existed (exit
 1: not ignored). If ignored, offer to add `!.sdd/config.toml` to `.gitignore`,
 turning a rule `.sdd/` into `.sdd/*`. Commit what changed:
-`git commit -m "chore(sdd): set up the migration" -- <those paths>`. This commit
-comes before the backfill's base: the gate fails a change whose range edits
-the config.
+`git commit -m "chore(sdd): set up the migration" -- <those paths>`: before the
+backfill's base, since the gate fails a change whose range edits the config.
 
 ### 2. Lay out what 1.x and 0.x left
 
-Every 1.x and 0.x document stays where it is, as history, never read again
-(`docs/sdd/<feature>/`, `docs/sdd/features.md`, `docs/requirements/`,
-`docs/spec/`, `docs/research/`, `docs/ws/`, `docs/handoff/`, `docs/plan.md`,
-`docs/verification.md`). An area file is frontmatter `area:` and `next:` (above
-every id in it), `## Purpose`, `## Criteria` (items `**AC-<area>-<n>** ...`) and
-optionally `## Left open on purpose`; each area gets one line in
-`docs/sdd/spec/README.md`.
+Every 1.x and 0.x document stays where it is, as history, never read again.
+An area file is frontmatter `area:` and `next:` (above every id in it),
+`## Purpose`, `## Criteria` (items `**AC-<area>-<n>** ...`) and optionally
+`## Left open on purpose`; each gets a line in `docs/sdd/spec/README.md`.
 
 - **From marker 5.** Each `pass` feature becomes the area `<feature>`, its
   criteria moved verbatim with their ids (`AC-<feature>-<n>`), so no test is
@@ -110,7 +106,15 @@ the same `contract_sha256:` and `base:`; one chunk per area, `- [ ] **C<n>** â€”
 <area>`, with indented `AC:` (the area's derived ids), `Interface: existing
 code`, `Paths:` (the source files carrying its behaviour) and `Depends on:
 none`. Commit it alone as `chore(backfill): plan`, and continue with
-`sdd:backfill`. If the operator agrees that nothing is uncovered (every
-behaviour sits in areas whose 1.x features passed their gate), there is no
-backfill to gate: write the marker and commit it as `sdd:backfill`'s last step
-says.
+`sdd:backfill`.
+
+If the operator agrees that nothing is uncovered (every behaviour sits in areas
+whose 1.x features passed their gate), there is no backfill, so check instead:
+run the test command, then `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py"
+coverage` (uncovered and dangling tokens). Only if both are clean, write `6` to
+`docs/.sdd-version` and `git commit -m "chore(sdd): migrate to marker 6" --
+<those paths>` (the migration's own outputs, uncommitted). A criterion no test
+names means there is something to backfill after all: write the backfill note
+and plan as above with `base:` step 1's commit, so the laid-out areas are its
+delta, and continue with `sdd:backfill`. A dangling token or a failing suite:
+show it to the operator, and write no marker.

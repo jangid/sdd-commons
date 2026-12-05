@@ -21,7 +21,8 @@ It needs Python 3.11 or later (an `import tomllib` error means an older
 - only while a migration is under way (an older marker, and the change
   `backfill`), first one `migrating\t<done>\t<left>` line: the areas the
   backfill has closed and has still to close. The project reaches marker 6 when
-  `gate backfill` passes; next `sdd:backfill`, which resumes it;
+  `gate backfill` passes; next `sdd:backfill`, which resumes it (`sdd:migrate`
+  while `docs/sdd/changes/backfill/plan.md` is not yet committed);
 - one `<change>\t<phase>` line per directory under `docs/sdd/changes/` holding
   a `change.md`, or `<change>\terror: <message>` for one it cannot read;
 - one `run\t<run>\t<position>` line per run plan under `docs/sdd/runs/`: the
@@ -55,6 +56,10 @@ For each change, say its phase in plain words and the one next command:
 | `pass` | Built and gated | Read `report.md`; the operator pushes and opens the pull request |
 | `fail` | The gate found a problem | Read the report's `## Gate`; an `## Unspecified behaviour` entry is settled through `sdd:spec`, then `sdd:build` |
 | `blocked` | The build stopped on something it may not settle; this outranks every phase above | Read the report's `## Blocked` and act on its next step (a `spec` question: amend and approve again with `sdd:spec`); then `sdd:build` |
+
+The change `backfill` is the migration's, never built with `sdd:build`: whatever
+its phase, its next command is `sdd:backfill`, or `sdd:migrate` while
+`docs/sdd/changes/backfill/plan.md` is not yet committed.
 
 For each run, name the change it has reached and that change's phase; a change
 in the run's table with no `change.md` yet has not started (next `sdd:run

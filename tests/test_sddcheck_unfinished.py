@@ -94,6 +94,9 @@ class ClassifyTests(unittest.TestCase):
             # The skills' own commits: the approval and the report.
             "docs(backfill): approve": None,
             "chore(backfill): gate": None,
+            # The operator's ledger edit, outside any run: neither a boundary (it must
+            # not hide a dead run's merges before it) nor workflow work.
+            "chore(backfill): settle sabotage entries": None,
         }
         self.assertEqual(found, set(expected))
         for subject, kind in expected.items():

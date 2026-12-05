@@ -6,16 +6,17 @@ description: Builds an approved sdd change unattended from its contract (the edi
 # Building an approved change
 
 The workflow builds; this skill starts it, writes the report and hands the
-verdict to the gate. Never edit code, tests, `.sdd/config.toml` or the
-specification here, nor override a gate finding. The checker needs Python 3.11+.
+verdict to the gate. Never edit code, tests, `.sdd/config.toml` or the spec
+here, nor override a gate finding. The checker needs Python 3.11+.
 
 ## Before launching
 
 Take the change from the request or the branch name (ask if unclear). These
 refusals come first and change nothing tracked; refuse unless each holds:
 
-1. **`docs/.sdd-version` is `6`.** Missing: point to `sdd:spec`, which sets the
-   project up. Another number: point to `sdd:migrate`.
+1. **`docs/.sdd-version` is `6`, and the change is not `backfill`.** Missing:
+   point to `sdd:spec` (it sets the project up); another number, `sdd:migrate`.
+   The change `backfill` is the migration's, never built here: `sdd:backfill`.
 2. **The change is approved, and its approval is current.** Run
    `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" status <change>`. Exit 2:
    relay it and point to `sdd:spec`; so too `draft`, and `approval-stale` (a
@@ -23,13 +24,12 @@ refusals come first and change nothing tracked; refuse unless each holds:
    `pass`: say it is built and gated. `blocked` hides the rest: refuse unless the
    note says `status: approved` and its `contract_sha256` is what
    `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash <change>` prints.
-3. **The branch is not the default branch** (the remote's `HEAD`, else `main`).
+3. **The branch is not the default branch** (the remote's `HEAD`, else `main`); the **Workflow tool is available**.
 4. **The working tree is clean** (a failed chunk is undone by a hard reset).
    If `git check-ignore -q .claude/worktrees/x` fails, first add
    `.claude/worktrees/` to `git rev-parse --git-path info/exclude`; then
    `git status --porcelain -- . ':(exclude).claude/worktrees'` prints nothing.
-5. **The Workflow tool is available.**
-6. **No dead run left work behind.** With a `plan.md`, run
+5. **No dead run left work behind.** With a `plan.md`, run
    `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" unfinished <change>`.
    Exit 1: show its `git reset --hard <boundary>` for the operator to run
    (never you), and the commits of theirs it lists, to cherry-pick afterwards.
@@ -111,7 +111,7 @@ If the run threw instead of returning a result, relay the error and stop.
 
 **Surviving sabotage edits** fail the gate. The operator marks one `equivalent`
 with a reason, or commits a catching test as `test(<change>):` and marks it
-`test-added`, then re-runs the gate. Never do either on their behalf.
+`test-added`, then re-runs the gate; never on their behalf.
 
 ## When it passes
 

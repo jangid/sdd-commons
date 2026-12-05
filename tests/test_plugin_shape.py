@@ -259,14 +259,63 @@ class SkillShapeTest(unittest.TestCase):
             self.assertIn(phrase, derive)
 
     def test_migrate_writes_marker_last(self):
-        # The marker is what says "migrated": migrate's steps never write it (bar the
-        # case with nothing to backfill, worded without the path); sdd:backfill does,
-        # after the gate (design §8.4).
+        # The marker is what says "migrated". sdd:backfill writes it after the gate;
+        # migrate's steps 1 and 2 never do; step 3 does only when nothing is left to
+        # backfill, and only after the test command and `coverage` are clean.
         steps = migrate_steps()
         self.assertEqual([n for n, _, _ in steps], [1, 2, 3], "steps are numbered 1..n")
-        for _, title, body in steps:
+        for _, title, body in steps[:2]:
             self.assertNotIn(".sdd-version", title + body, f"step {title!r} writes the marker")
-        self.assertIn("written last, by `sdd:backfill`", " ".join(skill_text("migrate").split()))
+        flat = " ".join(skill_text("migrate").split())
+        self.assertIn("by `sdd:backfill` once `gate backfill` passes", flat)
+        none = " ".join(paragraph_with(steps[2][2], "nothing is uncovered").split())
+        order = [none.index(p) for p in (
+            "run the test command", 'sddcheck.py" coverage', "Only if both are clean",
+            'git commit -m "chore(sdd): migrate to marker 6"',
+        )]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("dangling", none)
+        # A finding is never waved through: an uncovered criterion is backfilled after
+        # all; a dangling token or a failing suite goes to the operator, no marker.
+        self.assertIn("something to backfill after all", none)
+        self.assertIn("write no marker", none)
+        self.assertEqual(none.count("docs/.sdd-version"), 1)
+
+    def test_build_skill_refuses_the_backfill(self):
+        # The backfill tests existing code; building it would let implementers change
+        # source (the gate fails that too). It belongs to sdd:backfill.
+        text = skill_text("build")
+        before = text[: text.index("## Launching")]
+        refusal = " ".join(paragraph_with(before, "the change is not `backfill`").split())
+        self.assertIn("The change `backfill` is the migration's, never built here: `sdd:backfill`", refusal)
+
+    def test_status_sends_the_backfill_to_its_own_skills(self):
+        flat = " ".join(paragraph_with(skill_text("status"), "The change `backfill` is the migration's").split())
+        self.assertIn("never built with `sdd:build`", flat)
+        self.assertIn("its next command is `sdd:backfill`, or `sdd:migrate` while "
+                      "`docs/sdd/changes/backfill/plan.md` is not yet committed", flat)
+
+    def test_backfill_skill_handles_every_phase_it_can_meet(self):
+        text = skill_text("backfill")
+        refusal = " ".join(paragraph_with(text, "**The phase allows it.**").split())
+        for phase in ("draft", "approval-stale", "plan-stale", "building", "built", "fail", "pass"):
+            self.assertIn(f"`{phase}`", refusal)
+        flat = " ".join(text.split())
+        # A failed gate with every area ticked must not loop.
+        failed = " ".join(paragraph_with(text, "Every area ticked and `fail`").split())
+        self.assertIn("A coverage or test failure is not repaired automatically", failed)
+        self.assertIn("never re-run the gate unchanged", failed)
+        # Open entries are read from the ledger, not only from this run's result, and
+        # settled before the gate; the ledger edit has its own subject.
+        self.assertIn("read every open entry of `docs/sdd/changes/backfill/sabotage.json`", flat)
+        self.assertIn("before any gate", flat)
+        self.assertIn("chore(backfill): settle sabotage entries", flat)
+        # Areas carry their chunk ids and the operator's expected failures.
+        self.assertIn("`chunk` its id", flat)
+        self.assertIn("`expectedFailures` the ids of the area listed under the note's `## Expected failures`", flat)
+        self.assertIn("an area whose criteria were all ruled wrong", flat)
+        self.assertIn("The gate fails a backfill whose range changes any source file", flat)
+        self.assertNotIn("design §", text)
 
     def test_migrate_and_backfill_never_delete_old_documents_or_push(self):
         for name in ("migrate", "backfill"):
@@ -305,7 +354,7 @@ class SkillShapeTest(unittest.TestCase):
         # Design §8.3: disputes and gaps are the operator's; a code bug keeps its
         # criterion and its test, marked as an expected failure, and is listed.
         flat = " ".join(skill_text("backfill").split())
-        for phrase in ("is the code wrong, or the criterion?", "`unspecified`",
+        for phrase in ("Is the code wrong, or the criterion?", "`unspecified`",
                        "`## Left open on purpose`", "`## Expected failures`",
                        "marked as an expected failure in the project's own test framework",
                        "`## Defects`", "never settle a dispute or a gap on the operator's behalf"):
@@ -340,7 +389,12 @@ class SkillShapeTest(unittest.TestCase):
     def test_saboteur_knows_a_backfill_job(self):
         text = (PLUGIN / "agents" / "saboteur.md").read_text()
         self.assertIn("backfill", text)
-        self.assertIn("backfill", (PLUGIN / "agents" / "test-writer.md").read_text())
+        writer = " ".join((PLUGIN / "agents" / "test-writer.md").read_text().split())
+        self.assertIn(
+            "A backfill job (a migration's existing code, no chunk) says so: the code is in "
+            "your tree by design, but each assertion still comes from the criterion.",
+            writer,
+        )
 
     def test_the_baseline_is_gone(self):
         # backfill.js replaces baseline.js (design §8.3, §9): nothing may name it.
