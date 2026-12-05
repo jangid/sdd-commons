@@ -301,6 +301,10 @@ The 1.x flow stands. Differences:
   nothing to plant in. In 2.0 the saboteur then plants in the source files
   the chunk's `Paths:` line names, restricted to the behaviour the chunk's
   criteria describe, and the ledger gets its entries as usual.
+- **Nothing to build.** A change whose contract holds only `## Left open on
+  purpose` lines gets a plan with no chunks; the workflow builds nothing and
+  the gate accepts the empty plan and an empty sabotage ledger for it, and for
+  no other contract.
 - **Additive amendment.** When an approved change is amended and the new
   delta differs from the planned one (the delta at the newest commit that
   wrote the plan's `contract_sha256`: its `plan` or latest `amend plan`

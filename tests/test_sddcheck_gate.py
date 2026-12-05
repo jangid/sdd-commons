@@ -39,6 +39,7 @@ from sddcheck import (  # noqa: E402
 CAUGHT = [("C1-1", "caught", ""), ("C1-2", "test-added", "")]
 EDITED = "the contract was edited after approval; approve it again with sdd:spec"
 PLAN_STALE = "plan.md contract_sha256 does not match the contract's current hash"
+NO_CHUNKS = "the plan has no chunks but the contract changes criteria"
 
 
 class GateBase(unittest.TestCase):
@@ -412,11 +413,57 @@ class ApprovedStateTests(GateBase):
         commit(self.repo, "chore: second chunk", {})
         self.assertEqual(self.integrity(), ["chunk C2 is not ticked in plan.md"])
 
-    def test_a_plan_with_no_chunks_fails(self):
+    def test_a_plan_with_no_chunks_fails_for_a_contract_that_changes_criteria(self):
         self.passing()
         write_plan(self.repo, "c", chunks=0)
         commit(self.repo, "chore: empty plan", {})
-        self.assertEqual(self.integrity(), ["plan.md has no chunks"])
+        self.assertEqual(self.integrity(), [NO_CHUNKS])
+        # A defect needs a test and a fix too, so it is something to build.
+        write_change(self.repo, "d", defects=["AC-p-1 fails for 0: expected 1, got 2"])
+        approve(self.repo, "d")
+        write_plan(self.repo, "d", chunks=0)
+        commit(self.repo, "chore(d): plan", {})
+        self.assertEqual(self.integrity("d"), [NO_CHUNKS])
+        # And its missing ledger is still a finding.
+        self.assertEqual(run_gate(self.repo, "d").checks["sabotage"], ["sabotage.json missing"])
+
+    def left_open_only(self, name, left_open, ledger=None):
+        """A change `name` on top of what is committed whose contract is only these
+        left-open lines (area `p` is rewritten with them), approved and planned with no
+        chunks; `ledger` (a list of entries) is written when given, else no
+        sabotage.json exists."""
+        write_change(self.repo, name)
+        write_area(self.repo, "p", {1: "Behaviour 1 holds."}, left_open=left_open)
+        approve(self.repo, name)
+        write_plan(self.repo, name, chunks=0)
+        if ledger is not None:
+            write_ledger(self.repo, name, ledger)
+        commit(self.repo, f"chore({name}): plan", {})
+
+    def test_a_left_open_only_change_needs_no_chunk_and_no_ledger(self):
+        self.passing()
+        self.left_open_only("l", ["the wording of errors"])
+        r = run_gate(self.repo, "l")
+        self.assertEqual(r.checks, {"tests": [], "coverage": [], "integrity": [], "sabotage": []})
+        self.assertEqual(sddcheck.change_phase(self.repo, "l"), "built")
+        # End to end, through the command: the report reads pass.
+        cli = run_cli("--root", self.repo, "gate", "l")
+        self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+        self.assertIn("gate: pass", cli.stdout)
+        self.assertEqual(sddcheck.change_phase(self.repo, "l"), "pass")
+
+    def test_a_left_open_only_change_accepts_an_empty_ledger(self):
+        self.passing()
+        self.left_open_only("l", ["the wording of errors"], ledger=[])
+        self.assertEqual(check_sabotage(self.repo, "l"), [])
+        self.assertEqual(run_gate(self.repo, "l").status, "pass")
+
+    def test_removing_a_left_open_line_alone_also_needs_no_chunk(self):
+        self.passing()
+        self.left_open_only("a", ["the order of results"])  # adds the line
+        self.left_open_only("r", [])  # based after it, takes it away
+        self.assertEqual(self.integrity("r"), [])
+        self.assertEqual(run_gate(self.repo, "r").status, "pass")
 
 
 class CollectionProbeTests(GateBase):

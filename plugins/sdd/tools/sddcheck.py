@@ -693,8 +693,12 @@ def change_phase(root: Path, change: str) -> str:
         return "approved"
     if plan.contract_sha256 != note.contract_sha256:
         return "plan-stale"  # approved again, on a different contract, after the plan
-    # A plan that parsed to zero chunks has nothing built: all([]) must not read as done.
-    if not plan.chunks or not all(ticked for _, ticked in plan.chunks):
+    # A plan that parsed to zero chunks has nothing built: all([]) must not read as
+    # done, unless the contract asked for nothing to be built (left-open lines only).
+    if not plan.chunks:
+        if not _builds_nothing_on_disk(root, change):
+            return "building"
+    elif not all(ticked for _, ticked in plan.chunks):
         return "building"
     report = _change_dir(root, change) / "report.md"
     if not report.is_file():
@@ -1624,7 +1628,23 @@ def check_history(
 SABOTAGE_OUTCOMES = ("caught", "test-added", "equivalent", "survived", "unspecified")
 
 
-def check_sabotage(root: Path, change: str) -> list[str]:
+def builds_nothing(delta: Delta, change: Change) -> bool:
+    """True when the contract asks for no chunk: no criterion added, modified or
+    removed and no defect, so at most `## Left open on purpose` lines changed.
+
+    Such a change gets a plan with no chunks and needs no sabotage ledger (design
+    §7.6, "Nothing to build"); the gate accepts both for it, and for no other contract.
+    """
+    return not (delta.added or delta.modified or delta.removed or change.defects)
+
+
+def _builds_nothing_on_disk(root: Path, change: str) -> bool:
+    """`builds_nothing` for `change` as it stands, measured from its note's base."""
+    note = load_change(root, change)
+    return builds_nothing(compute_delta(root, _require_base(root, note)), note)
+
+
+def check_sabotage(root: Path, change: str, nothing_to_build: bool | None = None) -> list[str]:
     """Gate check 4: the sabotage ledger's open entries, in file order.
 
     An entry is open when its outcome is `survived` or `unspecified` (`<id>
@@ -1636,10 +1656,25 @@ def check_sabotage(root: Path, change: str) -> list[str]:
     `sabotage.json has no entries`. Each chunk ticked in plan.md with no entry adds
     `chunk <C> has no sabotage ledger entry`. A ledger that is not valid JSON, has no
     `entries` list or holds a non-object entry is a configuration error (SddError).
+
+    One exception: a plan with no chunks for a contract that builds nothing
+    (`builds_nothing`) planted nothing, so a missing or empty ledger is no finding.
+    `nothing_to_build` is that judgement when the caller has the delta already; None
+    computes it from disk, and only when the plan has no chunks.
     """
     path = _change_dir(root, change) / "sabotage.json"
+    plan = load_plan(root, change)
+
+    def exempt() -> bool:
+        """The ledger may be missing or empty: a chunkless plan, nothing to build."""
+        if plan is None or plan.chunks:
+            return False
+        if nothing_to_build is not None:
+            return nothing_to_build
+        return _builds_nothing_on_disk(root, change)
+
     if not path.is_file():
-        return ["sabotage.json missing"]
+        return [] if exempt() else ["sabotage.json missing"]
     try:
         data = json.loads(_read_text(path))
     except json.JSONDecodeError as exc:
@@ -1648,7 +1683,8 @@ def check_sabotage(root: Path, change: str) -> list[str]:
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         raise SddError(f"{path}: expected an object with an `entries` list of objects")
     if not entries:
-        return ["sabotage.json has no entries"]  # nothing recorded is not "nothing survived"
+        # Nothing recorded is not "nothing survived", unless nothing was there to plant.
+        return [] if exempt() else ["sabotage.json has no entries"]
     found: list[str] = []
     for entry in entries:
         entry_id = str(entry.get("id", "?"))
@@ -1661,7 +1697,6 @@ def check_sabotage(root: Path, change: str) -> list[str]:
             found.append(f"{entry_id} (unknown outcome {outcome!r})")
     # A chunk is ticked only after its sabotage check, so a ticked chunk with no entry
     # was closed without one (or its entries were removed): nothing shows its tests bite.
-    plan = load_plan(root, change)
     recorded = {str(e.get("chunk", "")) for e in entries}
     for chunk, ticked in plan.chunks if plan else []:
         if ticked and chunk not in recorded:
@@ -1785,10 +1820,12 @@ def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
     `delta` is the change's delta from its `base:` (computed once by the gate). In
     order: the note is not approved; its recorded `contract_sha256` is not the
     contract's hash now (checked only for an approved note: a draft has no hash to
-    compare; an approved note with no hash at all says so); the contract is empty (no delta and no defect: nothing to build); no
-    plan.md (the remaining checks need one); the plan was written against another
-    contract; the plan has no chunks; each unticked chunk. Otherwise the other checks
-    would be judging a contract nobody approved, or a build that never finished.
+    compare; an approved note with no hash at all says so); the contract is empty (no
+    delta and no defect: nothing to build); no plan.md (the remaining checks need
+    one); the plan was written against another contract; the plan has no chunks while
+    the contract changes a criterion or names a defect (`builds_nothing`); each
+    unticked chunk. Otherwise the other checks would be judging a contract nobody
+    approved, or a build that never finished.
     """
     found = []
     current = _hash_contract(delta, change, _require_base(root, change))
@@ -1811,8 +1848,10 @@ def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
         return found + ["plan.md missing"]
     if plan.contract_sha256 != current:
         found.append("plan.md contract_sha256 does not match the contract's current hash")
-    if not plan.chunks:
-        found.append("plan.md has no chunks")  # zero chunks is nothing built, not "all ticked"
+    # Zero chunks is nothing built, not "all ticked", unless the contract asked for
+    # nothing to be built (only left-open lines changed).
+    if not plan.chunks and not builds_nothing(delta, change):
+        found.append("the plan has no chunks but the contract changes criteria")
     found += [f"chunk {c} is not ticked in plan.md" for c, ticked in plan.chunks if not ticked]
     return found
 
@@ -1874,7 +1913,7 @@ def run_gate(
         "tests": [f"exit {done.returncode}"] if done.returncode != 0 else [],
         "coverage": check_coverage(root, cfg, load_system_spec(root)),
         "integrity": integrity,
-        "sabotage": check_sabotage(root, change),
+        "sabotage": check_sabotage(root, change, builds_nothing(delta, note)),
     }
     probed = None
     if not (checks["tests"] or checks["coverage"] or checks["integrity"]):
