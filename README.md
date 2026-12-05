@@ -143,9 +143,10 @@ anyway, it first printed the `git checkout -- <paths>` that restores any test
 file it was overwriting.
 
 **Configuration changes.** The gate fails a change whose range edits
-`.sdd/config.toml` (narrowing the test globs would hide a test from it). Make
-any config change, such as adding `focused_test_command`, its own commit before
-a change's branch starts.
+`.sdd/config.toml` at all (narrowing the test globs would hide a test from it).
+Make any config change, such as adding `focused_test_command`, its own commit
+before a change's base; once the base exists, only rewriting the branch can put
+the edit before it (see Known limits).
 
 **A slow test suite.** The build runs your test command after every merge and
 once per planted sabotage edit, often twenty or more per chunk. If the command
@@ -313,9 +314,19 @@ is what enforces the rule.
   `/sdd:status` once a later change edits the specification. It blocks nothing.
 - Amending an earlier change of a stacked line after the next is stacked on it
   is not supported: make the amendment a new change.
-- Changes run by hand in parallel: a branch that takes in another change's
-  edits to the specification (a merge from the default branch) must be re-based
-  in its note and approved again. Runs avoid this by stacking.
+- Changes run by hand in parallel: two that touch different areas need
+  nothing. One that must take in another's specification edits from the default
+  branch can do so today only by a rebase onto it, then moving `base:` in its
+  note to the commit it was rebased onto and approving again. Taken in by a
+  merge, the gate fails for good ("merges <parent>, which does not descend from
+  the base") and `amendment` reports `additive: false`. Whether a merge of the
+  default branch should be exempt from that rule is an open decision. Runs avoid
+  all of this by stacking.
+- Any edit to `.sdd/config.toml` after a change's base fails the gate, adding
+  `focused_test_command` included, and inside a backfill the base cannot move
+  forward past the derived areas (they are its delta). Set the commands before
+  the base (for a migration, in `/sdd:migrate`'s first step); otherwise the
+  config edit has to be placed before the base by rewriting the branch.
 - A run stops at its first pause, whatever the later changes depend on.
 - `verify-all` is not part of the gate; schedule it in CI.
 - A backfill annotation line added inside a multi-line string literal is not

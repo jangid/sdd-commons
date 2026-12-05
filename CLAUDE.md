@@ -195,7 +195,11 @@ real migration are checked by the manual proof runs in `CONTRIBUTING.md`, not
 the gate. Known limits (README §Known limits has the full list): a project must
 be its git repository's root; review-landed code gets no second sabotage pass;
 the history check trusts the `test(` prefix; a `pass` is not re-checked against
-later commits; hand-run parallel changes must re-base and re-approve; the run
+later commits; a hand-run change needing another's specification edits must
+rebase onto the default branch, move `base:` and re-approve (a merge fails the
+gate for good; whether to exempt it is open), while ones in different areas
+need nothing; any `.sdd/config.toml` edit after a change's base fails the gate
+(in a backfill only a branch rewrite can put it before the base); the run
 stops at its first pause; `verify-all` is not part of the gate; test
 configuration outside the test globs is not protected; a coverage failure is
 not repaired automatically; a re-plan of one chunk during a build cannot

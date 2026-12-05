@@ -204,9 +204,12 @@ carrying the old hash is stale. This replaces 1.x's convention that the skill
 resets `status:` by hand.
 
 A change branch that takes in another change's edits to the specification
-(a merge from the default branch) has a different delta against its recorded
-base and must be re-based in its note and approved again. Stacked runs avoid
-this; it is a known limit for hand-run parallel changes.
+has a different delta against its recorded base. As built, it can take them in
+only by a rebase onto the default branch, then moving `base:` and approving
+again: a merge of the default branch has a parent that does not descend from
+the base, which check 3 (§7.5) fails for good. Whether to exempt such a merge
+is an open decision. Changes in different areas need nothing; stacked runs
+avoid the rest; it is a known limit for hand-run parallel changes.
 
 ### 7.4 Skills (five)
 

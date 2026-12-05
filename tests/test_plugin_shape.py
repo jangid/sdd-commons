@@ -238,6 +238,9 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("before the backfill's base", config)
         self.assertIn("focused_test_command", config)
         self.assertIn("before any derived area", derive)
+        # Said plainly: any edit fails the gate, and later only a rewrite helps.
+        self.assertIn("edits the config at all, even to add `focused_test_command`", config)
+        self.assertIn("by rewriting the branch", config)
 
     def test_migrate_lays_out_marker_five_features_keeping_their_ids(self):
         layout = " ".join(migrate_steps()[1][2].split())
@@ -303,8 +306,14 @@ class SkillShapeTest(unittest.TestCase):
         flat = " ".join(text.split())
         # A failed gate with every area ticked must not loop.
         failed = " ".join(paragraph_with(text, "Every area ticked and `fail`").split())
-        self.assertIn("A coverage or test failure is not repaired automatically", failed)
+        self.assertIn("A coverage, test or integrity failure (a changed source file, a "
+                      "config edit) is not repaired automatically", failed)
         self.assertIn("never re-run the gate unchanged", failed)
+        # Settling open entries is followed by the gate again, not by a stop.
+        self.assertIn("then the gate is run again", failed)
+        # A config edit after the base fails the gate; the skill says so up front.
+        self.assertIn("edits the config (`focused_test_command` too)", flat)
+        self.assertIn("only a branch rewrite puts the edit first", flat)
         # Open entries are read from the ledger, not only from this run's result, and
         # settled before the gate; the ledger edit has its own subject.
         self.assertIn("read every open entry of `docs/sdd/changes/backfill/sabotage.json`", flat)
