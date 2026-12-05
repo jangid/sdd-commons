@@ -21,7 +21,6 @@ The project must be the root of its git repository (`git rev-parse
   layout. Stop and point to `sdd:migrate`.
 - **No marker.** Detect the test command and where source and tests live
   (Makefile, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`) and propose:
-
   ```toml
   test_command = "make test"
   source_globs = ["src/**"]
@@ -29,11 +28,9 @@ The project must be the root of its git repository (`git rev-parse
   mutation_command = ""        # optional diff-scoped mutation tool; empty means none
   focused_test_command = ""    # optional, for a slow suite: e.g. "pytest {files}"
   ```
-
   If a tracked file (`git ls-files`) matches the source globs, the project has
-  code but has never used sdd: stop and point to `sdd:migrate`, which derives
-  a specification of what exists first; write nothing. Otherwise the project
-  is set up once its branch exists (next section).
+  code but has never used sdd: write nothing; stop and point to `sdd:migrate`.
+  Otherwise the project is set up once its branch exists (next section).
 
 ## The branch, and set-up
 
@@ -74,7 +71,9 @@ leaves its parent); then `## Intent`, `## Non-goals`, `## Assumptions` (each
 decision taken without asking and what it rests on, or `None.`), `## Defects`
 (each item naming one criterion id and the input that shows it, or `None.`),
 `## Other tests that change` (paths of old tests naming no criterion that the
-change must alter, or `None.`), and notes. It holds no criterion text.
+change must alter, or `None.`), and notes. It holds no criterion text. A draft
+`sdd:migrate` laid out (no `base:`, criteria under `## Notes`): on its branch,
+move each criterion into its area (below), delete it here, and write `base:`.
 
 ## Editing the specification
 
@@ -113,8 +112,8 @@ and note by name as `docs(<change>): approve`: the first human gate, before
 `sdd:build`. No build agent edits the specification or note.
 
 **Amending an approved change** (the operator's wish, a build's `spec` question
-or an `## Unspecified behaviour` entry, settled by a new criterion or a
-`## Left open on purpose` line): first set the note's `status: draft`, then edit
-as above; passed or not, it reads `draft` (`blocked` while a blocked report
-stands) until approved again the same way, which writes the new hash; the build
-then extends the plan if the amendment only adds, else re-plans.
+or an `## Unspecified behaviour` entry, settled by a new criterion or a `## Left
+open on purpose` line): first set the note's `status: draft`, then edit as above;
+passed or not, it reads `draft` (`blocked` while a blocked report stands) until
+approved again the same way, which writes the new hash; the build then extends
+the plan if the amendment only adds, else re-plans.

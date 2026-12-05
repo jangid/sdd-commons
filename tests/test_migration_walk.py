@@ -19,6 +19,7 @@ from tests.helpers import (
     _write,
     commit,
     git,
+    make_repo,
     run_cli,
     write_area,
     write_ledger,
@@ -174,6 +175,41 @@ class MigrationWalkTests(unittest.TestCase):
         self.assertIn("even with no area", layout)
         self.assertIn("tracked", layout)
         self.assertLess(text.index("lay out the specification"), text.index("contract-hash"))
+
+
+class MigratedDraftTests(unittest.TestCase):
+    """A draft change laid out from a 1.x draft feature, picked up after the marker."""
+
+    def test_it_reads_draft_and_sdd_spec_gives_it_a_base(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = make_repo(Path(tmp.name) / "r")
+        commit(repo, "chore(sdd): lay out the specification", {
+            "docs/sdd/changes/widget/change.md": DRAFT_NOTE.format(
+                name="widget", notes="- AC-widget-1: It spins."),
+        })
+        self.assertEqual(run_cli("--root", repo, "status", "widget").stdout, "widget\tdraft\n")
+        # No base yet: delta says what writes it rather than failing obscurely.
+        r = run_cli("--root", repo, "delta", "widget")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("has no `base:` in its note", r.stderr)
+        self.assertIn("sdd:spec writes it", r.stderr)
+        # sdd:spec on the change's branch: base written, the criterion moved into its
+        # area file and its text deleted from the note.
+        git(repo, "switch", "-q", "-c", "widget")
+        note = repo / "docs/sdd/changes/widget/change.md"
+        base = git(repo, "rev-parse", "HEAD")
+        text = note.read_text().replace("status: draft\n", f"status: draft\nbase: {base}\n")
+        note.write_text(text.replace("- AC-widget-1: It spins.", "None."))
+        write_area(repo, "widget", {1: "It spins."})
+        r = run_cli("--root", repo, "delta", "widget")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('"id":"AC-widget-1"', r.stdout)
+
+    def test_sdd_spec_says_how_to_pick_such_a_draft_up(self):
+        spec = " ".join((ROOT / "plugins/sdd/skills/spec/SKILL.md").read_text().split())
+        self.assertIn("A draft `sdd:migrate` laid out (no `base:`, criteria under `## Notes`)", spec)
+        self.assertIn("move each criterion into its area (below), delete it here, and write `base:`", spec)
 
 
 if __name__ == "__main__":

@@ -1508,7 +1508,12 @@ def _unclean_merge_paths(
 def _require_base(root: Path, change: Change) -> str:
     """The full sha of the change's `base:`; SddError when it has none or it is unknown."""
     if not change.base:
-        raise SddError(f"change {change.name!r} has no `base:` in its note")
+        # A draft sdd:migrate laid out has none until sdd:spec picks it up and places
+        # its criteria: say so, since its status still reads `draft`.
+        raise SddError(
+            f"change {change.name!r} has no `base:` in its note; sdd:spec writes it "
+            "when it places the change's criteria"
+        )
     return _require_commit(root, change.base)
 
 
