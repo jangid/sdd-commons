@@ -31,7 +31,8 @@ Usage:
         changes what the checks judge)
     sddcheck.py [--root DIR] unfinished CHANGE [--base SHA]
         print chunk work a dead run left after the last boundary commit (plan, close,
-        amend plan, re-plan), and the reset (exit 1 if any). The base defaults to
+        amend plan, reclassify sabotage entries, land review finding, re-plan), also
+        on a fully ticked plan, and the reset (exit 1 if any). The base defaults to
         the note's `base:`; a `--base` must be that commit or an ancestor of it (an
         earlier one only searches further back)
     sddcheck.py [--root DIR] verify-all
