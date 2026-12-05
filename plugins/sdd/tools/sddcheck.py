@@ -88,7 +88,7 @@ import signal
 import subprocess
 import sys
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # A name of an area, a change or a run: lowercase alphanumeric words joined by single
@@ -632,6 +632,9 @@ class Run:
     status: str
     base: str
     changes: list[str]  # in the table's (build) order
+    # Per change, the criterion ids the plan names it may fix as `## Defects` entries
+    # (the table's `Defects` column; every change maps to [] when there is none).
+    defects: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _run_dir(root: Path, run: str) -> Path:
@@ -660,8 +663,11 @@ def load_run(root: Path, run: str) -> Run:
     """Read run `run`'s plan: frontmatter and the changes of its table, in order.
 
     The table is the one whose header's first cell is `Change`; a row's first cell is
-    a change name (backticks allowed). SddError when the plan is missing, has no such
-    table, or a row names an invalid change.
+    a change name (backticks allowed). A header cell `Defects` names the column of the
+    criteria each change may fix as `## Defects` entries: criterion ids (backticks and
+    commas allowed) or `none`; an empty or missing cell, or no such column, is none.
+    SddError when the plan is missing, has no such table, a row names an invalid
+    change, or a `Defects` cell is anything else.
     """
     path = _run_dir(root, run) / "plan.md"
     if not path.is_file():
@@ -676,17 +682,31 @@ def load_run(root: Path, run: str) -> Run:
     )
     if header is None:
         raise SddError(f"{path}: no `| Change | ... |` table")
+    titles = [c.lower() for c in _cells(lines[header])]
+    column = titles.index("defects") if "defects" in titles else None
     changes: list[str] = []
+    defects: dict[str, list[str]] = {}
     for line in lines[header + 1 :]:
         if not line.lstrip().startswith("|"):
             break  # the table ends at its first non-row line
-        first = _cells(line)[0].strip("`")
+        cells = _cells(line)
+        first = cells[0].strip("`")
         if set(first) <= set("-: "):
             continue  # the header's separator row
         if not NAME_RE.fullmatch(first):
             raise SddError(f"{path}: invalid change name {first!r} in the table")
         changes.append(first)
-    return Run(run, meta.get("status", ""), meta.get("base", ""), changes)
+        cell = cells[column] if column is not None and column < len(cells) else ""
+        ids = [m.group(0) for m in TOKEN_RE.finditer(cell)]
+        # Whatever is left once the ids, backticks, commas and spaces are gone must be
+        # nothing (or `none` alone): prose would otherwise read as "no defects".
+        rest = TOKEN_RE.sub("", cell).replace("`", "").replace(",", "").strip()
+        if rest and not (rest.lower() == "none" and not ids):
+            raise SddError(
+                f"{path}: the Defects cell of {first} must hold criterion ids or `none`: {cell!r}"
+            )
+        defects[first] = ids
+    return Run(run, meta.get("status", ""), meta.get("base", ""), changes, defects)
 
 
 @dataclass
@@ -2077,11 +2097,12 @@ def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
     `delta` is the change's delta from its `base:` (computed once by the gate). In
     order: the note is not approved; its recorded `contract_sha256` is not the
     contract's hash now (checked only for an approved note: a draft has no hash to
-    compare; an approved note with no hash at all says so); the contract is empty (no
-    delta and no defect: nothing to build); no plan.md (the remaining checks need
-    one); the plan was written against another contract; the plan has no chunks while
-    the contract changes a criterion or names a defect (`builds_nothing`); each
-    unticked chunk. Otherwise the other checks would be judging a contract nobody
+    compare; an approved note with no hash at all says so); `approved_by: run` on a
+    note listing other tests to change (a run may not grant that licence); the
+    contract is empty (no delta and no defect: nothing to build); no plan.md (the
+    remaining checks need one); the plan was written against another contract; the
+    plan has no chunks while the contract changes a criterion or names a defect
+    (`builds_nothing`); each unticked chunk. Otherwise the other checks would be judging a contract nobody
     approved, or a build that never finished.
     """
     found = []
@@ -2095,6 +2116,10 @@ def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
         )
     elif change.contract_sha256 != current:
         found.append("the contract was edited after approval; approve it again with sdd:spec")
+    if change.approved_by == "run" and change.other_tests:
+        # The list licenses changing old tests that name no criterion; only the
+        # operator may grant that (design §7.7 step 4), so a run's approval cannot.
+        found.append("a run may not approve a change that lists other tests to change")
     if _empty(delta) and not change.defects:
         found.append(
             "the contract is empty: the change adds, modifies and removes no criterion "

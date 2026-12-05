@@ -372,6 +372,25 @@ class RunTests(unittest.TestCase):
         self.assertEqual(len(run.base), 40)
         self.assertEqual(run.changes, ["second-thing", "first-thing"])  # table order
 
+    def test_the_defects_column_names_per_change_what_it_fixes_as_defects(self):
+        # The plan names, per change, the criteria it may fix as `## Defects` entries:
+        # a run may self-approve a defect only where the plan named it.
+        path = write_run(self.repo, "r1", ["a", "b", "c"])
+        self.assertEqual(load_run(self.repo, "r1").defects, {"a": [], "b": [], "c": []})
+        text = path.read_text()
+        new = (text.replace("| Depends on |\n|---|---|---|---|", "| Depends on | Defects |\n|---|---|---|---|---|")
+                   .replace("| none |\n", "| none | AC-p-1, `AC-q-2` |\n")
+                   .replace("| a |\n", "| a | none |\n"))
+        self.assertNotEqual(new, text)
+        path.write_text(new)
+        run = load_run(self.repo, "r1")
+        self.assertEqual(run.changes, ["a", "b", "c"])
+        self.assertEqual(run.defects, {"a": ["AC-p-1", "AC-q-2"], "b": [], "c": []})
+        # A cell that is neither ids nor `none` is refused, not read as no defects.
+        path.write_text(new.replace("| a | none |", "| a | the rounding bug |"))
+        with self.assertRaisesRegex(SddError, "Defects"):
+            load_run(self.repo, "r1")
+
     def test_run_with_an_invalid_change_name_raises(self):
         path = write_run(self.repo, "r1", ["ok"])
         path.write_text(path.read_text().replace("| ok |", "| Not_OK |"))

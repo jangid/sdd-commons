@@ -385,6 +385,34 @@ class ApprovedStateTests(GateBase):
         self.build("l")
         self.assertEqual(self.integrity("l"), [])
 
+    RUN_OTHER_TESTS = "a run may not approve a change that lists other tests to change"
+
+    def test_a_run_may_not_approve_a_change_listing_other_tests(self):
+        # `## Other tests that change` licenses the test writer to alter old tests
+        # that name no criterion: only the operator may grant that (design §7.7).
+        self.passing()
+        for by in ("operator", "run"):
+            with self.subTest(by=by):
+                name = f"o-{by}"
+                write_change(self.repo, name, defects=["AC-p-1 fails for 0"],
+                             other_tests=["tests/test_app.py"])
+                approve(self.repo, name, by=by)
+                write_plan(self.repo, name, chunks=1, ticked=1)
+                write_ledger(self.repo, name, CAUGHT)
+                commit(self.repo, f"chore({name}): plan", {})
+                found = self.integrity(name)
+                if by == "run":
+                    self.assertEqual(found, [self.RUN_OTHER_TESTS])
+                else:
+                    self.assertEqual(found, [])
+        # A run-approved change listing none is fine.
+        write_change(self.repo, "n", defects=["AC-p-1 fails for 0"])
+        approve(self.repo, "n", by="run")
+        write_plan(self.repo, "n", chunks=1, ticked=1)
+        write_ledger(self.repo, "n", CAUGHT)
+        commit(self.repo, "chore(n): plan", {})
+        self.assertEqual(self.integrity("n"), [])
+
     def test_an_approved_note_without_a_hash_says_so(self):
         self.passing()
         _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"contract_sha256": ""})
