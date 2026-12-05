@@ -802,12 +802,11 @@ def check_coverage(root: Path, cfg: Config, spec: dict[str, Area]) -> list[str]:
     One finding per criterion (in any area) that no tracked test file names, in area
     then number order, then one per file and id where a test file names an id the
     specification lacks (a removed criterion's token left behind, or a typo). An
-    empty specification is itself a finding: nothing to cover is not "covered".
+    empty specification is not a finding (a new project has none; the gate refuses an
+    empty delta separately), though any token in a test file is then dangling.
     """
     by_file = _tokens_by_test_file(root, cfg)
     known = _spec_ids(spec)
-    if not known:
-        return ["the specification has no criteria"]
     named: set[str] = set().union(*by_file.values())
     findings = [f"{ac} is named by no tracked test file" for ac in known if ac not in named]
     known_set = set(known)
@@ -991,7 +990,7 @@ def _names_ac(root: Path, commit: str, rel: str) -> bool:
     done = _git(root, "show", f"{commit}:{rel}")
     if done.returncode != 0:
         return False  # not a blob at that commit (e.g. a submodule): names nothing
-    return bool(_ANY_AC_RE.search(done.stdout.decode("utf-8", errors="ignore")))
+    return bool(TOKEN_RE.search(done.stdout.decode("utf-8", errors="ignore")))
 
 
 def is_sdd_state(rel: str) -> bool:

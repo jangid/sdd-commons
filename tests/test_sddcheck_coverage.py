@@ -126,9 +126,19 @@ class CoverageTests(CoverageBase):
         (repo / "tests/t.py").unlink()  # still tracked, gone from disk
         self.assertEqual(len(self.findings(repo)), 1)
 
-    def test_empty_specification_is_a_finding(self):
+    def test_empty_specification_is_not_a_finding(self):
         repo = make_repo(self.tmp)
-        self.assertEqual(len(self.findings(repo)), 1)
+        self.assertEqual(self.findings(repo), [])
+        commit(repo, "test: x", {"tests/t.py": "# AC-p-1\n"})
+        found = self.findings(repo)  # a token against an empty spec is dangling
+        self.assertEqual(len(found), 1)
+        self.assertIn("AC-p-1", found[0])
+
+    def test_names_ac_reads_a_committed_file_for_tokens(self):
+        repo = make_repo(self.tmp)
+        sha = commit(repo, "test: x", {"tests/a.py": "# AC-p-1\n", "tests/b.py": "# none\n"})
+        self.assertTrue(sddcheck._names_ac(repo, sha, "tests/a.py"))
+        self.assertFalse(sddcheck._names_ac(repo, sha, "tests/b.py"))
 
     def test_cli_exit_1_lists_findings(self):
         repo = make_repo(self.tmp)
