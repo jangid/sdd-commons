@@ -42,16 +42,17 @@ class PluginShapeTest(unittest.TestCase):
         self.assertEqual(set(entry["skills"]), skills)
         self.assertEqual(set(entry["agents"]), agents)
         # Six skills: spec, build, run, status, migrate (design §7.4), and backfill,
-        # which holds the migration's §8.3 and §8.4 where migrate's 120 lines cannot
-        # (design §11 allows a sixth skill for exactly that).
+        # which holds the migration's §8.3 and §8.4, split off when the skill cap was
+        # 120 lines (design §11 allows a sixth skill for exactly that).
         self.assertEqual(len(entry["skills"]), 6)
 
-    def test_no_skill_has_references_dir_or_exceeds_120_lines(self):
+    def test_no_skill_has_references_dir_or_exceeds_150_lines(self):
+        # The operator raised the cap from 120 to 150 on 2026-12-06.
         for d in sorted(p for p in (PLUGIN / "skills").glob("*") if p.is_dir()):
             self.assertFalse((d / "references").exists(), d)
             self.assertTrue((d / "SKILL.md").is_file(), d)
             lines = (d / "SKILL.md").read_text().splitlines()
-            self.assertLessEqual(len(lines), 120, d)
+            self.assertLessEqual(len(lines), 150, d)
 
     def test_no_budget_vocabulary(self):
         # Every shipped file; __pycache__ is generated locally and never shipped.

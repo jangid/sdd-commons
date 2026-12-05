@@ -1,7 +1,8 @@
 # SDD 2.0: one system specification, and a run that drives the cycle
 
 Status: approved by the operator on 2026-12-05; amended during implementation
-in §7.3, §7.5, §7.6 and §7.7 (listed in §13). Date: 2026-12-05.
+in §7.3, §7.5, §7.6 and §7.7, and §5's skill line cap raised to 150 on
+2026-12-06 (all listed in §13). Date: 2026-12-05.
 Builds on the 1.0 design (`2026-12-04-sdd-rewrite-design.md`), which stays the
 authority for everything this document does not change.
 
@@ -86,7 +87,7 @@ the specification.
   and nothing in 2.0 may add a whole-suite run per criterion or per test file
   across the whole specification (§7.5).
 - Plugin conventions stay: four agent files with the same frontmatter rules,
-  skills at most 120 lines with no `references/`, British spelling.
+  skills at most 150 lines (120 when approved) with no `references/`, British spelling.
 - Version 2.0.0, layout marker `6`. Breaking. The last 1.x commit is tagged
   `v1.2.0` before work starts.
 
@@ -505,3 +506,5 @@ asked and one that may be assumed; `/sdd:migrate` on `alpha-tradr`.
 - **§7.7**: a run self-approves a `## Defects` entry only for a criterion the
   run plan's `Defects` column named for that change, and the gate fails a note
   `approved_by: run` that lists other tests to change.
+- **§5**: the operator raised the skill line cap from 120 to 150 on
+  2026-12-06; the agents' 60-line cap is unchanged.

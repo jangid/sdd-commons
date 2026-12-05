@@ -66,8 +66,8 @@ and writes it itself.
   branches, pausing under an ask rule. `status` adds runs, the specification's
   totals and a `migrating` line. `migrate` lays out 1.x and 0.x, derives the
   rest and takes the operator's approval as the change `backfill`; `backfill`
-  (new, split from `migrate` to keep both within 120 lines) tests it and writes
-  the marker.
+  (new, split from `migrate` to keep each skill within its line cap) tests it
+  and writes the marker. Skills may now run to 150 lines (1.x: 120).
 - **Gate.** Check 2 covers the whole specification with a static scan, finds
   dangling tokens, and probes only files naming criteria the change added or
   modified or a defect names; `verify-all` probes every naming file for CI.

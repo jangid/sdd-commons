@@ -167,7 +167,7 @@ enforces these):
 
 - Frontmatter is exactly `name` (the directory name) and `description`, which
   says `Use when` and `Do not use`.
-- At most 120 lines; no `references/`; no model names, effort or `VERDICT` tokens.
+- At most 150 lines; no `references/`; no model names, effort or `VERDICT` tokens.
 
 Agents (`plugins/sdd/agents/<name>.md`):
 
