@@ -151,13 +151,30 @@ class AreaTests(unittest.TestCase):
         text = AREA.split("## Left open on purpose")[0]
         self.assertEqual(parse_area("pricing", text).left_open, [])
 
-    def test_a_list_item_without_a_token_ends_a_criterion(self):
-        text = AREA.replace(
-            "- **AC-pricing-3**", "- a remark, not a criterion\n- **AC-pricing-3**"
-        )
+    def test_a_top_level_item_that_is_not_a_criterion_raises(self):
+        # A criterion written without the exact bold lead would otherwise parse to
+        # nothing: no coverage finding, outside the delta and the hash, editable after
+        # approval. So under `## Criteria` every item not nested in a criterion must be
+        # one; the error names the file and the line (line 17 is the inserted one).
+        for bad in (
+            "- a remark, not a criterion",
+            "- AC-pricing-2 text without the bold lead",
+            "1. __AC-pricing-2__ underscores, not asterisks",
+            "- ** AC-pricing-2** a space inside the bold",
+            "* AC-pricing-2",
+        ):
+            text = AREA.replace("- **AC-pricing-3**", f"{bad}\n- **AC-pricing-3**")
+            self.assertNotEqual(text, AREA)
+            with self.subTest(bad=bad):
+                with self.assertRaises(SddError) as ctx:
+                    parse_area("pricing", text)
+                self.assertIn("docs/sdd/spec/pricing.md:17", str(ctx.exception))
+        # An item nested deeper than its criterion is part of that criterion's text.
+        nested = AREA.replace("    It is never negative.", "  - a nested remark")
+        self.assertNotEqual(nested, AREA)
         self.assertEqual(
-            parse_area("pricing", text).criteria[0].text,
-            "An empty basket costs 0. It is never negative.",
+            parse_area("pricing", nested).criteria[0].text,
+            "An empty basket costs 0. - a nested remark",
         )
 
     def test_criterion_of_another_area_raises(self):

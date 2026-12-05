@@ -218,6 +218,21 @@ def _section(text: str, heading: str) -> str | None:
     return None
 
 
+def _section_lines(text: str, heading: str) -> list[tuple[int, str]]:
+    """The lines under `## <heading>` as `_section` finds them, each with its 1-based
+    line number in `text`, so a finding can name the line in the file."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == f"## {heading}":
+            found = []
+            for j in range(i + 1, len(lines)):
+                if lines[j].startswith("## "):
+                    break
+                found.append((j + 1, lines[j]))
+            return found
+    return []
+
+
 def _read_text(path: Path) -> str:
     """Read a UTF-8 file; undecodable or unreadable files become SddError (exit 2)."""
     try:
@@ -294,9 +309,11 @@ def parse_area(name: str, text: str) -> Area:
     A criterion is a list item under `## Criteria` whose content begins with the bold
     id `**AC-<name>-<n>**`. Its text is the rest of that line and every line after it
     up to the next heading or the next list item no deeper than its own (a deeper,
-    indented list is part of the criterion), whitespace-normalised. Other list items
-    under `## Criteria` are not criteria. SddError when `next:` is missing or not a
-    number, when the frontmatter names another area, when a criterion's id is not a
+    indented list is part of the criterion), whitespace-normalised. Any other list
+    item under `## Criteria` that is not nested in a criterion is SddError naming the
+    file and line: a criterion written without the exact bold lead must not silently
+    drop out of coverage, the delta and the hash. SddError too when `next:` is missing
+    or not a number, when the frontmatter names another area, when a criterion's id is not a
     token, belongs to another area, or repeats an earlier id.
     """
     meta = _frontmatter(text)
@@ -315,9 +332,18 @@ def parse_area(name: str, text: str) -> Area:
             cid, number, _, parts = current
             criteria.append(Criterion(cid, name, number, _normalise(" ".join(parts))))
 
-    for line in (_section(text, "Criteria") or "").splitlines():
+    for number, line in _section_lines(text, "Criteria"):
         item = _ITEM_RE.match(line)
         lead = _LEAD_RE.match(item.group(2)) if item else None
+        nested = item and current is not None and len(item.group(1)) > current[2]
+        if item and not nested and not (lead and lead.group(1).startswith("AC-")):
+            # A top-level item that is not a criterion: most likely one written without
+            # the exact bold lead (`- AC-x-1 ...`, `__AC-x-1__`, `** AC-x-1**`), which
+            # would otherwise be silently outside coverage, the delta and the hash.
+            raise SddError(
+                f"{SPEC_DIR}/{name}.md:{number}: a list item under `## Criteria` must "
+                f"begin `**AC-{name}-<n>**`: {line.strip()!r}"
+            )
         if lead and lead.group(1).startswith("AC-"):
             close()
             token = TOKEN_RE.fullmatch(lead.group(1))
@@ -329,10 +355,8 @@ def parse_area(name: str, text: str) -> Area:
                 raise SddError(f"area {name}: duplicate criterion id {lead.group(1)}")
             rest = item.group(2)[lead.end() :]
             current = (lead.group(1), int(token.group(2)), len(item.group(1)), [rest])
-        elif _HEADING_RE.match(line) or (
-            item and current is not None and len(item.group(1)) <= current[2]
-        ):
-            close()  # a heading, or a sibling list item that is not a criterion
+        elif _HEADING_RE.match(line):
+            close()  # a deeper heading (`### `) inside the section ends a criterion
             current = None
         elif current is not None:
             current[3].append(line)
