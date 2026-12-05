@@ -1038,98 +1038,227 @@ def implementer_owns(root: Path, base: str, head: str, rel: str) -> bool:
     return not _exists_at(root, base, rel) and rel not in _test_commit_paths(root, base, head)
 
 
+def licensed_ids(delta: Delta, change: Change) -> set[str]:
+    """The ids whose existing tests a change's test writer may change.
+
+    A criterion the delta modifies (by its id before the change, the text the old
+    tests were written to) or removes, and a criterion a `## Defects` entry names (its
+    tests may have been asserting the faulty behaviour). An added criterion licenses
+    nothing: no test that existed at the base can be about it.
+    """
+    return (
+        {before.id for before, _after in delta.modified}
+        | {c.id for c in delta.removed}
+        | set(change.defects)
+    )
+
+
+def _ids_at(root: Path, commit: str, rel: str) -> set[str]:
+    """The criterion ids `rel` names at `commit` (empty when it is not a blob there)."""
+    done = _git(root, "show", f"{commit}:{rel}")
+    if done.returncode != 0:
+        return set()
+    text = done.stdout.decode("utf-8", errors="ignore")
+    return {f"AC-{m.group(1)}-{m.group(2)}" for m in TOKEN_RE.finditer(text)}
+
+
+# What an annotation line may start with, after leading whitespace: the comment
+# markers of the common test languages (§7.5).
+_COMMENT_MARKERS = ("#", "//", "--", ";", "%", "/*", "*")
+# A unified-diff hunk header: old start[,count] and new start[,count].
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def _is_annotation(diff: str) -> bool:
+    """Whether a zero-context diff of one path only adds comment lines naming a criterion.
+
+    Any deleted line, any header line other than an ordinary content change's (a mode
+    change, a binary file, a creation or deletion) or any added line that is not a
+    comment holding a criterion token refuses. So does a diff that adds nothing: an
+    empty diff is no annotation. Hunk bodies are consumed by the counts in their
+    headers, so a deleted `-- x` line is never mistaken for a `--- a/file` header.
+    """
+    lines = diff.splitlines()
+    added, i = 0, 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if line.startswith(("diff --git ", "index ", "--- ", "+++ ")):
+            continue  # the per-file header of an ordinary content change
+        hunk = _HUNK_RE.match(line)
+        if not hunk:
+            return False  # mode change, binary, new/deleted file, or anything unexpected
+        old_count = int(hunk.group(1) if hunk.group(1) is not None else 1)
+        new_count = int(hunk.group(2) if hunk.group(2) is not None else 1)
+        if old_count:
+            # A deleted (or replaced) line. Also caught below, as a row not starting
+            # `+`; refused here first so the rule reads as written.
+            return False
+        body: list[str] = []
+        while len(body) < new_count and i < len(lines):
+            if not lines[i].startswith("\\"):  # "\ No newline at end of file"
+                body.append(lines[i])
+            i += 1
+        if len(body) != new_count:
+            return False  # a truncated hunk: refuse rather than guess
+        for row in body:
+            text = row[1:].lstrip()
+            if not row.startswith("+") or not text.startswith(_COMMENT_MARKERS):
+                return False
+            if not TOKEN_RE.search(text):
+                return False
+            added += 1
+        while i < len(lines) and lines[i].startswith("\\"):
+            i += 1
+    return added > 0
+
+
+def _annotation_diff(root: Path, *args: str) -> bool:
+    """Run a git diff command (zero context, no renames) and judge it (`_is_annotation`).
+
+    `--literal-pathspecs` keeps a path holding `*` or `[` from being read as a glob.
+    A failing command is no annotation.
+    """
+    done = _git(root, "--literal-pathspecs", *args)
+    if done.returncode != 0:
+        return False
+    return _is_annotation(done.stdout.decode("utf-8", errors="replace"))
+
+
+def annotation_only(root: Path, commit: str, rel: str) -> bool:
+    """True when `commit`'s diff to `rel` only adds comment lines naming a criterion.
+
+    The commit's diff deletes no line of `rel`, and every line it adds, after leading
+    whitespace, starts with one of `#`, `//`, `--`, `;`, `%`, `/*`, `*` and contains a
+    criterion token. A deletion, a rename (seen here as a deletion: renames are not
+    followed), a mode change, a merge commit (whose plain diff is empty) or a commit
+    that does not touch `rel` is not an annotation. External diff drivers and textconv
+    are off, so the diff is git's own. This is the backfill licence (§8.3).
+    """
+    return _annotation_diff(
+        root, "diff-tree", "--no-commit-id", "-p", "-U0", "--no-renames", "--no-ext-diff",
+        "--no-textconv", "--root", commit, "--", rel,
+    )
+
+
+def _licensed_path(root: Path, base: str, rel: str, licensed: set[str], change: Change) -> bool:
+    """Whether test path `rel`, which existed at `base`, is one the change may alter.
+
+    At the base it named an id in `licensed` (read at the base, so adding a token
+    first licenses nothing), or it is listed under the note's `## Other tests that
+    change`. The backfill annotation licence is the caller's, since it is per commit.
+    """
+    return rel in change.other_tests or bool(_ids_at(root, base, rel) & licensed)
+
+
+def _require_base(root: Path, change: Change) -> str:
+    """The full sha of the change's `base:`; SddError when it has none or it is unknown."""
+    if not change.base:
+        raise SddError(f"change {change.name!r} has no `base:` in its note")
+    return _require_commit(root, change.base)
+
+
 def check_branch(
-    root: Path,
-    cfg: Config,
-    role: str,
-    start: str,
-    head: str,
-    feature: str | None = None,
-    base: str | None = None,
+    root: Path, cfg: Config, change: Change, role: str, start: str, head: str
 ) -> list[str]:
     """Gate check 3, branch form: what `role` changed that it may not, in `start..head`.
 
+    The run checks each agent's branch with this before merging it, so a breach can
+    still be repaired rather than fail at the gate; `check_history` is the authority.
+    Who owns a test is decided against the change's `base:`.
+
     implementer: test paths that existed at `start` and were modified, deleted or
-    renamed (a rename reports the old path; added tests are fine), except, when
-    `base` is given, tests the implementer owns (`implementer_owns`). Also, every test
-    path added or modified whose content at `head` names any `AC-<feature>-<n>`
-    token, reported as "<path> names an acceptance criterion (only the test
-    writer's tests may)": a test written beside the code must not be what covers
-    a criterion. And every changed path under `.sdd/` or `docs/sdd/` (`is_sdd_state`).
-    test-writer: every changed path that is not a test path (both sides of a rename).
-    When `feature` and `base` are both given, also every test path that existed at
-    `base` and was modified, deleted or renamed, unless the feature's spec declares
-    behaviour that changes: the rule `check_history` applies, checked here per branch
-    so the run can still repair it rather than fail at the gate.
+    renamed (a rename reports the old path; added tests are fine), except tests the
+    implementer owns (`implementer_owns`). Also every test path added or modified whose
+    content at `head` names any criterion token, reported as "<path> names an
+    acceptance criterion (only the test writer's tests may)": a test written beside the
+    code must not be what covers a criterion.
+    test-writer: every changed path that is not a test path (both sides of a rename),
+    and every test path that existed at the change's base and was modified, deleted or
+    renamed, unless the change licenses it (`_licensed_path`, against `licensed_ids` of
+    the delta from the base to `head`) or, for the change named `backfill` only, the
+    branch's whole diff to it only adds annotation lines (the `annotation_only` shape).
+    Both roles: every changed path under `.sdd/` or `docs/sdd/` (`is_sdd_state`), so
+    neither may touch the specification, the change note or the run's records.
     `head` must descend from `start`; otherwise the single finding says so, because
-    the diff would then include unrelated work. Unknown refs or roles raise SddError.
+    the diff would then include unrelated work. Unknown refs or roles, and a change
+    with no `base:`, raise SddError.
     """
     if role not in ("implementer", "test-writer"):
         raise SddError(f"unknown role {role!r} (implementer | test-writer)")
     start_sha, head_sha = _require_commit(root, start), _require_commit(root, head)
-    base_sha = _require_commit(root, base) if base else None
+    base_sha = _require_base(root, change)
     if _git(root, "merge-base", "--is-ancestor", start_sha, head_sha).returncode != 0:
         return [f"{head} does not descend from {start}"]
-    # Only the test writer with both arguments is held to the base rule.
-    # Task 4: `load_spec` is gone in 2.0 (NameError if reached); this check is rewritten
-    # against the delta.
-    spec = load_spec(root, feature) if role == "test-writer" and feature and base_sha else None
+    # Only the test writer is held to the licence, so only it needs the delta.
+    licensed = (
+        licensed_ids(compute_delta(root, base_sha, head_sha), change)
+        if role == "test-writer"
+        else set()
+    )
+    who = "implementer" if role == "implementer" else "test writer"
     found: set[str] = set()
     for status, paths in _name_status(root, start_sha, head_sha):
         old, new = paths[0], paths[-1]  # equal unless renamed or copied
+        found.update(
+            f"{p} is SDD state (the {who} may not change it)" for p in paths if is_sdd_state(p)
+        )
         if role == "implementer":
             # Anything but an add touches a path that existed at start (old path first).
             if status != "A" and is_test_path(cfg, old):
-                if base_sha is None or not implementer_owns(root, base_sha, head_sha, old):
+                if not implementer_owns(root, base_sha, head_sha, old):
                     found.add(old)
             # The path as it stands at head (a rename's new side); deletions have none.
             if status != "D" and is_test_path(cfg, new) and _names_ac(root, head_sha, new):
                 found.add(f"{new} names an acceptance criterion (only the test writer's tests may)")
-            found.update(
-                f"{p} is SDD state (the implementer may not change it)"
-                for p in paths
-                if is_sdd_state(p)
-            )
-        else:
-            found.update(p for p in paths if not is_test_path(cfg, p))
-            if (
-                spec is not None
-                and not spec.changes_behaviour
-                and status != "A"
-                and is_test_path(cfg, old)
-                and _exists_at(root, base_sha, old)
-            ):
-                found.add(
-                    f"{old} existed at the feature base (the spec lists no behaviour that changes)"
-                )
+            continue
+        found.update(p for p in paths if not is_test_path(cfg, p) and not is_sdd_state(p))
+        if status == "A" or not is_test_path(cfg, old) or not _exists_at(root, base_sha, old):
+            continue  # not a test that existed at the base: the test writer's own to change
+        if _licensed_path(root, base_sha, old, licensed, change):
+            continue
+        # Backfill annotates existing tests; here judged on the branch's whole diff.
+        if change.name == "backfill" and status == "M" and _annotation_diff(
+            root, "diff", "-U0", "--no-renames", "--no-ext-diff", "--no-textconv",
+            start_sha, head_sha, "--", old,
+        ):
+            continue
+        found.add(f"{old} (existed at the change's base and the change does not license it)")
     return sorted(found)
 
 
-def check_history(
-    root: Path, cfg: Config, spec: Spec, base: str, head: str
-) -> tuple[list[str], list[str]]:
-    """Gate check 3, history form: `(violations, allowed)` over the commits of `base..head`.
+def check_history(root: Path, cfg: Config, change: Change, base: str, head: str) -> list[str]:
+    """Gate check 3, history form: its findings over the commits of `base..head`.
 
-    A non-merge commit whose subject does not start `test(` that modifies, deletes or
-    renames a test path is a violation, unless the path did not exist at `base` and no
-    `test(` commit in the range touches it (the implementer's own test, see
-    `implementer_owns`); a `test(` commit doing so to a path that
-    existed at `base` is allowed when the spec declares changing behaviour, else a
-    violation. Entries read `<sha7> <path>` (old path for renames).
-    A merge commit is checked on its result: any test path whose merged content
-    differs from every parent (`git diff-tree -c`) is a violation, reported
-    `<sha7> <path> (changed in merge)`; a clean merge that only brings in a branch's
-    files reports nothing (the branch's own commits are checked individually).
-    `head` must descend from `base`; otherwise the single violation says so.
+    `base` is the change's base (the gate passes the note's `base:`); the licence is
+    `licensed_ids` of the delta from `base` to `head`. Per non-merge commit, per test
+    path it modifies, deletes or renames (the old path, for a rename):
+
+    - a commit whose subject does not start `test(<change>):` is a finding, unless the
+      path did not exist at `base` and no `test(` commit in the range touches it (the
+      implementer's own test, see `implementer_owns`);
+    - a `test(<change>):` commit may change a path that did not exist at `base` (the
+      test writer's own); one that did is a finding unless `_licensed_path` holds or,
+      for the change named `backfill` only, the commit is `test(backfill):` and
+      `annotation_only` holds for it and the path.
+
+    Findings read `<sha7> <path> (<why>)`. A merge commit is checked on its result:
+    any test path whose merged content differs from every parent (`git diff-tree -c`)
+    is a finding, `<sha7> <path> (changed in merge)`, licensed or not; a clean merge
+    that only brings in a branch's files reports nothing (the branch's own commits are
+    checked individually). The id rules (`check_ids`: the working tree, which the gate
+    requires to be HEAD, against `base`) follow. `head` must descend from `base`;
+    otherwise the single finding says so.
     """
     base_sha, head_sha = _require_commit(root, base), _require_commit(root, head)
     if _git(root, "merge-base", "--is-ancestor", base_sha, head_sha).returncode != 0:
-        return [f"{head} does not descend from {base}"], []
+        return [f"{head} does not descend from {base}"]
     revs = _git(root, "rev-list", "--parents", "--reverse", f"{base_sha}..{head_sha}")
     if revs.returncode != 0:
         raise SddError(f"git rev-list failed in {root}: {revs.stderr.decode().strip()}")
-    violations: list[str] = []
-    allowed: list[str] = []
+    licensed = licensed_ids(compute_delta(root, base_sha, head_sha), change)
+    own_prefix = f"test({change.name}):"
+    findings: list[str] = []
     # Paths any test( commit touched, for the implementer-owned rule below. Over the
     # whole range, not "so far": a test the test writer has extended is never again
     # the implementer's alone, whichever came first.
@@ -1142,29 +1271,36 @@ def check_history(
                 raise SddError(f"git diff-tree failed in {root}: {merged.stderr.decode().strip()}")
             for path in merged.stdout.decode("utf-8", errors="replace").split("\0"):
                 if path and is_test_path(cfg, path):
-                    violations.append(f"{sha[:7]} {path} (changed in merge)")
+                    findings.append(f"{sha[:7]} {path} (changed in merge)")
             continue
         subject = _git(root, "log", "-1", "--format=%s", sha).stdout.decode().strip()
-        is_test_commit = subject.startswith("test(")
+        # Only this change's test writer is licensed; another change's `test(` commit
+        # is held to the implementer's rule.
+        is_test_commit = subject.startswith(own_prefix)
         # A non-merge commit in base..head always has a parent: `sha^`.
         for status, paths in _name_status(root, f"{sha}^", sha):
             old = paths[0]
             if status == "A" or not is_test_path(cfg, old):
                 continue
-            entry = f"{sha[:7]} {old}"
             existed_at_base = _exists_at(root, base_sha, old)
             if not is_test_commit:
                 # The implementer's own test (added after the base, never touched by a
                 # test( commit) is the one test a non-test commit may change.
                 if existed_at_base or old in test_touched:
-                    violations.append(entry)
-            elif not existed_at_base:
-                continue  # the test-writer's own earlier test, not an existing one
-            elif spec.changes_behaviour:
-                allowed.append(entry)
-            else:
-                violations.append(entry)
-    return violations, allowed
+                    findings.append(f"{sha[:7]} {old} (not a {own_prefix} commit)")
+                continue
+            if not existed_at_base:
+                continue  # the test writer's own earlier test, not an existing one
+            if _licensed_path(root, base_sha, old, licensed, change):
+                continue
+            # For the change named backfill, `is_test_commit` already means the subject
+            # starts `test(backfill):`, which the annotation licence requires.
+            if change.name == "backfill" and annotation_only(root, sha, old):
+                continue
+            findings.append(
+                f"{sha[:7]} {old} (existed at the base and the change does not license it)"
+            )
+    return findings + check_ids(root, base_sha)
 
 
 # Outcomes a sabotage entry may close with; the first three are settled, `survived` is not.
@@ -1317,6 +1453,8 @@ def run_gate(root: Path, feature: str, base: str, announce=None) -> GateResult:
         done = subprocess.run(cfg.test_command, shell=True, cwd=root, capture_output=True)
     except OSError as exc:
         raise SddError(f"cannot run the test command: {exc}") from None
+    # Task 5: `check_history(root, cfg, change, change.base, "HEAD")` now returns the
+    # findings only (id rules included); there is no `allowed` list any more.
     integrity, allowed = check_history(root, cfg, spec, base, "HEAD")
     integrity += _approved_state(root, feature, spec)
     integrity += [
@@ -1501,6 +1639,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(line)
             return 1 if found else 0
         elif args.command == "test-integrity":
+            # Task 5: takes `--change` and calls
+            # `check_branch(root, cfg, load_change(root, change), role, start, head)`;
+            # until then these arguments no longer match its signature.
             found = check_branch(
                 args.root, cfg, args.role, args.start, args.head, args.feature, args.base
             )
