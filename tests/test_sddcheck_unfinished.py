@@ -63,6 +63,12 @@ class ClassifyTests(unittest.TestCase):
         self.assertIsNone(classify_subject("f", "chore(g): merge C1 tests"))
         self.assertIsNone(classify_subject("f", "chore(g): amend plan"))
 
+    def test_the_runs_spec_commits_are_neither(self):
+        # sdd:run commits a draft before a pause and the draft after its cold check,
+        # both before any plan exists: neither is chunk work nor a boundary.
+        for subject in ("docs(f): draft", "docs(f): cold check", "docs(f): approve"):
+            self.assertIsNone(classify_subject("f", subject), subject)
+
 
 class UnfinishedTests(unittest.TestCase):
     def setUp(self):

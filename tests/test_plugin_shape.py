@@ -354,16 +354,20 @@ class SkillShapeTest(unittest.TestCase):
 
     def test_run_skill_executes_an_approved_run_plan(self):
         # Design §7.7 step 1: the plan approved once is the run's first human gate.
-        flat = " ".join(skill_text("run").split())
-        self.assertIn("docs/sdd/runs/<run>/plan.md", flat)
-        self.assertIn("status: approved", flat)
+        text = skill_text("run")
+        flat = " ".join(text.split())
+        # The plan section's paragraph (the description also names the path).
+        plan = " ".join(paragraph_with(text, "The run needs an approved").split())
+        self.assertIn("docs/sdd/runs/<run>/plan.md", plan)
+        self.assertIn("status: approved", plan)
         # Stacking: each change branches from the tip of the one before it.
         self.assertIn("tip of the last change that passed", flat)
 
     def test_run_skill_states_the_ask_rule(self):
         # Design §7.7: the four conditions under which the run must pause and ask.
         flat = " ".join(skill_text("run").split())
-        for condition in ("two reasonable readings", "the plan did not name",
+        for condition in ("two reasonable readings",
+                          "modify or remove a criterion the plan did not name",
                           "security, loss of data or money", "nothing written settles it"):
             self.assertIn(condition, flat)
 
@@ -396,12 +400,26 @@ class SkillShapeTest(unittest.TestCase):
         for kind in ("`spec`", "`attempts`", "`agent-died`", "`integrity`", "`unspecified`"):
             self.assertIn(kind, flat)
         self.assertIn("retried once", flat)
+        # Where sdd:build would ask or stop: a non-additive amendment re-plans (design
+        # §7.6), and an `unfinished` refusal or any exit 2 is a pause.
+        build = " ".join(paragraph_with(skill_text("run"), "**Build and gate**").split())
+        self.assertIn("re-plan", build)
+        self.assertIn("answers yes", build)
+        self.assertIn("`unfinished`", build)
+        self.assertIn("exit 2", build)
 
     def test_run_skill_pauses_the_whole_run_and_resumes_from_disk(self):
         # A pause stops the whole run at that change (the operator's decision,
         # 2026-12-05); all state is files and git, so `sdd:run <run>` resumes.
-        flat = " ".join(skill_text("run").split())
+        text = skill_text("run")
+        flat = " ".join(text.split())
         self.assertIn("A pause stops the whole run at that change", flat)
+        pause = " ".join(paragraph_with(text, "**Pausing**").split())
+        # The tree is left clean so a new session can resume: the draft is committed.
+        self.assertIn("docs(<change>): draft", pause)
+        # A change the run may not approve is the operator's, through sdd:spec.
+        self.assertIn("sdd:spec <change>", pause)
+        self.assertIn("approved_by: operator", pause)
         self.assertIn("sdd:run <run>", flat)
         self.assertIn('sddcheck.py" status', flat)
         self.assertIn("from disk", flat)
