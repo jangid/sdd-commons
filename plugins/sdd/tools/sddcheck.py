@@ -1929,8 +1929,8 @@ def _has_migration_state(root: Path) -> bool:
     """True when the index holds something only the 2.0 layout writes.
 
     That is the backfill's note `docs/sdd/changes/backfill/change.md`, the
-    specification's index `docs/sdd/spec/README.md` (sdd:migrate's layout step commits
-    it with the areas), or an area file `docs/sdd/spec/<area>.md` whose frontmatter
+    specification's index `docs/sdd/spec/README.md` (sdd:migrate's layout step always
+    commits it, even with no area, before any call to this tool), or an area file `docs/sdd/spec/<area>.md` whose frontmatter
     has `area:`. A mere file under `docs/sdd/spec/` is not enough: a 1.x feature named
     `spec` keeps its `spec.md`, `plan.md` and `report.md` there, all with `feature:`
     frontmatter, and must still read as plain marker 5. Only tracked files count (read

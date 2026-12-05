@@ -9,14 +9,13 @@ This never pushes, never deletes or rewrites an old document, and never edits
 code or tests (only the sdd:backfill workflow changes tests). It works on its
 own branch and commits each step; the marker is written last: by
 `sdd:backfill` once `gate backfill` passes, or by step 3 when nothing is left to
-backfill and the suite and coverage are clean. It resumes from disk: a step
-whose commit is in `git log` is done, and once
-`docs/sdd/changes/backfill/plan.md` is committed the migration continues with
-`sdd:backfill`. Below, the migration's own outputs are exactly:
-`.sdd/config.toml` and step 1's `.gitignore` edits (the `!.sdd/config.toml`
-rule, and a rule `.sdd/` turned into `.sdd/*`); `docs/sdd/spec/`;
-`docs/sdd/changes/<change>/` for each draft change and for `backfill`;
-`docs/sdd/runs/<run>/plan.md`; and `docs/.sdd-version`.
+backfill and the suite and coverage are clean. It resumes from disk: a step whose
+commit is in `git log` is done; once `docs/sdd/changes/backfill/plan.md` is
+committed, continue with `sdd:backfill`. Below, the migration's own outputs are
+exactly: `.sdd/config.toml` and step 1's `.gitignore` edits (the
+`!.sdd/config.toml` rule, and a rule `.sdd/` turned into `.sdd/*`);
+`docs/sdd/spec/`; `docs/sdd/changes/<change>/` for each draft change and for
+`backfill`; `docs/sdd/runs/<run>/plan.md`; and `docs/.sdd-version`.
 
 ## Before changing anything
 
@@ -24,8 +23,7 @@ These refusals come first and change nothing; refuse unless each holds:
 
 1. **A git repository.** If `git rev-parse --is-inside-work-tree` fails, stop:
    not a git repository.
-2. **Not migrated yet.** If `docs/.sdd-version` holds a committed `6`, stop: it
-   is already migrated.
+2. **Not migrated yet**: a committed `6` in `docs/.sdd-version` is already migrated.
 3. **Something to migrate.** A marker below 6; or none, with 0.x documents
    (`docs/requirements/`, `docs/ws/`, `docs/handoff/`, `docs/plan.md`) or
    tracked source code. With neither, it has no 0.x documents and no code: stop
@@ -40,8 +38,7 @@ These refusals come first and change nothing; refuse unless each holds:
    `git switch -c sdd-migrate`; on no, stop.
 6. **No uncommitted work of the operator's.** `git status --porcelain
    --untracked-files=all -- . ':(exclude).claude/worktrees'` may list only the
-   migration's own outputs (an interrupted run's). Anything else: stop; it must
-   not mix into the migration's commits.
+   migration's own outputs (an interrupted run's); anything else: stop.
 
 ### 1. Set up the configuration
 
@@ -57,23 +54,27 @@ after every edit it plants, so a slow suite needs it most here. Run
 1: not ignored). If ignored, offer to add `!.sdd/config.toml` to `.gitignore`,
 turning a rule `.sdd/` into `.sdd/*`. Commit what changed:
 `git commit -m "chore(sdd): set up the migration" -- <those paths>`: before the
-backfill's base, since the gate fails a change whose range edits the config.
+backfill's base, since the gate fails a change whose range edits the config at
+all, even to add `focused_test_command`. Set every command now: once the base
+exists, such an edit can only go before it by rewriting the branch.
 
 ### 2. Lay out what 1.x and 0.x left
 
 Every 1.x and 0.x document stays where it is, as history, never read again.
 An area file is frontmatter `area:` and `next:` (above every id in it),
 `## Purpose`, `## Criteria` (items `**AC-<area>-<n>** ...`) and optionally
-`## Left open on purpose`; each gets a line in `docs/sdd/spec/README.md`.
+`## Left open on purpose`; each gets a line in `docs/sdd/spec/README.md`, the
+index, written even with no area. The tool recognises a migration only from
+tracked files, so every `sddcheck.py` call below needs this commit first.
 
 - **From marker 5.** Each `pass` feature becomes the area `<feature>`, its
   criteria moved verbatim with their ids (`AC-<feature>-<n>`), so no test is
   edited. Apply each later feature's `## Behaviour that changes` entries to the
   earlier areas' text, the operator confirming each. Each `spec-draft` or
   `spec-approved` feature becomes a draft change: `change.md` with `status:
-  draft`, its intent and non-goals, and its criteria under `## Notes` for
-  `sdd:spec` to place. A `features.md` listing an unbuilt feature becomes a
-  draft run plan.
+  draft`, no `base:` (`sdd:spec` writes it when it places the criteria), its
+  intent and non-goals, and its criteria under `## Notes`. A `features.md`
+  listing an unbuilt feature becomes a draft run plan.
 - **From 0.x** (markers 1 to 4, or 0.x documents with no marker): each cycle in
   flight (a `kickoff.md` under `docs/ws/<id>/`, or `docs/handoff/`, whose
   verification is missing or not `status: pass`) becomes a draft change, with
@@ -98,15 +99,13 @@ failures`. Show the operator the whole derived specification: the one place
 they read all of it, and the human gate of the migration. Revise until a clear
 yes; then set `status: approved`, `approved_by: operator` and `contract_sha256:`
 to what `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash backfill`
-prints, and `git commit -m "docs(backfill): approve" -- <the areas, the index,
-the note>`.
+prints, and `git commit -m "docs(backfill): approve" -- <areas, index, note>`.
 
 Then write `docs/sdd/changes/backfill/plan.md`: frontmatter `change: backfill`,
 the same `contract_sha256:` and `base:`; one chunk per area, `- [ ] **C<n>** —
 <area>`, with indented `AC:` (the area's derived ids), `Interface: existing
 code`, `Paths:` (the source files carrying its behaviour) and `Depends on:
-none`. Commit it alone as `chore(backfill): plan`, and continue with
-`sdd:backfill`.
+none`. Commit it alone as `chore(backfill): plan`; then `sdd:backfill`.
 
 If the operator agrees that nothing is uncovered (every behaviour sits in areas
 whose 1.x features passed their gate), there is no backfill, so check instead:
@@ -115,6 +114,7 @@ coverage` (uncovered and dangling tokens). Only if both are clean, write `6` to
 `docs/.sdd-version` and `git commit -m "chore(sdd): migrate to marker 6" --
 <those paths>` (the migration's own outputs, uncommitted). A criterion no test
 names means there is something to backfill after all: write the backfill note
-and plan as above with `base:` step 1's commit, so the laid-out areas are its
-delta, and continue with `sdd:backfill`. A dangling token or a failing suite:
-show it to the operator, and write no marker.
+and plan as above with `base:` the parent of step 2's commit (step 1's, or the
+start when step 1 committed nothing), so the laid-out areas are its delta; then
+`sdd:backfill`. A dangling token or a failing suite: show it to the operator,
+and write no marker.

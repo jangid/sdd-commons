@@ -1,0 +1,180 @@
+"""Walk the commands sdd:migrate and sdd:backfill instruct, in their order, against the CLI.
+
+The tool recognises a migration under way only from tracked files (`migrating`), so a
+skill that calls `sddcheck.py` before the right file is committed is refused from
+inside the migration (`no marker: run sdd:migrate`, `marker 5: run sdd:migrate`). Each
+walk follows the skills' steps as written: step 1's configuration commit, step 2's
+layout commit (which always holds the specification's index), step 3's derived area,
+note, `contract-hash` and plan, then the backfill's checks, gate and marker. No
+`sddcheck.py` call along the way may exit 2.
+"""
+import tempfile
+import unittest
+from pathlib import Path
+
+from tests.helpers import (
+    COLLECTING_COMMAND,
+    DEFAULT_CONFIG,
+    _toml,
+    _write,
+    commit,
+    git,
+    run_cli,
+    write_area,
+    write_ledger,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+MIGRATE = ROOT / "plugins/sdd/skills/migrate/SKILL.md"
+
+# A draft change as step 2 lays one out from an unbuilt feature or a cycle in flight:
+# no `base:` (sdd:spec writes it when it places the criteria) and the criteria under
+# `## Notes`, never in an area file.
+DRAFT_NOTE = """---
+change: {name}
+status: draft
+---
+
+# {name}
+
+## Intent
+
+What the old document meant to build.
+
+## Non-goals
+
+None.
+
+## Assumptions
+
+None.
+
+## Defects
+
+None.
+
+## Other tests that change
+
+None.
+
+## Notes
+
+{notes}
+"""
+
+
+class MigrationWalkTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "r"
+        self.repo.mkdir()
+        for args in (
+            ("init", "-q", "-b", "main"),
+            ("config", "user.name", "Test"),
+            ("config", "user.email", "test@example.com"),
+            ("config", "commit.gpgsign", "false"),
+            ("config", "core.hooksPath", "/dev/null"),
+        ):
+            git(self.repo, *args)
+        _write(self.repo, "src/app.py", "def app():\n    return 1\n")
+        _write(self.repo, "tests/test_app.py", "def test_app():\n    assert True\n")
+        self.calls: list[tuple[list[str], int, str]] = []
+
+    def cli(self, *args: str, expect: int = 0):
+        """Run one instructed `sddcheck.py` call; it must never be a refusal (exit 2)."""
+        r = run_cli("--root", self.repo, *args)
+        self.calls.append((list(args), r.returncode, r.stderr))
+        self.assertNotEqual(r.returncode, 2, f"{args}: {r.stderr}")
+        self.assertNotIn("run sdd:migrate", r.stderr, args)
+        self.assertEqual(r.returncode, expect, f"{args}: {r.stdout}{r.stderr}")
+        return r
+
+    def walk(self, draft: str, notes: str, write_config: bool) -> None:
+        """sdd:migrate steps 1 to 3, then sdd:backfill to the marker."""
+        repo = self.repo
+        git(repo, "switch", "-q", "-c", "sdd-migrate")
+        # Step 1: the configuration (kept when it exists), committed before any base.
+        if write_config:
+            _write(repo, ".sdd/config.toml", _toml({**DEFAULT_CONFIG, "test_command": COLLECTING_COMMAND}))
+            git(repo, "add", ".sdd/config.toml")
+            git(repo, "commit", "-q", "-m", "chore(sdd): set up the migration", "--", ".sdd/config.toml")
+        # Step 2: the layout. No passed feature means no area, but the index is written
+        # and committed all the same: it is what tells the tool a migration has begun.
+        _write(repo, "docs/sdd/spec/README.md", "# Specification\n\nOne line per area.\n")
+        _write(repo, f"docs/sdd/changes/{draft}/change.md", DRAFT_NOTE.format(name=draft, notes=notes))
+        laid = ["docs/sdd/spec/README.md", f"docs/sdd/changes/{draft}/change.md"]
+        git(repo, "add", *laid)
+        git(repo, "commit", "-q", "-m", "chore(sdd): lay out the specification", "--", *laid)
+        # Step 3: derive; the note's base is step 2's commit, before any derived area.
+        base = git(repo, "rev-parse", "HEAD")
+        write_area(repo, "app", {1: "app() returns 1."})
+        _write(repo, "docs/sdd/spec/README.md", "# Specification\n\n- app: the app\n")
+        note = repo / "docs/sdd/changes/backfill/change.md"
+        _write(repo, "docs/sdd/changes/backfill/change.md", (
+            f"---\nchange: backfill\nstatus: approved\nbase: {base}\n"
+            "approved_by: operator\n---\n\n# backfill\n\n## Intent\n\nPin what exists.\n\n"
+            "## Non-goals\n\nNone.\n\n## Assumptions\n\nNone.\n\n## Defects\n\nNone.\n\n"
+            "## Other tests that change\n\nNone.\n\n## Expected failures\n\nNone.\n"
+        ))
+        digest = self.cli("contract-hash", "backfill").stdout.strip()
+        note.write_text(note.read_text().replace("approved_by: operator\n",
+                                                 f"approved_by: operator\ncontract_sha256: {digest}\n"))
+        approved = ["docs/sdd/spec/app.md", "docs/sdd/spec/README.md", str(note.relative_to(repo))]
+        git(repo, "add", *approved)
+        git(repo, "commit", "-q", "-m", "docs(backfill): approve", "--", *approved)
+        plan = (
+            f"---\nchange: backfill\ncontract_sha256: {digest}\nbase: {base}\n---\n\n"
+            "- [ ] **C1** — app\n  AC: AC-app-1\n  Interface: existing code\n"
+            "  Paths: src/app.py\n  Depends on: none\n"
+        )
+        commit(repo, "chore(backfill): plan", {"docs/sdd/changes/backfill/plan.md": plan})
+        # sdd:backfill, before launching.
+        self.assertEqual(self.cli("status", "backfill").stdout, "backfill\tbuilding\n")
+        self.cli("unfinished", "backfill")
+        # The workflow's commits, as backfill.js makes them.
+        commit(repo, "test(backfill): pin app", {
+            "tests/test_app_pinned.py": "# AC-app-1\ndef test_pinned():\n    assert True\n",
+        })
+        write_ledger(repo, "backfill", [("C1-1", "caught", "")])
+        commit(repo, "chore(backfill): close C1", {
+            "docs/sdd/changes/backfill/plan.md": plan.replace("- [ ]", "- [x]"),
+        })
+        self.assertEqual(self.cli("status").stdout.splitlines()[0], "migrating\t1\t0")
+        # Report, gate, then the marker.
+        _write(repo, "docs/sdd/changes/backfill/report.md",
+               f"---\nchange: backfill\nbase: {base}\nhead: x\nstatus: fail\n---\n\n## Gate\n")
+        self.cli("gate", "backfill")
+        commit(repo, "chore(backfill): gate", {})
+        commit(repo, "chore(sdd): migrate to marker 6", {"docs/.sdd-version": "6\n"})
+        self.assertIn("backfill\tpass", self.cli("status").stdout.splitlines())
+
+    def test_a_marker_five_project_with_no_passed_feature(self):
+        # 1.x left one unbuilt feature and its config; nothing passed, so no area.
+        commit(self.repo, "chore: a 1.x project", {
+            "docs/.sdd-version": "5\n",
+            ".sdd/config.toml": _toml({**DEFAULT_CONFIG, "test_command": COLLECTING_COMMAND}),
+            "docs/sdd/widget/spec.md": "---\nfeature: widget\nstatus: draft\n---\n\n"
+                                       "## Acceptance criteria\n\n- **AC-widget-1** It spins.\n",
+        })
+        self.walk("widget", "- AC-widget-1: It spins.", write_config=False)
+
+    def test_a_project_with_no_marker_and_0x_documents(self):
+        commit(self.repo, "chore: a 0.x project", {
+            "docs/requirements/r.md": "# Requirements\n",
+            "docs/ws/w1/kickoff.md": "# Kickoff\n\nBuild the widget.\n",
+        })
+        self.walk("w1", "- Build the widget (the kickoff's intent).", write_config=True)
+
+    def test_the_skill_commits_the_index_before_any_sddcheck_call(self):
+        # The walk above is only as good as its match with the skill: the layout step
+        # must say the index is written and committed even with no area.
+        text = MIGRATE.read_text()
+        layout = text.split("### 2.", 1)[1].split("### 3.", 1)[0]
+        self.assertIn("even with no area", layout)
+        self.assertIn("tracked", layout)
+        self.assertLess(text.index("lay out the specification"), text.index("contract-hash"))
+
+
+if __name__ == "__main__":
+    unittest.main()
