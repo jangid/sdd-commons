@@ -716,6 +716,13 @@ class AmendmentTests(GateBase):
             {"additive": True, "added": ["AC-q-1"], "left_open_added": []},
         )
 
+    def test_a_plan_without_a_contract_hash_is_an_error(self):
+        self.passing()
+        write_plan(self.repo, "c", chunks=1, ticked=1, contract_sha="")
+        commit(self.repo, "chore(c): lose the plan's hash", {})
+        with self.assertRaisesRegex(SddError, "no `contract_sha256`"):
+            amendment(self.repo, "c")
+
     def test_no_committed_plan_is_an_error(self):
         with self.assertRaisesRegex(SddError, "no committed plan.md"):
             amendment(self.repo, "c")
@@ -861,7 +868,7 @@ class GateCliTests(GateBase):
         (self.repo / "docs/.sdd-version").write_text("5\n")
         self.assert_marked_failed(self.gate(), "marker 5: run sdd:migrate")
 
-    def test_a_later_base_is_refused_and_an_earlier_one_accepted(self):
+    def test_a_later_base_is_refused(self):
         self.passing()
         commit(self.repo, "fix(c): weaken", {"tests/test_app.py": "weak = 1\n"})
         self.assertEqual(self.gate().returncode, 1)
@@ -869,10 +876,37 @@ class GateCliTests(GateBase):
         with self.assertRaisesRegex(SddError, self.base):
             run_gate(self.repo, "c", "HEAD")
         self.assert_marked_failed(self.gate("--base", "HEAD"), self.base)
-        # An ancestor of the note's base is a wider range, so it is accepted.
+
+    def test_an_earlier_base_is_refused_too(self):
+        # The base commit adds tests/test_old.py; measured from its parent, that file
+        # would look like a test the implementer added, so weakening it would pass.
+        self.make(before=lambda repo: commit(repo, "test: old", {"tests/test_old.py": "x = 1\n"}))
+        self.passing()
+        commit(self.repo, "feat(c): weaken", {"tests/test_old.py": "x = 0\n"})
+        self.assertTrue(run_gate(self.repo, "c").checks["integrity"])
         earlier = git(self.repo, "rev-parse", f"{self.base}^")
-        self.assertEqual(run_gate(self.repo, "c", earlier).base, earlier)
-        self.assertEqual(self.gate("--base", earlier).returncode, 1)
+        with self.assertRaisesRegex(SddError, self.base):
+            run_gate(self.repo, "c", earlier)
+        self.assertEqual(self.gate().returncode, 1)  # leaves a report to mark
+        self.assert_marked_failed(self.gate("--base", earlier), self.base)
+
+    def test_an_unrelated_base_is_refused_with_what_is_required(self):
+        self.passing()
+        git(self.repo, "checkout", "-q", "--orphan", "elsewhere")
+        other = commit(self.repo, "chore: unrelated history", {})
+        git(self.repo, "checkout", "-q", "main")
+        with self.assertRaises(SddError) as caught:
+            run_gate(self.repo, "c", other)
+        message = str(caught.exception)
+        self.assertIn(f"must name the note's base {self.base}", message)
+        self.assertNotIn("later", message)
+
+    def test_the_notes_base_by_another_name_is_accepted(self):
+        self.passing()
+        git(self.repo, "tag", "start", self.base)
+        for name in (self.base[:10], "start"):
+            self.assertEqual(run_gate(self.repo, "c", name).base, self.base, name)
+        self.assertEqual(self.gate("--base", self.base[:10]).returncode, 0)
 
     def test_moving_the_base_after_approval_is_refused(self):
         self.passing()

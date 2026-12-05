@@ -26,12 +26,14 @@ Usage:
         print each open sabotage-ledger entry (exit 1 if any)
     sddcheck.py [--root DIR] gate CHANGE [--base SHA]
         run all four checks, write report.md, print a summary (exit 0 only when the
-        report reads `pass`; any error marks an existing report `fail`)
+        report reads `pass`; any error marks an existing report `fail`). The base is
+        the note's `base:`; a `--base` must name that same commit (any other base
+        changes what the checks judge)
     sddcheck.py [--root DIR] unfinished CHANGE [--base SHA]
         print chunk work a dead run left after the last boundary commit (plan, close,
-        amend plan, re-plan), and the reset (exit 1 if any)
-    For `gate` and `unfinished` the base defaults to the note's `base:`; a `--base`
-    must be that commit or an ancestor of it (a later one would narrow the checks).
+        amend plan, re-plan), and the reset (exit 1 if any). The base defaults to
+        the note's `base:`; a `--base` must be that commit or an ancestor of it (an
+        earlier one only searches further back)
     sddcheck.py [--root DIR] verify-all
         coverage plus the collection probe over every test file naming a criterion,
         for a scheduled or CI run (exit 1 on any finding); the gate does not run it
@@ -734,7 +736,7 @@ def amendment(root: Path, change: str) -> dict:
     criteria would not give. `added` lists the ids HEAD adds beyond the plan and
     `left_open_added` the `[area, line]` pairs it opens beyond the plan; both are
     reported whether or not the amendment is additive. SddError when the change has no
-    `base:` or no committed plan.
+    `base:`, no committed plan, or a plan at HEAD with no `contract_sha256`.
     """
     note = load_change(root, change)
     base_sha = _require_base(root, note)
@@ -751,6 +753,9 @@ def amendment(root: Path, change: str) -> dict:
     in_force = plan_hash_at("HEAD")
     if in_force is None:
         raise SddError(f"change {change!r} has no committed plan.md")
+    if not in_force:
+        # Without the hash there is no telling which commit wrote the plan in force.
+        raise SddError(f"change {change!r}: plan.md at HEAD has no `contract_sha256`")
     done = _git(root, "log", "--first-parent", "--format=%H", "HEAD", "--", rel)
     if done.returncode != 0:
         raise SddError(f"git log failed in {root}: {done.stderr.decode().strip()}")
@@ -1372,23 +1377,43 @@ def _require_base(root: Path, change: Change) -> str:
     return _require_commit(root, change.base)
 
 
-def _widening_base(root: Path, change: Change, base: str | None) -> str:
-    """The full sha to measure `change` from: the note's base, or a `--base` widening it.
+def _gate_base(root: Path, change: Change, base: str | None) -> str:
+    """The full sha the gate measures `change` from: always the note's base.
 
-    Every check measures from the base, so a later commit would silently narrow check
-    3, the id rules and `unfinished`'s search. A `base` given explicitly is accepted
-    only when it is the note's base or an ancestor of it (a wider range); anything
-    else is SddError naming the note's base.
+    Any other base changes what the gate judges. A later one leaves earlier commits
+    unchecked. An earlier one makes a test file added between it and the note's base
+    look like the implementer's own (check 3 protects only tests that existed at the
+    base), lowers the `next` the id rules hold numbers to, and licenses criteria that
+    other changes modified in between. So a `base` given explicitly is accepted only
+    when it names the same commit (a branch, a tag or a short sha is fine); anything
+    else is SddError saying what is required.
+    """
+    note_base = _require_base(root, change)
+    if base is not None and _require_commit(root, base) != note_base:
+        raise SddError(
+            f"--base must name the note's base {note_base} (or be left out); "
+            f"{base!r} names another commit"
+        )
+    return note_base
+
+
+def _search_base(root: Path, change: Change, base: str | None) -> str:
+    """The full sha `unfinished` searches back to: the note's base or an ancestor of it.
+
+    `unfinished` only looks for the newest boundary commit after the base, so an
+    earlier base lets the search go back further and can hide nothing; a later one
+    could skip the boundary a dead run left work after. Anything else is SddError
+    saying what is required.
     """
     note_base = _require_base(root, change)
     if base is None:
         return note_base
     sha = _require_commit(root, base)
-    widens = _git(root, "merge-base", "--is-ancestor", sha, note_base).returncode == 0
-    if sha != note_base and not widens:
+    earlier = _git(root, "merge-base", "--is-ancestor", sha, note_base).returncode == 0
+    if sha != note_base and not earlier:
         raise SddError(
-            f"--base {base} is neither the note's base {note_base} nor an ancestor of it: "
-            "a later base would narrow the checks"
+            f"--base must name the note's base {note_base} or an ancestor of it "
+            f"(or be left out); {base!r} names neither"
         )
     return sha
 
@@ -1812,9 +1837,9 @@ def run_gate(
 ) -> GateResult:
     """Run all four gate checks on `change` (none short-circuits another) and combine them.
 
-    `base` defaults to the note's `base:`; another must be an ancestor of it
-    (`_widening_base`). The tests check runs `test_command` through
-    the shell at `root`, output captured; a non-zero exit reports `exit <code>` (127
+    The base is the note's `base:`; a `base` given must name that same commit
+    (`_gate_base`). The tests check runs `test_command` through the shell at `root`,
+    output captured; a non-zero exit reports `exit <code>` (127
     when the shell cannot find the command). The coverage check is `check_coverage`
     over the whole specification. The integrity check is `check_history` over
     `base..HEAD`, plus the approved-state findings (`_approved_state`), plus one
@@ -1822,8 +1847,8 @@ def run_gate(
     must be exactly what HEAD holds for the history check to speak for it. The sabotage
     check is `check_sabotage`.
 
-    The delta from the note's base is computed once: it is hashed for the approved
-    state, licenses the history check (when `base` is the note's), and names the
+    The delta from the base is computed once: it is hashed for the approved state,
+    licenses the history check, and names the
     criteria the collection probe checks (`touched_ids`). The probe (`probe_collection`)
     adds to the coverage check and runs only when the tests, coverage and integrity
     checks found nothing: it costs a whole-suite run per file, it needs a passing test
@@ -1833,19 +1858,14 @@ def run_gate(
     _require_project(root)
     cfg = load_config(root)
     note = load_change(root, change)
-    note_base = _require_base(root, note)
-    base_sha = _widening_base(root, note, base)
+    base_sha = _gate_base(root, note, base)
     head_sha = _require_commit(root, "HEAD")
-    delta = compute_delta(root, note_base)
+    delta = compute_delta(root, base_sha)
     try:
         done = subprocess.run(cfg.test_command, shell=True, cwd=root, capture_output=True)
     except OSError as exc:
         raise SddError(f"cannot run the test command: {exc}") from None
-    # The precomputed delta is the licence only when the history runs from the note's
-    # base; from another base the licence is that base's delta, computed inside.
-    integrity = check_history(
-        root, cfg, note, base_sha, head_sha, delta if base_sha == note_base else None
-    )
+    integrity = check_history(root, cfg, note, base_sha, head_sha, delta)
     integrity += _approved_state(root, note, delta)
     integrity += [
         f"working tree has uncommitted changes: {p}" for p in _dirty_paths(root, change)
@@ -2029,14 +2049,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     gate.add_argument("change")
     gate.add_argument(
-        "--base", help="the note's base:, or an ancestor of it (default: the note's base:)"
+        "--base", help="must name the commit the note's base: names (another name for it)"
     )
     unfinished = sub.add_parser(
         "unfinished", help="print a dead run's half-landed chunk work and the reset target"
     )
     unfinished.add_argument("change")
     unfinished.add_argument(
-        "--base", help="the note's base:, or an ancestor of it (default: the note's base:)"
+        "--base", help="the note's base: or an ancestor of it (default: the note's base:)"
     )
     sub.add_parser(
         "verify-all",
@@ -2109,7 +2129,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(line)
             return 1 if found else 0
         elif args.command == "unfinished":
-            base = _widening_base(args.root, load_change(args.root, args.change), args.base)
+            base = _search_base(args.root, load_change(args.root, args.change), args.base)
             found = find_unfinished(args.root, args.change, base)
             if found is None:
                 return 0

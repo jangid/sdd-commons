@@ -63,7 +63,7 @@ class UnfinishedTests(unittest.TestCase):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         self.repo = make_repo(Path(t.name) / "r")
-        # One commit before the base, so the base has an ancestor to widen the range to.
+        # One commit before the base, so `unfinished` has an ancestor to search back to.
         self.base = commit(self.repo, "chore: start", {"start.txt": "x\n"})
         write_area(self.repo, "p", {1: "one", 2: "two"})
         write_change(self.repo, "c", base=self.base)
@@ -190,9 +190,10 @@ class UnfinishedTests(unittest.TestCase):
         # From after the plan commit, the boundary would be out of sight.
         r = run_cli("--root", self.repo, "unfinished", "c", "--base", self.plan)
         self.assertEqual(r.returncode, 2)
-        self.assertIn(self.base, r.stderr)
+        self.assertIn(f"--base must name the note's base {self.base} or an ancestor", r.stderr)
         self.assertEqual(r.stdout, "")
-        # The base itself by another name, and its ancestor (a wider range), are accepted.
+        # The base itself by another name, and its ancestor (the search only goes
+        # further back), are accepted.
         git(self.repo, "branch", "start", self.base)
         for base in ("start", f"{self.base}^"):
             r = run_cli("--root", self.repo, "unfinished", "c", "--base", base)
