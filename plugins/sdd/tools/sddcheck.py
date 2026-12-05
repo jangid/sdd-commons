@@ -2,7 +2,7 @@
 """sddcheck: the SDD plugin's mechanical checker (standard library only, Python 3.11+).
 
 Usage:
-    sddcheck.py [--root DIR] status [FEATURE]   one `<feature>\\t<phase>` line per feature
+    sddcheck.py [--root DIR] status [CHANGE]    one `<change>\\t<phase>` line per change
     sddcheck.py [--root DIR] spec-hash FEATURE  print the sha256 of the feature's spec.md
     sddcheck.py [--root DIR] ac-coverage FEATURE  print each criterion id no test names (exit 1 if any)
     sddcheck.py [--root DIR] test-integrity --role ROLE --start SHA --head REF
@@ -25,12 +25,15 @@ Exit codes (the same for every subcommand in this file):
     1  findings (a check ran and reported problems)
     2  usage or configuration error
 
-Phases, in the order they are decided (first match wins):
-    no-spec, blocked (a report whose status is `blocked`), spec-draft, spec-approved,
-    plan-stale, building, built, then the report's own status (pass | fail).
+Phases of a change, in the order they are decided (first match wins):
+    blocked (a report whose status is `blocked`), draft (the note is not approved),
+    approval-stale (the recorded contract_sha256 is not the contract's hash now),
+    approved (no plan), plan-stale (the plan's hash is not the note's), building,
+    built, then the report's own status (pass | fail).
 
-The file has four bounded sections: PARSING (on-disk formats -> dataclasses),
-PHASE (what state a feature is in), GATE CHECKS and CLI.
+The file has four bounded sections: PARSING (on-disk formats -> dataclasses: areas,
+changes, the delta and contract hash, runs, plans), PHASE (what state a change or a
+run is in), GATE CHECKS and CLI.
 """
 from __future__ import annotations
 
@@ -45,8 +48,19 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-# A feature name: lowercase alphanumeric words joined by single hyphens.
-FEATURE_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+# A name of an area, a change or a run: lowercase alphanumeric words joined by single
+# hyphens.
+NAME_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+
+# A criterion token, AC-<area>-<n>, anywhere in a text: group 1 is the area, group 2
+# the number. The lookarounds are what keep areas apart:
+# - (?<![\w-]): the token may not continue a word or an id to its left, so
+#   `XAC-auth-1` and `x-AC-auth-1` name nothing;
+# - (?![\w-]): nor continue to its right, so `AC-auth-1` is not found inside
+#   `AC-auth-10`, `AC-auth-1x` or `AC-auth-1-b`.
+# The area group is greedy and the digits must close the token, so `AC-auth-v2-1`
+# reads as area `auth-v2`, number 1, and never as a criterion of area `auth`.
+TOKEN_RE = re.compile(r"(?<![\w-])AC-([a-z0-9]+(?:-[a-z0-9]+)*)-(\d+)(?![\w-])")
 
 
 class SddError(Exception):
@@ -165,59 +179,431 @@ def _read_text(path: Path) -> str:
         raise SddError(f"cannot read {path}: {exc}") from None
 
 
-def _feature_dir(root: Path, feature: str) -> Path:
-    """`docs/sdd/<feature>`; rejects names that are not valid features (no path escapes)."""
-    if not FEATURE_RE.fullmatch(feature):
-        raise SddError(f"invalid feature name: {feature!r}")
-    return root / "docs" / "sdd" / feature
+def _named_dir(kind: str, parent: Path, name: str) -> Path:
+    """`parent/<name>`; rejects names that are not valid (so no path escapes)."""
+    if not NAME_RE.fullmatch(name):
+        raise SddError(f"invalid {kind} name: {name!r}")
+    return parent / name
+
+
+# Where the specification, the changes and the runs live, relative to the root.
+SPEC_DIR = "docs/sdd/spec"
+CHANGES_DIR = "docs/sdd/changes"
+RUNS_DIR = "docs/sdd/runs"
+
+
+def _change_dir(root: Path, change: str) -> Path:
+    """`docs/sdd/changes/<change>`: the note, plan, ledger and report of one change."""
+    return _named_dir("change", root / CHANGES_DIR, change)
+
+
+def _normalise(text: str) -> str:
+    """Collapse every run of whitespace to one space and trim: reflowing is not editing."""
+    return " ".join(text.split())
+
+
+def _body(text: str) -> str:
+    """`text` with its leading `---` frontmatter block removed (unchanged when it has none)."""
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return text
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            return "".join(lines[i + 1 :])
+    return ""  # unterminated: `_frontmatter` reads every line as frontmatter too
+
+
+# A Markdown list item, at any indentation: group 1 the indentation, group 2 the content.
+_ITEM_RE = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+(.*)$")
+# A Markdown heading of any level (a `### ` inside a section ends a criterion too).
+_HEADING_RE = re.compile(r"^#{1,6}[ \t]")
+# The bold id that opens a criterion's list item: `**AC-<area>-<n>**`.
+_LEAD_RE = re.compile(r"\*\*([^*]*)\*\*")
 
 
 @dataclass
-class Spec:
-    """A feature's `spec.md`."""
+class Criterion:
+    """One numbered criterion of an area; `text` is whitespace-normalised, id excluded."""
 
-    feature: str
-    status: str
-    ac_ids: list[str]
-    changes_behaviour: bool
-    sha256: str
+    id: str
+    area: str
+    number: int
+    text: str
 
 
-def load_spec(root: Path, feature: str) -> Spec:
-    """Read `docs/sdd/<feature>/spec.md`."""
-    path = _feature_dir(root, feature) / "spec.md"
+@dataclass
+class Area:
+    """One area file `docs/sdd/spec/<area>.md`."""
+
+    name: str
+    next: int  # the next unused criterion number
+    criteria: list[Criterion]
+    left_open: list[str]  # the lines under `## Left open on purpose`, normalised
+
+
+def parse_area(name: str, text: str) -> Area:
+    """Parse the text of area `name`'s file.
+
+    A criterion is a list item under `## Criteria` whose content begins with the bold
+    id `**AC-<name>-<n>**`. Its text is the rest of that line and every line after it
+    up to the next heading or the next list item no deeper than its own (a deeper,
+    indented list is part of the criterion), whitespace-normalised. Other list items
+    under `## Criteria` are not criteria. SddError when `next:` is missing or not a
+    number, when the frontmatter names another area, when a criterion's id is not a
+    token, belongs to another area, or repeats an earlier id.
+    """
+    meta = _frontmatter(text)
+    if meta.get("area", name) != name:
+        raise SddError(f"area file {name}.md says `area: {meta['area']}`")
     try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        raise SddError(f"no spec for feature {feature!r}: {path}") from None
-    except OSError as exc:
-        raise SddError(f"cannot read {path}: {exc}") from None
-    text = raw.decode("utf-8", errors="replace")
-    # The token is exactly AC-<feature>-<digits>. The lookarounds keep feature `auth`
-    # from matching `AC-auth-v2-1` (the digits must follow `auth-` directly) and keep
-    # `AC-auth-1` from matching inside a longer word or id.
-    token = re.compile(rf"(?<![\w-])AC-{re.escape(feature)}-\d+(?![\w-])")
-    ac_ids: list[str] = []
-    for m in token.finditer(_section(text, "Acceptance criteria") or ""):
-        if m.group(0) not in ac_ids:  # distinct, in order of first appearance
-            ac_ids.append(m.group(0))
-    changes = _section(text, "Behaviour that changes")
-    return Spec(
-        feature=feature,
-        status=_frontmatter(text).get("status", ""),
-        ac_ids=ac_ids,
-        # Only the literal word `None.` means "no behaviour changes"; a missing or
-        # any other section is treated as changing behaviour (the safe direction).
-        changes_behaviour=changes is None or changes.strip() != "None.",
-        sha256=hashlib.sha256(raw).hexdigest(),
+        next_number = int(meta["next"])
+    except (KeyError, ValueError):
+        raise SddError(f"area {name}: frontmatter needs `next:` with a number") from None
+    criteria: list[Criterion] = []
+    # The criterion being read: its fields so far, its item's indentation, its lines.
+    current: tuple[str, int, int, list[str]] | None = None
+
+    def close() -> None:
+        if current is not None:
+            cid, number, _, parts = current
+            criteria.append(Criterion(cid, name, number, _normalise(" ".join(parts))))
+
+    for line in (_section(text, "Criteria") or "").splitlines():
+        item = _ITEM_RE.match(line)
+        lead = _LEAD_RE.match(item.group(2)) if item else None
+        if lead and lead.group(1).startswith("AC-"):
+            close()
+            token = TOKEN_RE.fullmatch(lead.group(1))
+            if token is None:
+                raise SddError(f"area {name}: malformed criterion id {lead.group(1)!r}")
+            if token.group(1) != name:
+                raise SddError(f"area {name} holds criterion {lead.group(1)} of another area")
+            if any(c.id == lead.group(1) for c in criteria):
+                raise SddError(f"area {name}: duplicate criterion id {lead.group(1)}")
+            rest = item.group(2)[lead.end() :]
+            current = (lead.group(1), int(token.group(2)), len(item.group(1)), [rest])
+        elif _HEADING_RE.match(line) or (
+            item and current is not None and len(item.group(1)) <= current[2]
+        ):
+            close()  # a heading, or a sibling list item that is not a criterion
+            current = None
+        elif current is not None:
+            current[3].append(line)
+    close()
+    left_open = []
+    for line in (_section(text, "Left open on purpose") or "").splitlines():
+        item = _ITEM_RE.match(line)
+        entry = _normalise(item.group(2) if item else line)
+        if entry:
+            left_open.append(entry)
+    return Area(name, next_number, criteria, left_open)
+
+
+def load_system_spec(root: Path, ref: str | None = None) -> dict[str, Area]:
+    """Every area of the specification, by name: the working tree, or commit `ref`.
+
+    An area is a file `docs/sdd/spec/<name>.md` whose name is valid; the index
+    `README.md` (upper case) is not one. At a commit the files are listed with
+    `git ls-tree` and read with `git show`; a commit with no `docs/sdd/spec/` has an
+    empty specification. An unknown `ref` raises SddError.
+    """
+    texts: dict[str, str] = {}
+    if ref is None:
+        directory = root / SPEC_DIR
+        if directory.is_dir():
+            for path in directory.glob("*.md"):
+                if path.is_file() and NAME_RE.fullmatch(path.stem):
+                    texts[path.stem] = _read_text(path)
+    else:
+        sha = _require_commit(root, ref)
+        listed = _git(root, "ls-tree", "--name-only", "-z", sha, f"{SPEC_DIR}/")
+        if listed.returncode != 0:
+            raise SddError(f"git ls-tree failed in {root}: {listed.stderr.decode().strip()}")
+        for rel in listed.stdout.decode("utf-8", errors="replace").split("\0"):
+            stem, dot, ext = rel.rpartition("/")[2].rpartition(".")
+            if not (dot and ext == "md" and NAME_RE.fullmatch(stem)):
+                continue
+            shown = _git(root, "show", f"{sha}:{rel}")
+            if shown.returncode != 0:
+                raise SddError(f"cannot read {rel} at {ref}: {shown.stderr.decode().strip()}")
+            try:
+                texts[stem] = shown.stdout.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise SddError(f"cannot read {rel} at {ref}: {exc}") from None
+    return {name: parse_area(name, texts[name]) for name in sorted(texts)}
+
+
+@dataclass
+class Change:
+    """A change's note, `docs/sdd/changes/<change>/change.md`."""
+
+    name: str
+    status: str
+    base: str
+    contract_sha256: str
+    approved_by: str
+    defects: list[str]  # criterion ids named under ## Defects, first appearance order
+    other_tests: list[str]  # paths under ## Other tests that change
+    body: str  # the note with its frontmatter removed (what the contract hash reads)
+
+
+def _list_items(text: str, heading: str, where: Path) -> list[str]:
+    """The list items under `## <heading>`, each normalised to one line.
+
+    The section holds `None.` (or is absent): no items. Otherwise every non-blank line
+    is a list item or an indented continuation of one; anything else is SddError, so a
+    section written as prose is never read as empty.
+    """
+    section = _section(text, heading)
+    if section is None or section.strip() == "None.":
+        return []
+    items: list[str] = []
+    for line in section.splitlines():
+        item = _ITEM_RE.match(line)
+        if item and not item.group(1):
+            items.append(item.group(2))
+        elif not line.strip():
+            continue
+        elif items and line[:1] in (" ", "\t"):
+            items[-1] += " " + line  # a wrapped item
+        else:
+            raise SddError(f"{where}: `## {heading}` must hold `None.` or list items")
+    return [_normalise(i) for i in items]
+
+
+def load_change(root: Path, change: str) -> Change:
+    """Read change `change`'s note.
+
+    Each item under `## Defects` must name exactly one criterion id: a defect is one
+    violated criterion and the input that shows it. Items under `## Other tests that
+    change` are paths, surrounding backticks removed. SddError when the note is
+    missing, unreadable, names another change in `change:`, or breaks those rules.
+    """
+    path = _change_dir(root, change) / "change.md"
+    if not path.is_file():
+        raise SddError(f"no change note for {change!r}: {path}")
+    text = _read_text(path)
+    meta = _frontmatter(text)
+    if meta.get("change", change) != change:
+        raise SddError(f"{path} says `change: {meta['change']}`")
+    defects: list[str] = []
+    for item in _list_items(text, "Defects", path):
+        ids = list(dict.fromkeys(m.group(0) for m in TOKEN_RE.finditer(item)))
+        if len(ids) != 1:
+            raise SddError(f"{path}: a defect must name exactly one criterion: {item!r}")
+        if ids[0] not in defects:
+            defects.append(ids[0])
+    return Change(
+        name=change,
+        status=meta.get("status", ""),
+        base=meta.get("base", ""),
+        contract_sha256=meta.get("contract_sha256", ""),
+        approved_by=meta.get("approved_by", ""),
+        defects=defects,
+        other_tests=[i.strip("`") for i in _list_items(text, "Other tests that change", path)],
+        body=_body(text),
+    )
+
+
+def list_changes(root: Path) -> list[str]:
+    """Sorted names of the directories under `docs/sdd/changes/` that hold a change.md."""
+    base = root / CHANGES_DIR
+    if not base.is_dir():
+        return []
+    return sorted(
+        d.name
+        for d in base.iterdir()
+        if d.is_dir() and NAME_RE.fullmatch(d.name) and (d / "change.md").is_file()
     )
 
 
 @dataclass
-class Plan:
-    """A feature's `plan.md`: the spec hash it was written against and its chunks."""
+class Delta:
+    """What a change does to the specification, between two trees (see compute_delta)."""
 
-    spec_sha256: str
+    added: list[Criterion]
+    modified: list[tuple[Criterion, Criterion]]  # (before, after)
+    removed: list[Criterion]
+    left_open_added: list[tuple[str, str]]  # (area, line)
+    left_open_removed: list[tuple[str, str]]
+
+
+def _id_key(c: Criterion) -> tuple[str, int]:
+    """Order criteria by area, then number as a number (AC-p-2 before AC-p-10)."""
+    return (c.area, c.number)
+
+
+def compute_delta(root: Path, base: str, head: str | None = None) -> Delta:
+    """The criteria and left-open lines that differ between commit `base` and `head`.
+
+    `head=None` reads the working tree (as `load_system_spec` does), so a contract is
+    hashed over what is on disk; on the clean tree the gate requires that is HEAD.
+    Added: an id at head the base lacks; modified: an id in both whose normalised text
+    differs; removed: an id the base has and head lacks. Left-open lines are compared
+    per area. Every list is sorted by id (area, then line, for the left-open lines).
+    Prose outside `## Criteria` and `## Left open on purpose` is not part of it.
+    """
+    before, after = load_system_spec(root, base), load_system_spec(root, head)
+    old = {c.id: c for area in before.values() for c in area.criteria}
+    new = {c.id: c for area in after.values() for c in area.criteria}
+    opened: list[tuple[str, str]] = []
+    closed: list[tuple[str, str]] = []
+    for name in set(before) | set(after):
+        was = before[name].left_open if name in before else []
+        now = after[name].left_open if name in after else []
+        opened += [(name, line) for line in now if line not in was]
+        closed += [(name, line) for line in was if line not in now]
+    return Delta(
+        added=sorted((c for i, c in new.items() if i not in old), key=_id_key),
+        modified=sorted(
+            ((old[i], c) for i, c in new.items() if i in old and old[i].text != c.text),
+            key=lambda pair: _id_key(pair[1]),
+        ),
+        removed=sorted((c for i, c in old.items() if i not in new), key=_id_key),
+        left_open_added=sorted(opened),
+        left_open_removed=sorted(closed),
+    )
+
+
+def delta_json(delta: Delta) -> str:
+    """The canonical JSON of `delta`: what the contract hash covers and `delta` prints.
+
+    Each list is sorted here (by id, numbers as numbers; left-open lines by area then
+    line), whatever order the Delta holds, and the JSON has sorted keys and no spaces
+    between tokens, so the same delta always gives the same string.
+    """
+    def crit(c: Criterion) -> dict[str, str]:
+        return {"id": c.id, "text": c.text}
+
+    data = {
+        "added": [crit(c) for c in sorted(delta.added, key=_id_key)],
+        "modified": [
+            {"id": after.id, "before": before.text, "after": after.text}
+            for before, after in sorted(delta.modified, key=lambda pair: _id_key(pair[1]))
+        ],
+        "removed": [crit(c) for c in sorted(delta.removed, key=_id_key)],
+        "left_open_added": [list(p) for p in sorted(delta.left_open_added)],
+        "left_open_removed": [list(p) for p in sorted(delta.left_open_removed)],
+    }
+    return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def contract_hash(root: Path, change: str) -> str:
+    """The sha256 of the change's contract: its delta's JSON, a newline, the note's body.
+
+    The delta runs from the note's `base:` to the working tree (`compute_delta`). The
+    note's frontmatter is left out, so writing `status`, `approved_by` and the hash
+    itself at approval does not change the hash; any other edit to the note, to a
+    criterion or to a left-open line does.
+    """
+    note = load_change(root, change)
+    if not note.base:
+        raise SddError(f"change {change!r} has no `base:` in its note")
+    canonical = delta_json(compute_delta(root, note.base)) + "\n" + note.body
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def check_ids(root: Path, base: str) -> list[str]:
+    """Findings against the id rules, the working tree compared with commit `base`.
+
+    A criterion number is never reused, so: every id in an area must be below its
+    `next`; an area's `next` may not go below the base's; and an id the base lacks
+    must not be below the base's `next` for its area (that number was handed out
+    before, even if its criterion has since been removed). An area new since the base
+    has no base `next`. [] when the rules hold.
+    """
+    before, after = load_system_spec(root, base), load_system_spec(root)
+    findings: list[str] = []
+    for name, area in after.items():
+        findings += [
+            f"{c.id} is not below `next: {area.next}` of area {name}"
+            for c in area.criteria
+            if c.number >= area.next
+        ]
+        old = before.get(name)
+        if old is None:
+            continue
+        if area.next < old.next:
+            findings.append(f"area {name}: `next` went down from {old.next} to {area.next}")
+        old_ids = {c.id for c in old.criteria}
+        findings += [
+            f"{c.id} is new but below the base's `next: {old.next}`: numbers are never reused"
+            for c in area.criteria
+            if c.id not in old_ids and c.number < old.next
+        ]
+    return findings
+
+
+@dataclass
+class Run:
+    """A run plan, `docs/sdd/runs/<run>/plan.md`."""
+
+    name: str
+    status: str
+    base: str
+    changes: list[str]  # in the table's (build) order
+
+
+def _run_dir(root: Path, run: str) -> Path:
+    """`docs/sdd/runs/<run>`."""
+    return _named_dir("run", root / RUNS_DIR, run)
+
+
+def list_runs(root: Path) -> list[str]:
+    """Sorted names of the directories under `docs/sdd/runs/` that hold a plan.md."""
+    base = root / RUNS_DIR
+    if not base.is_dir():
+        return []
+    return sorted(
+        d.name
+        for d in base.iterdir()
+        if d.is_dir() and NAME_RE.fullmatch(d.name) and (d / "plan.md").is_file()
+    )
+
+
+def _cells(line: str) -> list[str]:
+    """The cells of a Markdown table row, stripped."""
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def load_run(root: Path, run: str) -> Run:
+    """Read run `run`'s plan: frontmatter and the changes of its table, in order.
+
+    The table is the one whose header's first cell is `Change`; a row's first cell is
+    a change name (backticks allowed). SddError when the plan is missing, has no such
+    table, or a row names an invalid change.
+    """
+    path = _run_dir(root, run) / "plan.md"
+    if not path.is_file():
+        raise SddError(f"no run plan for {run!r}: {path}")
+    text = _read_text(path)
+    meta = _frontmatter(text)
+    lines = text.splitlines()
+    header = next(
+        (i for i, ln in enumerate(lines) if ln.lstrip().startswith("|")
+         and _cells(ln)[0].lower() == "change"),
+        None,
+    )
+    if header is None:
+        raise SddError(f"{path}: no `| Change | ... |` table")
+    changes: list[str] = []
+    for line in lines[header + 1 :]:
+        if not line.lstrip().startswith("|"):
+            break  # the table ends at its first non-row line
+        first = _cells(line)[0].strip("`")
+        if set(first) <= set("-: "):
+            continue  # the header's separator row
+        if not NAME_RE.fullmatch(first):
+            raise SddError(f"{path}: invalid change name {first!r} in the table")
+        changes.append(first)
+    return Run(run, meta.get("status", ""), meta.get("base", ""), changes)
+
+
+@dataclass
+class Plan:
+    """A change's `plan.md`: the contract hash it was written against and its chunks."""
+
+    contract_sha256: str
     base: str
     chunks: list[tuple[str, bool]]  # (chunk id, ticked)
 
@@ -225,9 +611,9 @@ class Plan:
 _CHUNK_RE = re.compile(r"^- \[([ xX])\] \*\*(C\d+)\*\*")
 
 
-def load_plan(root: Path, feature: str) -> Plan | None:
-    """Read `docs/sdd/<feature>/plan.md`, or None when the feature has no plan."""
-    path = _feature_dir(root, feature) / "plan.md"
+def load_plan(root: Path, change: str) -> Plan | None:
+    """Read `docs/sdd/changes/<change>/plan.md`, or None when the change has no plan."""
+    path = _change_dir(root, change) / "plan.md"
     if not path.exists():
         return None
     text = _read_text(path)
@@ -237,51 +623,53 @@ def load_plan(root: Path, feature: str) -> Plan | None:
         for m in map(_CHUNK_RE.match, text.splitlines())
         if m
     ]
-    return Plan(meta.get("spec_sha256", ""), meta.get("base", ""), chunks)
+    return Plan(meta.get("contract_sha256", ""), meta.get("base", ""), chunks)
 
 
 # ---------------------------------------------------------------------------
-# PHASE: where a feature is in its life
+# PHASE: where a change, and a run, is in its life
 # ---------------------------------------------------------------------------
 
 
-def list_features(root: Path) -> list[str]:
-    """Sorted names of the directories under `docs/sdd/` that hold a spec.md."""
-    base = root / "docs" / "sdd"
-    if not base.is_dir():
-        return []
-    return sorted(
-        d.name
-        for d in base.iterdir()
-        if d.is_dir() and FEATURE_RE.fullmatch(d.name) and (d / "spec.md").is_file()
-    )
-
-
-def feature_phase(root: Path, feature: str) -> str:
-    """The feature's phase; the first matching rule wins (see the module docstring)."""
-    if not (_feature_dir(root, feature) / "spec.md").is_file():
-        return "no-spec"
+def change_phase(root: Path, change: str) -> str:
+    """The change's phase; the first matching rule wins (see the module docstring)."""
     # A recorded block outranks every phase below: a run that blocked mid-build leaves
-    # chunks unticked, and its remedy is often amending the spec (draft, then a stale
-    # plan); reporting `building` or `spec-draft` would hide that the run stopped.
-    if report_status(root, feature) == "blocked":
+    # chunks unticked, and its remedy is often amending the contract (draft or stale
+    # approval, then a stale plan); reporting those would hide that the run stopped.
+    if report_status(root, change) == "blocked":
         return "blocked"
-    spec = load_spec(root, feature)
-    if spec.status != "approved":
-        return "spec-draft"
-    plan = load_plan(root, feature)
+    note = load_change(root, change)
+    if note.status != "approved":
+        return "draft"
+    if note.contract_sha256 != contract_hash(root, change):
+        return "approval-stale"  # a criterion, left-open line or the note changed since
+    plan = load_plan(root, change)
     if plan is None:
-        return "spec-approved"
-    if plan.spec_sha256 != spec.sha256:
-        return "plan-stale"  # the spec changed after the plan was written
+        return "approved"
+    if plan.contract_sha256 != note.contract_sha256:
+        return "plan-stale"  # approved again, on a different contract, after the plan
     # A plan that parsed to zero chunks has nothing built: all([]) must not read as done.
     if not plan.chunks or not all(ticked for _, ticked in plan.chunks):
         return "building"
-    report = _feature_dir(root, feature) / "report.md"
+    report = _change_dir(root, change) / "report.md"
     if not report.is_file():
         return "built"
     # A report with no `status:` line reads as built (the run has not concluded).
     return _frontmatter(_read_text(report)).get("status") or "built"
+
+
+def run_position(root: Path, run: str) -> str | None:
+    """The first change of the run, in table order, whose phase is not `pass`.
+
+    A change with no note yet has not started, so it is the position. None when every
+    change has passed: the run is done.
+    """
+    for change in load_run(root, run).changes:
+        if not (_change_dir(root, change) / "change.md").is_file():
+            return change
+        if change_phase(root, change) != "pass":
+            return change
+    return None
 
 
 def classify_subject(feature: str, subject: str) -> str | None:
@@ -654,6 +1042,8 @@ def check_branch(
     if _git(root, "merge-base", "--is-ancestor", start_sha, head_sha).returncode != 0:
         return [f"{head} does not descend from {start}"]
     # Only the test writer with both arguments is held to the base rule.
+    # Task 4: `load_spec` is gone in 2.0 (NameError if reached); this check is rewritten
+    # against the delta.
     spec = load_spec(root, feature) if role == "test-writer" and feature and base_sha else None
     found: set[str] = set()
     for status, paths in _name_status(root, start_sha, head_sha):
@@ -763,7 +1153,7 @@ def check_sabotage(root: Path, feature: str) -> list[str]:
     adds `chunk <C> has no sabotage ledger entry`. A ledger that is not valid JSON, has no
     `entries` list or holds a non-object entry is a configuration error (SddError).
     """
-    path = _feature_dir(root, feature) / "sabotage.json"
+    path = _change_dir(root, feature) / "sabotage.json"
     if not path.is_file():
         return ["sabotage.json missing"]
     try:
@@ -835,7 +1225,7 @@ def _dirty_paths(root: Path, feature: str) -> list[str]:
     if done.returncode != 0:
         raise SddError(f"git status failed in {root}: {done.stderr.decode().strip()}")
     fields = done.stdout.decode("utf-8", errors="replace").split("\0")
-    exempt = f"docs/sdd/{feature}/report.md"
+    exempt = f"{CHANGES_DIR}/{feature}/report.md"
     found, i = [], 0
     while i < len(fields) and fields[i]:
         status = fields[i][:2]
@@ -857,13 +1247,15 @@ def _approved_state(root: Path, feature: str, spec: Spec) -> list[str]:
     current bytes and have every chunk ticked: otherwise the other checks would be
     judging a spec nobody approved, or a build that never finished.
     """
+    # Task 5: rewritten against the change note and its contract hash; until then the
+    # `spec` argument has no 2.0 source and `plan.spec_sha256` is `contract_sha256`.
     found = []
     if spec.status != "approved":
         found.append(f"spec.md is not approved (status: {spec.status or 'none'})")
     plan = load_plan(root, feature)
     if plan is None:
         return found + ["plan.md missing"]
-    if plan.spec_sha256 != spec.sha256:
+    if plan.contract_sha256 != spec.sha256:
         found.append("plan.md spec_sha256 does not match the spec's current hash")
     if not plan.chunks:
         found.append("plan.md has no chunks")  # zero chunks is nothing built, not "all ticked"
@@ -887,6 +1279,8 @@ def run_gate(root: Path, feature: str, base: str, announce=None) -> GateResult:
     """
     _require_toplevel(root)
     cfg = load_config(root)
+    # Task 5: `load_spec` is gone in 2.0 (NameError if reached); the gate is rewritten
+    # against the change's contract.
     spec = load_spec(root, feature)
     try:
         done = subprocess.run(cfg.test_command, shell=True, cwd=root, capture_output=True)
@@ -955,13 +1349,13 @@ def write_gate_error(root: Path, feature: str, message: str) -> None:
 
     Writes nothing when the feature has no report, so a typo cannot create files.
     """
-    if (_feature_dir(root, feature) / "report.md").is_file():
+    if (_change_dir(root, feature) / "report.md").is_file():
         _update_report(root, feature, "fail", f"## Gate\n\nerror: {message}\n", {})
 
 
-def report_status(root: Path, feature: str) -> str:
-    """The `status:` currently written in the feature's report ('' when none)."""
-    path = _feature_dir(root, feature) / "report.md"
+def report_status(root: Path, change: str) -> str:
+    """The `status:` currently written in the change's report ('' when none)."""
+    path = _change_dir(root, change) / "report.md"
     return _frontmatter(_read_text(path)).get("status", "") if path.is_file() else ""
 
 
@@ -969,7 +1363,7 @@ def _update_report(
     root: Path, feature: str, status: str, section: str, fields: dict[str, str]
 ) -> None:
     """Set frontmatter `status` (and non-empty `fields`) and replace the `## Gate` section."""
-    path = _feature_dir(root, feature) / "report.md"
+    path = _change_dir(root, feature) / "report.md"
     text = _read_text(path) if path.is_file() else f"---\nfeature: {feature}\n---\n"
     if _frontmatter(text).get("status") == "blocked":
         status = "blocked"
@@ -1062,12 +1456,15 @@ def main(argv: list[str] | None = None) -> int:
         _require_toplevel(args.root)  # a subdirectory project would lose check 3 silently
         cfg = load_config(args.root)  # every subcommand requires a valid project config
         if args.command == "status":
-            features = [args.feature] if args.feature else list_features(args.root)
-            for feature in features:
-                print(f"{feature}\t{feature_phase(args.root, feature)}")
+            # Task 5 adds the runs and the specification's totals to this output.
+            changes = [args.feature] if args.feature else list_changes(args.root)
+            for change in changes:
+                print(f"{change}\t{change_phase(args.root, change)}")
         elif args.command == "spec-hash":
+            # Task 5: replaced by `contract-hash`; `load_spec` is gone (NameError if reached).
             print(load_spec(args.root, args.feature).sha256)
         elif args.command == "ac-coverage":
+            # Task 3: replaced by `coverage` over the whole specification.
             missing = check_ac_coverage(args.root, cfg, load_spec(args.root, args.feature))
             for ac in missing:
                 print(ac)
