@@ -183,11 +183,15 @@ change's `base` with those at `HEAD`:
   normalised;
 - **removed**: an id the base has and `HEAD` lacks.
 
-It prints them as JSON with the texts. The **contract** is that delta plus
-the change note's `## Defects`. A defect names an existing criterion the code
+It also reports each line added to or removed from an area's `## Left open on
+purpose`, since such a line changes what the tests are held to. It prints all
+of this as JSON with the texts. Other prose in an area file (`## Purpose`,
+notes) is not part of the delta and may be edited by an ordinary `docs:`
+commit. The **contract** is that delta plus the change note's `## Defects`. A defect names an existing criterion the code
 violates and gives the input that shows it; it needs a new failing test and a
 code fix, and changes no criterion. A change with an empty delta and no
-defects is refused.
+defects is refused; one that only adds a `## Left open on purpose` line is a
+valid change.
 
 `contract_sha256` is the SHA-256 of the canonical delta JSON followed by the
 change note with its frontmatter removed. Approval writes it. Any later edit
@@ -211,7 +215,11 @@ this; it is a known limit for hand-run parallel changes.
   first and asks the operator to confirm it, as 1.1 does with the feature
   map. For a defect it decides with the operator which case applies: the code
   violates a criterion (a `## Defects` entry), or the specification is silent
-  or wrong (a delta). It still sets a new project up.
+  or wrong (a delta). It still sets up a project that has no source code
+  yet. A project that has code (a tracked file matches the source globs it
+  would write) but has never used sdd is pointed to `sdd:migrate`, which
+  takes it through derive and backfill (§8.2): the specification must cover
+  what already exists before changes are made against it.
 - **`sdd:build`**: as 1.x, with the contract in place of the spec: refuses
   unless the change is approved and its hash matches; launches the build
   workflow; writes the report; runs the gate. Never pushes.
@@ -235,13 +243,20 @@ changes:
    run; the gate does not.
 3. **Integrity.** A test file that existed at the base may be modified or
    deleted only by a test-writer commit, and only if at the base it named at
-   least one criterion the delta modifies or removes, or its path is listed
+   least one criterion the delta modifies or removes or a `## Defects` entry
+   names (a test may have been asserting the faulty behaviour, or be marked
+   as an expected failure by a migration), or its path is listed
    under the change note's `## Other tests that change`. That section exists
    for an old test that names no criterion; it is part of the hashed
    contract, and a run may never approve a change that uses it. The 1.x
-   ownership rule for tests the implementer added is unchanged. The area
-   files and the change note may not change after approval (the hash), and
-   neither role may edit them. The id rules of §7.2 are checked here.
+   ownership rule for tests the implementer added is unchanged. The
+   criteria, the left-open lines and the change note may not change after
+   approval (the hash), and neither role may edit them. The id rules of §7.2
+   are checked here. One more licence exists, for the change named `backfill`
+   only (§8.3): a `test(backfill):` commit may change an existing test file
+   if the change deletes no line and every line it adds contains a criterion
+   token. The checker enforces that shape, so annotating a test cannot alter
+   what it tests.
 4. **Sabotage.** Unchanged, plus: no entry left `unspecified` (§7.6).
 
 The approved-state checks become: `status: approved`, `contract_sha256`
@@ -269,6 +284,12 @@ The 1.x flow stands. Differences:
   on it and the report lists it under `## Unspecified behaviour` with the
   question it poses. It is settled by amending the specification: a new
   criterion, or a line under `## Left open on purpose`.
+- **A chunk that changes no source.** A criterion reworded to remove an
+  ambiguity, or one added for behaviour the code already has, gives a chunk
+  whose diff holds tests only. 1.x blocks there because the saboteur has
+  nothing to plant in. In 2.0 the saboteur then plants in the source files
+  the chunk's `Paths:` line names, restricted to the behaviour the chunk's
+  criteria describe, and the ledger gets its entries as usual.
 - **Additive amendment.** When an approved change is amended and the new
   delta differs from the planned one only by added criteria or added
   `## Left open on purpose` lines, `sdd:build` does not re-plan: a planning
@@ -297,7 +318,8 @@ The 1.x flow stands. Differences:
       pass; findings are fixed once and not re-reviewed.
    4. Approve as `approved_by: run` only if all hold: the delta modifies or
       removes only criteria the plan named for this change and adds only in
-      areas the plan named; no question under the ask rule is open; the cold
+      areas the plan named; it adds no `## Left open on purpose` line the
+      plan did not name; no question under the ask rule is open; the cold
       check's findings are resolved without changing what the plan intended;
       `## Other tests that change` is `None.`. Otherwise pause.
    5. Build and gate, as `sdd:build`.
@@ -348,6 +370,7 @@ Migration runs on its own branch and writes the marker last.
   `docs/sdd/features.md` becomes a run plan if any listed feature is unbuilt.
 
 From 0.x: the 1.x steps (config, old documents left alone), then the same.
+From a project with code that never used sdd: write the config, then derive.
 
 **8.2 Derive.** For behaviour no migrated area covers (all of it, in a
 project that was never on 1.x): read the code, the tests and the old
@@ -425,8 +448,12 @@ asked and one that may be assumed; `/sdd:migrate` on `alpha-tradr`.
 
 1. A skill in the main session launches a workflow, is re-invoked by its
    completion, and launches the next, several times in one unattended
-   session, including after context compaction.
+   session, including after context compaction. If it does not: `sdd:run`
+   takes one change per invocation, ends by naming the same command to run
+   again, and resumes from disk; the plan approval and the ask rule are
+   unchanged.
 2. A worktree agent started from a stacked branch tip (not the default
-   branch) resets and works as in 1.x.
+   branch) resets and works as in 1.x. If it does not: no stacking; the run
+   pauses after each change for the operator to merge it.
 3. The static coverage scan and `delta` on a specification of a few hundred
    criteria run in well under a second.
