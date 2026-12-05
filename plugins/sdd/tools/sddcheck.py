@@ -55,6 +55,11 @@ Phases of a change, in the order they are decided (first match wins):
     approval-stale (the recorded contract_sha256 is not the contract's hash now),
     approved (no plan), plan-stale (the plan's hash is not the note's), building,
     built, then the report's own status (pass | fail).
+    Before all of these, a report reading `pass` whose `head:` is HEAD or an ancestor
+    of it is judged at that head (the note, plan and delta there): if it holds there
+    the phase is `pass`, whatever later commits (a stacked change, a merge) added. This
+    is the known limit "a `pass` is not re-checked against later commits" made
+    explicit; the gate itself always measures the working tree.
 
 The file has five bounded sections: PARSING (on-disk formats -> dataclasses: areas,
 changes, the delta and contract hash, runs, plans), PHASE (what state a change or a
@@ -661,7 +666,11 @@ def load_plan(root: Path, change: str) -> Plan | None:
     path = _change_dir(root, change) / "plan.md"
     if not path.exists():
         return None
-    text = _read_text(path)
+    return _parse_plan(_read_text(path))
+
+
+def _parse_plan(text: str) -> Plan:
+    """Parse the text of a `plan.md` (see `load_plan`)."""
     meta = _frontmatter(text)
     chunks = [
         (m.group(2), m.group(1) != " ")
@@ -676,8 +685,69 @@ def load_plan(root: Path, change: str) -> Plan | None:
 # ---------------------------------------------------------------------------
 
 
+def _show(root: Path, sha: str, rel: str) -> str | None:
+    """The text of `rel` at commit `sha`, or None when it is absent or not UTF-8."""
+    shown = _git(root, "show", f"{sha}:{rel}")
+    if shown.returncode != 0:
+        return None
+    try:
+        return shown.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _passed_at_head(root: Path, change: str) -> bool:
+    """True when the change passed and still holds at the head its report names.
+
+    The known limit "a `pass` is not re-checked against later commits", made explicit:
+    a later change stacked on this one (or merged past it) that edits the
+    specification puts its criteria in this change's delta from its base at HEAD, so
+    the recorded hash would read stale there. So a report saying `status: pass` whose
+    `head:` is HEAD or an ancestor of HEAD is judged at that head: the note and plan as
+    they were there, the delta `base..head`. The hash must match, the plan be current
+    and fully ticked (or empty, for a contract with nothing to build). Anything else
+    (no such head, not an ancestor, a mismatch, an unreadable file) is False, and the
+    caller reads the working tree as before. The gate never uses this: it always
+    measures the working tree at the change's tip.
+    """
+    report = _change_dir(root, change) / "report.md"
+    if not report.is_file():
+        return False
+    meta = _frontmatter(_read_text(report))
+    head = meta.get("head", "")
+    if meta.get("status") != "pass" or not head:
+        return False
+    resolved = _git(root, "rev-parse", "--verify", "--quiet", f"{head}^{{commit}}")
+    if resolved.returncode != 0:
+        return False
+    head_sha = resolved.stdout.decode().strip()
+    if _git(root, "merge-base", "--is-ancestor", head_sha, "HEAD").returncode != 0:
+        return False
+    note_text = _show(root, head_sha, f"{CHANGES_DIR}/{change}/change.md")
+    plan_text = _show(root, head_sha, f"{CHANGES_DIR}/{change}/plan.md")
+    if note_text is None or plan_text is None:
+        return False
+    try:
+        note = _parse_change(change, note_text, f"{change}/change.md at {head}")
+        base_sha = _require_base(root, note)
+        delta = compute_delta(root, base_sha, head_sha)
+    except SddError:
+        return False
+    plan = _parse_plan(plan_text)
+    if note.status != "approved" or note.contract_sha256 != _hash_contract(delta, note, base_sha):
+        return False
+    if plan.contract_sha256 != note.contract_sha256:
+        return False
+    if not plan.chunks:
+        return builds_nothing(delta, note)
+    return all(ticked for _, ticked in plan.chunks)
+
+
 def change_phase(root: Path, change: str) -> str:
     """The change's phase; the first matching rule wins (see the module docstring)."""
+    # A pass judged at its report's head stands whatever later commits added.
+    if _passed_at_head(root, change):
+        return "pass"
     # A recorded block outranks every phase below: a run that blocked mid-build leaves
     # chunks unticked, and its remedy is often amending the contract (draft or stale
     # approval, then a stale plan); reporting those would hide that the run stopped.

@@ -376,5 +376,94 @@ class RunTests(unittest.TestCase):
         self.assertIsNone(run_position(self.repo, "r1"))
 
 
+class StackedPassTests(unittest.TestCase):
+    """A passed change is judged at its report's head, not at a later HEAD.
+
+    Once a later change stacked on it (or merged past it) edits the specification, the
+    delta from the earlier change's base at HEAD holds the later criteria too, so its
+    recorded hash would no longer match there. The known limit "a `pass` is not
+    re-checked against later commits" is made explicit: read at its own head.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = make_repo(Path(tmp.name) / "r")
+        write_area(self.repo, "p", {1: "one"})
+        commit(self.repo, "docs: area p", {})
+        write_run(self.repo, "r1", ["a", "b"])
+        commit(self.repo, "docs(r1): plan run", {})
+
+    def finish(self, name: str, criteria: dict[int, str]) -> str:
+        """Spec, approve, build and pass change `name` on HEAD; return the report's head."""
+        write_change(self.repo, name)  # base: HEAD, the tip the change branches from
+        write_area(self.repo, "p", criteria)
+        approve(self.repo, name, by="run")
+        write_plan(self.repo, name, ticked=2)
+        head = commit(self.repo, f"chore({name}): close C2", {})
+        commit(self.repo, f"chore({name}): gate", {
+            f"docs/sdd/changes/{name}/report.md":
+                f"---\nchange: {name}\nstatus: pass\nbase: x\nhead: {head}\n---\n",
+        })
+        return head
+
+    def test_an_earlier_change_stays_pass_when_the_next_edits_the_spec(self):
+        self.finish("a", {1: "one", 2: "two"})
+        self.assertEqual(change_phase(self.repo, "a"), "pass")
+        # Change b, stacked on a's tip, adds a criterion: a still reads pass from b's tip.
+        write_change(self.repo, "b")
+        write_area(self.repo, "p", {1: "one", 2: "two", 3: "three"})
+        approve(self.repo, "b", by="run")
+        self.assertEqual(change_phase(self.repo, "a"), "pass")
+        self.assertEqual(change_phase(self.repo, "b"), "approved")
+        self.assertEqual(run_position(self.repo, "r1"), "b")
+
+    def test_a_finished_run_is_done(self):
+        self.finish("a", {1: "one", 2: "two"})
+        self.finish("b", {1: "one", 2: "two", 3: "three"})
+        self.assertEqual(change_phase(self.repo, "a"), "pass")
+        self.assertEqual(change_phase(self.repo, "b"), "pass")
+        self.assertIsNone(run_position(self.repo, "r1"))
+
+    def test_a_note_edited_after_its_pass_is_judged_at_its_head(self):
+        self.finish("a", {1: "one", 2: "two"})
+        note = self.repo / "docs/sdd/changes/a/change.md"
+        commit(self.repo, "docs: a late remark", {"docs/sdd/changes/a/change.md":
+                                                  note.read_text() + "\n## Notes\n\nLate.\n"})
+        self.assertEqual(change_phase(self.repo, "a"), "pass")
+
+    def test_a_pass_whose_hash_fails_at_its_head_falls_back(self):
+        # The report names a head where the recorded hash does not match: read as today.
+        head = self.finish("a", {1: "one", 2: "two"})
+        note = self.repo / "docs/sdd/changes/a/change.md"
+        bad = note.read_text().replace("Make a happen.", "Make a happen, differently.")
+        commit(self.repo, "docs: reword", {"docs/sdd/changes/a/change.md": bad})
+        report = self.repo / "docs/sdd/changes/a/report.md"
+        later = git(self.repo, "rev-parse", "HEAD")
+        report.write_text(report.read_text().replace(head, later))
+        self.assertEqual(change_phase(self.repo, "a"), "approval-stale")
+
+    def test_a_head_that_is_unknown_or_not_an_ancestor_falls_back(self):
+        self.finish("a", {1: "one", 2: "two"})
+        write_area(self.repo, "p", {1: "one", 2: "two", 3: "three"})
+        commit(self.repo, "docs: a stacked edit", {})
+        report = self.repo / "docs/sdd/changes/a/report.md"
+        text = report.read_text()
+        for head in ("0" * 40, "not-a-ref"):
+            report.write_text(
+                "\n".join(f"head: {head}" if ln.startswith("head:") else ln
+                          for ln in text.split("\n"))
+            )
+            self.assertEqual(change_phase(self.repo, "a"), "approval-stale", head)
+        # A commit off the line (not an ancestor of HEAD) does not count either.
+        git(self.repo, "checkout", "-q", "-b", "side", "HEAD~1")
+        side = commit(self.repo, "chore: elsewhere", {"src/other.py": "x = 1\n"})
+        git(self.repo, "checkout", "-q", "main")
+        report.write_text(
+            "\n".join(f"head: {side}" if ln.startswith("head:") else ln for ln in text.split("\n"))
+        )
+        self.assertEqual(change_phase(self.repo, "a"), "approval-stale")
+
+
 if __name__ == "__main__":
     unittest.main()
