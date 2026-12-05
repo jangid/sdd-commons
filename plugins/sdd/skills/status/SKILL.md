@@ -26,7 +26,8 @@ It needs Python 3.11 or later (an `import tomllib` error means an older
 - one `<change>\t<phase>` line per directory under `docs/sdd/changes/` holding
   a `change.md`, or `<change>\terror: <message>` for one it cannot read;
 - one `run\t<run>\t<position>` line per run plan under `docs/sdd/runs/`: the
-  first change in its table not yet at `pass`, or `done`; or
+  first change in its table not yet at `pass`, or `done`, or `awaiting approval`
+  for a plan still `status: draft` (next: the operator approves it); or
   `run\t<run>\terror: <message>` for a run plan it cannot read;
 - one `spec\t<areas>\t<criteria>` line: the specification's totals; or
   `spec\terror: <message>` when an area file cannot be read.

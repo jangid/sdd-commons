@@ -5,7 +5,8 @@ Usage:
     sddcheck.py [--root DIR] status [CHANGE]
         one `<change>\\t<phase>` line per change (`<change>\\terror: <message>` for one
         that cannot be read), then one `run\\t<run>\\t<position or done>` line per run
-        (the first change of the run not yet at `pass`), then
+        (the first change of the run not yet at `pass`; `awaiting approval` while the
+        plan is not approved), then
         `spec\\t<areas>\\t<criteria>`; with CHANGE, only that change's line
     sddcheck.py [--root DIR] delta CHANGE
         print the change's delta (its note's `base:` to the working tree) as JSON
@@ -853,9 +854,13 @@ def run_position(root: Path, run: str) -> str | None:
     """The first change of the run, in table order, whose phase is not `pass`.
 
     A change with no note yet has not started, so it is the position. None when every
-    change has passed: the run is done.
+    change has passed: the run is done. A plan not yet `status: approved` is not under
+    way at all: `awaiting approval` (a space, so never a change name).
     """
-    for change in load_run(root, run).changes:
+    plan = load_run(root, run)
+    if plan.status != "approved":
+        return "awaiting approval"
+    for change in plan.changes:
         if not (_change_dir(root, change) / "change.md").is_file():
             return change
         if change_phase(root, change) != "pass":

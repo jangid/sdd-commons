@@ -9,6 +9,7 @@ from tests.helpers import (
     commit,
     git,
     make_repo,
+    run_cli,
     write_area,
     write_change,
     write_plan,
@@ -400,6 +401,16 @@ class RunTests(unittest.TestCase):
     def test_missing_run_raises(self):
         with self.assertRaises(SddError):
             load_run(self.repo, "nope")
+
+    def test_a_draft_run_plan_awaits_approval(self):
+        # Not under way: its first change is not the position until the operator's
+        # yes. The position holds a space, so it can never be read as a change name.
+        write_run(self.repo, "r1", ["a", "b"], status="draft")
+        self.assertEqual(run_position(self.repo, "r1"), "awaiting approval")
+        r = run_cli("--root", self.repo, "status")
+        self.assertIn("run\tr1\tawaiting approval", r.stdout.splitlines(), r.stderr)
+        write_run(self.repo, "r1", ["a", "b"])
+        self.assertEqual(run_position(self.repo, "r1"), "a")
 
     def test_run_position(self):
         write_area(self.repo, "p", {1: "one"})
