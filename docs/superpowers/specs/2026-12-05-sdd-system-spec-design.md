@@ -306,7 +306,7 @@ The 1.x flow stands. Differences:
    plan (§7.2). Ask only what the ask rule requires. Show the plan and take
    the operator's approval: this is the first human gate for the whole run.
    Commit it on a branch named after the run.
-2. **For each change, in plan order**, when everything it depends on has
+2. **For each change, in plan order**, each only after the one before it has
    reached `pass`:
    1. Branch from the tip of the last change that passed (the run's branch
       for the first). Changes are stacked in one line.
@@ -326,8 +326,14 @@ The 1.x flow stands. Differences:
    6. On `blocked`: a `spec` question is put to the ask rule (answer, amend,
       approve again, resume, or pause); `attempts` and `agent-died` are
       retried once, then pause; `integrity` pauses. On `fail` with
-      `unspecified` entries: each is put to the ask rule. A change that
-      cannot proceed stops the changes that depend on it; the others go on.
+      `unspecified` entries: each is put to the ask rule.
+
+A pause stops the whole run at that change, whatever the later changes depend
+on (the operator's decision, 2026-12-05). Changes are stacked in one line and
+criterion numbers are handed out along it, so a change that went past a paused
+one could mint the same id for a different criterion. The run resumes at the
+paused change when the operator answers.
+
 3. **End.** List each change's branch, phase, assumptions count and the
    commands that push the branches and open the pull requests in order.
    Nothing is pushed.
