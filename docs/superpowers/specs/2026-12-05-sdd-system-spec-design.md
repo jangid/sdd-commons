@@ -1,6 +1,7 @@
 # SDD 2.0: one system specification, and a run that drives the cycle
 
-Status: draft for the operator's approval. Date: 2026-12-05.
+Status: approved by the operator on 2026-12-05; amended during implementation
+in §7.3, §7.5, §7.6 and §7.7 (listed in §13). Date: 2026-12-05.
 Builds on the 1.0 design (`2026-12-04-sdd-rewrite-design.md`), which stays the
 authority for everything this document does not change.
 
@@ -487,3 +488,20 @@ asked and one that may be assumed; `/sdd:migrate` on `alpha-tradr`.
    pauses after each change for the operator to merge it.
 3. The static coverage scan and `delta` on a specification of a few hundred
    criteria run in well under a second.
+
+## 13. Amendments made during implementation
+
+- **§7.3**: the full sha of the note's `base:` is inside the contract hash, so
+  moving the base after approval reads as an edit; a hand-run change can take
+  in the default branch's specification edits only by a rebase (a merge is an
+  open decision).
+- **§7.5**: the annotation rule for `test(backfill):` commits was tightened to
+  line-comment markers followed by criterion tokens only; a merge parent that
+  does not descend from the base is a finding; `.sdd/config.toml` may not
+  change in the range once it existed at the base.
+- **§7.6**: an additive amendment is measured against the planned delta (the
+  delta at the commit that wrote the plan's hash); a contract of left-open
+  lines only has nothing to build (a chunkless plan, no ledger).
+- **§7.7**: a run self-approves a `## Defects` entry only for a criterion the
+  run plan's `Defects` column named for that change, and the gate fails a note
+  `approved_by: run` that lists other tests to change.
