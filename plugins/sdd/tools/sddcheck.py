@@ -44,8 +44,10 @@ refuses a project that is not its repository's root, or whose `docs/.sdd-version
 is not `6` (`marker <n>: run sdd:migrate`; with no marker, `run sdd:spec to set the
 project up`, or `run sdd:migrate` when `docs/sdd/` exists), and needs a valid
 `.sdd/config.toml`. One exception: a project part-way through the migration (an
-older marker or none, and a committed backfill note `docs/sdd/changes/backfill/
-change.md` or area file under `docs/sdd/spec/`) is read, since
+older marker or none, and a tracked backfill note `docs/sdd/changes/backfill/
+change.md`, specification index `docs/sdd/spec/README.md`, or area file under
+`docs/sdd/spec/` with `area:` frontmatter; a 1.x feature named `spec` is none of
+these) is read, since
 the migration writes marker 6 only after `gate backfill` passes; a subcommand naming
 a change may then name only `backfill`, and `status` first prints
 `migrating\\t<areas done>\\t<areas left>` (the backfill plan's ticked and unticked
@@ -1894,19 +1896,46 @@ def _require_toplevel(root: Path) -> None:
 BACKFILL = "backfill"
 
 
+def _has_migration_state(root: Path) -> bool:
+    """True when the index holds something only the 2.0 layout writes.
+
+    That is the backfill's note `docs/sdd/changes/backfill/change.md`, the
+    specification's index `docs/sdd/spec/README.md` (sdd:migrate's layout step commits
+    it with the areas), or an area file `docs/sdd/spec/<area>.md` whose frontmatter
+    has `area:`. A mere file under `docs/sdd/spec/` is not enough: a 1.x feature named
+    `spec` keeps its `spec.md`, `plan.md` and `report.md` there, all with `feature:`
+    frontmatter, and must still read as plain marker 5. Only tracked files count (read
+    from the index, not the working tree), so a stray untracked or edited note does not
+    open an older project to the tool.
+    """
+    listed = _git(
+        root, "ls-files", "-z", "--", f"{CHANGES_DIR}/{BACKFILL}/change.md",
+        f"{SPEC_DIR}/README.md", f"{SPEC_DIR}/*.md",
+    )
+    if listed.returncode != 0:
+        return False
+    for rel in listed.stdout.decode("utf-8", errors="replace").split("\0"):
+        if rel in (f"{CHANGES_DIR}/{BACKFILL}/change.md", f"{SPEC_DIR}/README.md"):
+            return True
+        # An area file sits directly under the specification's directory.
+        directory, _, name = rel.rpartition("/")
+        if directory != SPEC_DIR or not NAME_RE.fullmatch(name.removesuffix(".md")):
+            continue
+        staged = _show(root, "", rel)  # `git show :<path>`: the staged (tracked) blob
+        if staged is not None and "area" in _frontmatter(staged):
+            return True
+    return False
+
+
 def migrating(root: Path) -> bool:
     """True while sdd:migrate and sdd:backfill are taking the project to marker 6.
 
     The marker is written only after `gate backfill` passes (or, with nothing to
     backfill, after `coverage` and the test command are clean), so until then the
     project has an older marker (a number below 6) or none, and committed migration
-    state: the backfill's note `docs/sdd/changes/backfill/change.md`, or an area file
-    under `docs/sdd/spec/` (which no older layout has: sdd:migrate refuses a 1.x
-    feature named `spec`). Only tracked files count, so a stray untracked note does
-    not open an older project to the tool. A newer marker is never migrating.
+    state (`_has_migration_state`). A newer marker is never migrating.
     """
-    state = _git(root, "ls-files", "--", f"{CHANGES_DIR}/{BACKFILL}/change.md", SPEC_DIR)
-    if state.returncode != 0 or not state.stdout.strip():
+    if not _has_migration_state(root):
         return False
     path = root / MARKER_PATH
     if not path.is_file():

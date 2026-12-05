@@ -1049,6 +1049,30 @@ class CommandTests(GateBase):
             (2, "sddcheck: no marker: run sdd:spec to set the project up\n"),
         )
 
+    def test_a_one_x_feature_named_spec_is_not_a_migration(self):
+        # A 1.x feature named `spec` lives at docs/sdd/spec/, the 2.0 specification's
+        # directory, with its spec, plan and report there. None of those is an area
+        # file (frontmatter `area:`) or the index README.md, so the project is still
+        # plain marker 5, not a migration under way.
+        commit(self.repo, "chore: a 1.x project with a feature named spec", {
+            "docs/sdd/spec/p.md": None,
+            "docs/sdd/changes/c/change.md": None,
+            "docs/sdd/spec/spec.md": "---\nfeature: spec\nstatus: approved\n---\n\n"
+                                     "## Acceptance criteria\n\n- **AC-spec-1** One.\n",
+            "docs/sdd/spec/plan.md": "---\nfeature: spec\nspec_sha256: x\nbase: y\n---\n",
+            "docs/sdd/spec/report.md": "---\nfeature: spec\nstatus: pass\n---\n",
+            "docs/.sdd-version": "5\n",
+        })
+        for args in all_subcommands(self.base):
+            r = run_cli("--root", self.repo, *args)
+            self.assertEqual((r.returncode, r.stderr), (2, "sddcheck: marker 5: run sdd:migrate\n"), args)
+        # The tracked index alone is 2.0 state: the layout has begun.
+        commit(self.repo, "chore(sdd): lay out the specification", {
+            "docs/sdd/spec/README.md": "# Specification\n",
+        })
+        r = run_cli("--root", self.repo, "status")
+        self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (0, "migrating\t0\t0"), r.stderr)
+
     def test_status_lists_changes_runs_and_totals(self):
         # Area q is there before the change starts: added later, it would be part of
         # c's delta and make c approval-stale.
