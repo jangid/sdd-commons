@@ -1082,41 +1082,54 @@ _HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 def _is_annotation(diff: str) -> bool:
     """Whether a zero-context diff of one path only adds comment lines naming a criterion.
 
-    Any deleted line, any header line other than an ordinary content change's (a mode
-    change, a binary file, a creation or deletion) or any added line that is not
-    wholly an annotation line (`_ANNOTATION_RE`) refuses. So does a diff that adds nothing: an
-    empty diff is no annotation. Hunk bodies are consumed by the counts in their
-    headers, so a deleted `-- x` line is never mistaken for a `--- a/file` header.
+    The parse is strict about structure, so nothing can hide in it:
+
+    - rows are split on `\n` only, as git writes them. `str.splitlines` would also
+      split on `\r`, `\x0b`, `\x0c`, `\x1c`, `\x85` and U+2028, making the rest of
+      one added git line a row of its own. Here such a character stays inside its
+      row, where `_ANNOTATION_RE` refuses it (a bare `\r` is a newline to Python, so
+      the rest of the line would run). One `\r` at the very end of an added row is
+      dropped first, so annotating a CRLF file still qualifies;
+    - the diff must open with exactly the four header rows of an ordinary content
+      change (`diff --git`, `index`, `---`, `+++`), so a mode change, a binary file,
+      a creation or a deletion refuses;
+    - every later row must be a hunk header or be counted by one, plus a
+      `\ No newline at end of file` marker straight after a counted row. A stray
+      row, header-like or not, refuses: nothing is ever skipped.
+
+    A hunk that deletes a line refuses, as does any added row that is not wholly an
+    annotation line (`_ANNOTATION_RE`), and a diff that adds nothing.
     """
-    lines = diff.splitlines()
-    added, i = 0, 0
-    while i < len(lines):
-        line = lines[i]
+    rows = diff.split("\n")
+    if rows and rows[-1] == "":
+        rows.pop()  # the newline that ends the last row
+    header = ("diff --git ", "index ", "--- ", "+++ ")
+    if len(rows) < len(header) or not all(
+        row.startswith(tag) for row, tag in zip(rows, header)
+    ):
+        return False
+    added, i = 0, len(header)
+    while i < len(rows):
+        hunk = _HUNK_RE.match(rows[i])
         i += 1
-        if line.startswith(("diff --git ", "index ", "--- ", "+++ ")):
-            continue  # the per-file header of an ordinary content change
-        hunk = _HUNK_RE.match(line)
         if not hunk:
-            return False  # mode change, binary, new/deleted file, or anything unexpected
+            return False  # a row outside any hunk
         old_count = int(hunk.group(1) if hunk.group(1) is not None else 1)
         new_count = int(hunk.group(2) if hunk.group(2) is not None else 1)
-        if old_count:
-            # A deleted (or replaced) line. Also caught below, as a row not starting
-            # `+`; refused here first so the rule reads as written.
-            return False
-        body: list[str] = []
-        while len(body) < new_count and i < len(lines):
-            if not lines[i].startswith("\\"):  # "\ No newline at end of file"
-                body.append(lines[i])
+        if old_count or not new_count:
+            return False  # a deleted (or replaced) line, or a hunk that adds nothing
+        for _ in range(new_count):
+            if i >= len(rows):
+                return False  # a truncated hunk: refuse rather than guess
+            row = rows[i]
             i += 1
-        if len(body) != new_count:
-            return False  # a truncated hunk: refuse rather than guess
-        for row in body:
+            if row.endswith("\r"):
+                row = row[:-1]  # a CRLF file's line ending, at most one
             if not row.startswith("+") or not _ANNOTATION_RE.fullmatch(row[1:]):
                 return False
             added += 1
-        while i < len(lines) and lines[i].startswith("\\"):
-            i += 1
+            if i < len(rows) and rows[i] == "\\ No newline at end of file":
+                i += 1
     return added > 0
 
 
@@ -1129,7 +1142,11 @@ def _annotation_diff(root: Path, *args: str) -> bool:
     done = _git(root, "--literal-pathspecs", *args)
     if done.returncode != 0:
         return False
-    return _is_annotation(done.stdout.decode("utf-8", errors="replace"))
+    # Latin-1 maps every byte to one code point: it cannot raise, it never merges or
+    # invents a `\n`, and a non-ASCII byte can only become a character the ASCII-only
+    # annotation pattern refuses. (UTF-8 with `replace` would rewrite the very bytes
+    # being judged.)
+    return _is_annotation(done.stdout.decode("latin-1"))
 
 
 def annotation_only(root: Path, commit: str, rel: str) -> bool:
@@ -1168,6 +1185,49 @@ def _licensed_path(
     if rel not in cache:
         cache[rel] = _ids_at(root, base, rel)
     return bool(cache[rel] & licensed)
+
+
+def _tree_entries(root: Path, commit: str | None) -> dict[str, str]:
+    """Every path in `commit`'s tree -> `<mode> <object id>` (empty for None)."""
+    if commit is None:
+        return {}
+    done = _git(root, "ls-tree", "-r", "-z", "--full-tree", commit)
+    if done.returncode != 0:
+        raise SddError(f"git ls-tree failed in {root}: {done.stderr.decode().strip()}")
+    entries: dict[str, str] = {}
+    for record in done.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+        if record:
+            meta, _, path = record.partition("\t")
+            mode, _kind, oid = meta.split()
+            entries[path] = f"{mode} {oid}"
+    return entries
+
+
+def _unclean_merge_paths(
+    root: Path, merge: str, first: str, second: str
+) -> list[tuple[str, bool]]:
+    """The paths a two-parent merge did not resolve cleanly: `(path, discards)`, sorted.
+
+    For each path in the result or either parent, with a = the first parent's entry,
+    c = the second's, base = their merge base's and r = the result's (mode and blob
+    id; absent is a value too), the path is clean only when both sides agree and the
+    result takes them (a == c == r), or one side left it as the merge base had it and
+    the result takes the other side (a == base, r == c; or c == base, r == a). Any
+    other path is listed. `discards` is true when the result is absent or equals one
+    of a, c or base: it throws a change away rather than making a new resolution.
+    `git diff-tree -c` lists only paths whose result differs from every parent, so it
+    misses a result that silently takes the older side; this sees those too.
+    """
+    found = _git(root, "merge-base", first, second)
+    base = found.stdout.decode().strip() if found.returncode == 0 else None
+    trees = [_tree_entries(root, ref) for ref in (first, second, base, merge)]
+    unclean: list[tuple[str, bool]] = []
+    for path in sorted(set(trees[0]) | set(trees[1]) | set(trees[3])):
+        a, c, b, r = (tree.get(path) for tree in trees)
+        if (a == c and r == a) or (a == b and r == c) or (c == b and r == a):
+            continue
+        unclean.append((path, r is None or r in (a, c, b)))
+    return unclean
 
 
 def _require_base(root: Path, change: Change) -> str:
@@ -1262,13 +1322,18 @@ def check_history(root: Path, cfg: Config, change: Change, base: str, head: str)
       for the change named `backfill` only, the commit is `test(backfill):` and
       `annotation_only` holds for it and the path.
 
-    Findings read `<sha7> <path> (<why>)`. A merge commit is checked on its result:
-    any test path whose merged content differs from every parent (`git diff-tree -c`)
-    is a finding, `<sha7> <path> (changed in merge)`, licensed or not; a clean merge
-    that only brings in a branch's files reports nothing (the branch's own commits are
-    checked individually). A merge with a parent that does not descend from `base` is
-    a finding, `<sha7> merges <parent7>, which does not descend from the base`: its
-    tree may carry an old test in that `diff-tree -c` cannot see. Where
+    Findings read `<sha7> <path> (<why>)`. Merge commits:
+
+    - a parent that does not descend from `base` is a finding, `<sha7> merges
+      <parent7>, which does not descend from the base`: its history is unseen;
+    - more than two parents is a finding, `<sha7> merges <n> parents (octopus merge)`;
+    - otherwise every test path the merge did not resolve cleanly
+      (`_unclean_merge_paths`, a three-way comparison of blob ids) is judged as if the
+      merge commit had modified it, by its subject, under the rules above, reported
+      `(changed in merge)`. A path that did not exist at `base` and that the merge
+      drops or reverts is always a finding, `(dropped or reverted in merge)`. A clean
+      merge reports nothing: the branch's own commits are checked individually.
+ Where
     `.sdd/config.toml` existed at `base`, every commit in the range that changes it
     is a finding (narrowed test globs would hide a test from `cfg`, read at HEAD);
     where it did not, its creation is not. The id rules (`check_ids`: the working
@@ -1305,14 +1370,34 @@ def check_history(root: Path, cfg: Config, change: Change, base: str, head: str)
                     findings.append(
                         f"{sha[:7]} merges {parent[:7]}, which does not descend from the base"
                     )
-            merged = _git(root, "diff-tree", "-c", "--no-commit-id", "--name-only", "-r", "-z", sha)
-            if merged.returncode != 0:
-                raise SddError(f"git diff-tree failed in {root}: {merged.stderr.decode().strip()}")
-            for path in merged.stdout.decode("utf-8", errors="replace").split("\0"):
-                if guard_config and path == CONFIG_PATH:
-                    findings.append(f"{sha[:7]} {config_finding}")
-                elif path and is_test_path(cfg, path):
-                    findings.append(f"{sha[:7]} {path} (changed in merge)")
+            if len(parents) > 2:
+                # Not judged path by path: three-way reasoning needs two sides.
+                findings.append(f"{sha[:7]} merges {len(parents)} parents (octopus merge)")
+                continue
+            subject = _git(root, "log", "-1", "--format=%s", sha).stdout.decode().strip()
+            is_test_commit = subject.startswith(own_prefix)
+            for path, discards in _unclean_merge_paths(root, sha, parents[0], parents[1]):
+                if path == CONFIG_PATH:
+                    if guard_config:
+                        findings.append(f"{sha[:7]} {config_finding}")
+                    continue
+                if not is_test_path(cfg, path):
+                    continue
+                existed_at_base = _exists_at(root, base_sha, path)
+                if not existed_at_base and discards:
+                    # A merge may never discard the test writer's (or anyone's) new test.
+                    findings.append(f"{sha[:7]} {path} (dropped or reverted in merge)")
+                    continue
+                # Otherwise judged as a commit that modified the path, by its subject.
+                if not is_test_commit:
+                    if existed_at_base or path in test_touched:
+                        findings.append(f"{sha[:7]} {path} (changed in merge)")
+                    continue
+                if not existed_at_base:
+                    continue  # this change's test writer resolving its own new test
+                if _licensed_path(root, base_sha, path, licensed, change, base_ids):
+                    continue
+                findings.append(f"{sha[:7]} {path} (changed in merge)")
             continue
         subject = _git(root, "log", "-1", "--format=%s", sha).stdout.decode().strip()
         # Only this change's test writer is licensed; another change's `test(` commit

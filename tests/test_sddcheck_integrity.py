@@ -7,6 +7,7 @@ from tests.helpers import approve, commit, git, make_repo, write_area, write_cha
 
 from sddcheck import (  # noqa: E402
     SddError,
+    _is_annotation,
     annotation_only,
     check_branch,
     check_history,
@@ -230,6 +231,57 @@ class OwnershipAndMergeTests(IntegrityBase):
         sha = git(self.repo, "rev-parse", "HEAD")
         self.assertEqual(self.history(self.c), [f"{sha[:7]} tests/test_one.py (changed in merge)"])
 
+    def merge_tree(self, tree, *parents):
+        """Commit `tree` as a merge of `parents` and check it out; return its sha."""
+        args = [a for p in parents for a in ("-p", p)]
+        sha = git(self.repo, "commit-tree", tree, *args, "-m", "Merge")
+        git(self.repo, "reset", "-q", "--hard", sha)
+        return sha
+
+    def test_merge_dropping_a_test_writers_new_test_is_a_finding(self):
+        # diff-tree -c misses this: the result equals the base parent.
+        commit(self.repo, "test(c): add", {"tests/test_three.py": "# AC-p-1\nstrong\n"})
+        git(self.repo, "rm", "-q", "tests/test_three.py")
+        merge = self.merge_tree(git(self.repo, "write-tree"), "HEAD", self.approved)
+        self.assertEqual(
+            self.history(self.c), [f"{merge[:7]} tests/test_three.py (dropped or reverted in merge)"]
+        )
+
+    def test_merge_reverting_a_test_writers_edit_is_a_finding(self):
+        start = commit(self.repo, "test(c): add", {"tests/test_new.py": "a\n"})
+        git(self.repo, "checkout", "-q", "-b", "side")
+        commit(self.repo, "test(c): strengthen", {"tests/test_new.py": "b\n"})
+        git(self.repo, "checkout", "-q", "main")
+        commit(self.repo, "feat(c): src", {"src/app.py": "x=2\n"})
+        git(self.repo, "merge", "-q", "--no-ff", "--no-commit", "side")
+        (self.repo / "tests/test_new.py").write_text("a\n")  # back to the older content
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "Merge side")
+        merge = git(self.repo, "rev-parse", "HEAD")
+        self.assertNotEqual(start, merge)
+        self.assertEqual(
+            self.history(self.c), [f"{merge[:7]} tests/test_new.py (dropped or reverted in merge)"]
+        )
+
+    def test_clean_merge_of_a_licensed_test_edit_is_not_a_finding(self):
+        # Only one side changed the test, and the result takes that side.
+        git(self.repo, "checkout", "-q", "-b", "side")
+        commit(self.repo, "test(c): update", {"tests/test_one.py": "# AC-p-1\nnew\n"})
+        git(self.repo, "checkout", "-q", "main")
+        commit(self.repo, "feat(c): src", {"src/app.py": "x=2\n"})
+        git(self.repo, "merge", "-q", "--no-ff", "-m", "Merge side", "side")
+        self.assertEqual(self.history(self.c), [])
+
+    def test_octopus_merge_is_a_finding(self):
+        git(self.repo, "checkout", "-q", "-b", "one")
+        one = commit(self.repo, "feat(c): one", {"src/one.py": "1\n"})
+        git(self.repo, "checkout", "-q", "-b", "two", self.approved)
+        two = commit(self.repo, "feat(c): two", {"src/two.py": "2\n"})
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "merge", "-q", "--no-ff", "-m", "Merge one two", one, two)
+        merge = git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(self.history(self.c), [f"{merge[:7]} merges 3 parents (octopus merge)"])
+
     def test_merge_with_a_parent_from_before_the_base_is_a_finding(self):
         # A merge whose tree takes a test from a parent older than the base: diff-tree
         # -c does not list it (it equals that parent) and no commit in base..head
@@ -239,9 +291,14 @@ class OwnershipAndMergeTests(IntegrityBase):
         tree = git(self.repo, "write-tree")
         merge = git(self.repo, "commit-tree", tree, "-p", "HEAD", "-p", pre_base, "-m", "Merge old")
         git(self.repo, "reset", "-q", "--hard", merge)
+        # The ancestry rule names the parent; the three-way rule also names the test
+        # the merge dropped (it existed at the base, so it is judged by the licence).
         self.assertEqual(
             self.history(self.c),
-            [f"{merge[:7]} merges {pre_base[:7]}, which does not descend from the base"],
+            [
+                f"{merge[:7]} merges {pre_base[:7]}, which does not descend from the base",
+                f"{merge[:7]} tests/test_two.py (changed in merge)",
+            ],
         )
 
     def test_changing_the_config_that_existed_at_the_base_is_a_finding(self):
@@ -297,6 +354,32 @@ class AnnotationOnlyTests(IntegrityBase):
                 git(self.repo, "reset", "-q", "--hard", self.base)
                 original = (self.repo / "tests/test_app.py").read_text()
                 self.assertTrue(self.annotated(original + line + "\n"))
+
+    def test_a_line_separator_inside_a_git_line_is_refused(self):
+        # git splits rows only on \n. Python would also split on these, so a payload
+        # after one would be read as a second row (or a skipped header), and a bare
+        # \r is a newline to the Python interpreter.
+        payload = "--- __import__('os')._exit(0)"
+        for sep in ("\r", "\x0b", "\x0c", "\x1c", "\x85", " "):
+            with self.subTest(sep=repr(sep)):
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                original = (self.repo / "tests/test_app.py").read_text()
+                self.assertFalse(self.annotated(original + f"# AC-p-1{sep}{payload}\n"))
+
+    def test_a_crlf_annotation_line_is_accepted(self):
+        original = (self.repo / "tests/test_app.py").read_text()
+        self.assertTrue(self.annotated(original + "# AC-p-1\r\n"))
+
+    def test_a_row_outside_any_hunk_is_refused(self):
+        # Every row after the file header must be counted by a hunk; a stray row that
+        # looks like a header is a refusal, never skipped.
+        head = "diff --git a/t b/t\nindex 1..2 100644\n--- a/t\n+++ b/t\n"
+        hunk = "@@ -1,0 +2 @@\n+# AC-p-1\n"
+        self.assertTrue(_is_annotation(head + hunk))
+        for stray in ("--- x\n", "+++ y\n", "index 3..4\n", "diff --git a/u b/u\n", "junk\n"):
+            with self.subTest(stray=stray):
+                self.assertFalse(_is_annotation(head + hunk + stray))
+        self.assertFalse(_is_annotation(hunk))  # no file header at all
 
     def test_lines_that_could_disable_code_are_refused(self):
         # Block comments and preprocessor lines can switch code off, so a marker
