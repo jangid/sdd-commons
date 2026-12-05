@@ -63,6 +63,10 @@ NAME_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 TOKEN_RE = re.compile(r"(?<![\w-])AC-([a-z0-9]+(?:-[a-z0-9]+)*)-(\d+)(?![\w-])")
 
 
+# The project's configuration, relative to the root.
+CONFIG_PATH = ".sdd/config.toml"
+
+
 class SddError(Exception):
     """A usage or configuration problem (CLI exit code 2)."""
 
@@ -86,7 +90,7 @@ class Config:
 
 def load_config(root: Path) -> Config:
     """Read `.sdd/config.toml`; `test_command` and `test_globs` are required."""
-    path = root / ".sdd" / "config.toml"
+    path = root / CONFIG_PATH
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -1062,9 +1066,15 @@ def _ids_at(root: Path, commit: str, rel: str) -> set[str]:
     return {f"AC-{m.group(1)}-{m.group(2)}" for m in TOKEN_RE.finditer(text)}
 
 
-# What an annotation line may start with, after leading whitespace: the comment
-# markers of the common test languages (§7.5).
-_COMMENT_MARKERS = ("#", "//", "--", ";", "%", "/*", "*")
+# The whole of an annotation line (§7.5): optional whitespace, one line-comment marker
+# (`#`, `//`, `--`, `;`, `%`), then one or more criterion tokens separated by spaces or
+# commas, then optional whitespace. Nothing else may be on the line, so a block
+# comment (`/*`, `--[[`) or a preprocessor line (`#if 0 // AC-x-1`) never qualifies:
+# either could switch code off. Known remaining gap: such a line added inside a
+# multi-line string literal changes that string.
+_ANNOTATION_RE = re.compile(
+    rf"[ \t]*(?:#|//|--|;|%)[ \t]*{TOKEN_RE.pattern}(?:[ \t,]+{TOKEN_RE.pattern})*[ \t]*"
+)
 # A unified-diff hunk header: old start[,count] and new start[,count].
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 
@@ -1073,8 +1083,8 @@ def _is_annotation(diff: str) -> bool:
     """Whether a zero-context diff of one path only adds comment lines naming a criterion.
 
     Any deleted line, any header line other than an ordinary content change's (a mode
-    change, a binary file, a creation or deletion) or any added line that is not a
-    comment holding a criterion token refuses. So does a diff that adds nothing: an
+    change, a binary file, a creation or deletion) or any added line that is not
+    wholly an annotation line (`_ANNOTATION_RE`) refuses. So does a diff that adds nothing: an
     empty diff is no annotation. Hunk bodies are consumed by the counts in their
     headers, so a deleted `-- x` line is never mistaken for a `--- a/file` header.
     """
@@ -1102,10 +1112,7 @@ def _is_annotation(diff: str) -> bool:
         if len(body) != new_count:
             return False  # a truncated hunk: refuse rather than guess
         for row in body:
-            text = row[1:].lstrip()
-            if not row.startswith("+") or not text.startswith(_COMMENT_MARKERS):
-                return False
-            if not TOKEN_RE.search(text):
+            if not row.startswith("+") or not _ANNOTATION_RE.fullmatch(row[1:]):
                 return False
             added += 1
         while i < len(lines) and lines[i].startswith("\\"):
@@ -1128,9 +1135,9 @@ def _annotation_diff(root: Path, *args: str) -> bool:
 def annotation_only(root: Path, commit: str, rel: str) -> bool:
     """True when `commit`'s diff to `rel` only adds comment lines naming a criterion.
 
-    The commit's diff deletes no line of `rel`, and every line it adds, after leading
-    whitespace, starts with one of `#`, `//`, `--`, `;`, `%`, `/*`, `*` and contains a
-    criterion token. A deletion, a rename (seen here as a deletion: renames are not
+    The commit's diff deletes no line of `rel`, and every line it adds holds nothing
+    but a line-comment marker (`#`, `//`, `--`, `;` or `%`) followed by criterion
+    tokens separated by spaces or commas (`_ANNOTATION_RE`). A deletion, a rename (seen here as a deletion: renames are not
     followed), a mode change, a merge commit (whose plain diff is empty) or a commit
     that does not touch `rel` is not an annotation. External diff drivers and textconv
     are off, so the diff is git's own. This is the backfill licence (§8.3).
@@ -1141,14 +1148,26 @@ def annotation_only(root: Path, commit: str, rel: str) -> bool:
     )
 
 
-def _licensed_path(root: Path, base: str, rel: str, licensed: set[str], change: Change) -> bool:
+def _licensed_path(
+    root: Path,
+    base: str,
+    rel: str,
+    licensed: set[str],
+    change: Change,
+    cache: dict[str, set[str]],
+) -> bool:
     """Whether test path `rel`, which existed at `base`, is one the change may alter.
 
     At the base it named an id in `licensed` (read at the base, so adding a token
     first licenses nothing), or it is listed under the note's `## Other tests that
     change`. The backfill annotation licence is the caller's, since it is per commit.
+    `cache` holds each path's ids at `base`, so a file many commits touch is read once.
     """
-    return rel in change.other_tests or bool(_ids_at(root, base, rel) & licensed)
+    if rel in change.other_tests:
+        return True
+    if rel not in cache:
+        cache[rel] = _ids_at(root, base, rel)
+    return bool(cache[rel] & licensed)
 
 
 def _require_base(root: Path, change: Change) -> str:
@@ -1197,6 +1216,7 @@ def check_branch(
         else set()
     )
     who = "implementer" if role == "implementer" else "test writer"
+    base_ids: dict[str, set[str]] = {}  # `_licensed_path`'s cache
     found: set[str] = set()
     for status, paths in _name_status(root, start_sha, head_sha):
         old, new = paths[0], paths[-1]  # equal unless renamed or copied
@@ -1215,7 +1235,7 @@ def check_branch(
         found.update(p for p in paths if not is_test_path(cfg, p) and not is_sdd_state(p))
         if status == "A" or not is_test_path(cfg, old) or not _exists_at(root, base_sha, old):
             continue  # not a test that existed at the base: the test writer's own to change
-        if _licensed_path(root, base_sha, old, licensed, change):
+        if _licensed_path(root, base_sha, old, licensed, change, base_ids):
             continue
         # Backfill annotates existing tests; here judged on the branch's whole diff.
         if change.name == "backfill" and status == "M" and _annotation_diff(
@@ -1246,9 +1266,14 @@ def check_history(root: Path, cfg: Config, change: Change, base: str, head: str)
     any test path whose merged content differs from every parent (`git diff-tree -c`)
     is a finding, `<sha7> <path> (changed in merge)`, licensed or not; a clean merge
     that only brings in a branch's files reports nothing (the branch's own commits are
-    checked individually). The id rules (`check_ids`: the working tree, which the gate
-    requires to be HEAD, against `base`) follow. `head` must descend from `base`;
-    otherwise the single finding says so.
+    checked individually). A merge with a parent that does not descend from `base` is
+    a finding, `<sha7> merges <parent7>, which does not descend from the base`: its
+    tree may carry an old test in that `diff-tree -c` cannot see. Where
+    `.sdd/config.toml` existed at `base`, every commit in the range that changes it
+    is a finding (narrowed test globs would hide a test from `cfg`, read at HEAD);
+    where it did not, its creation is not. The id rules (`check_ids`: the working
+    tree, which the gate requires to be HEAD, against `base`) follow. `head` must
+    descend from `base`; otherwise the single finding says so.
     """
     base_sha, head_sha = _require_commit(root, base), _require_commit(root, head)
     if _git(root, "merge-base", "--is-ancestor", base_sha, head_sha).returncode != 0:
@@ -1258,6 +1283,12 @@ def check_history(root: Path, cfg: Config, change: Change, base: str, head: str)
         raise SddError(f"git rev-list failed in {root}: {revs.stderr.decode().strip()}")
     licensed = licensed_ids(compute_delta(root, base_sha, head_sha), change)
     own_prefix = f"test({change.name}):"
+    # Where the config existed at the base, it may not change in the range: narrowing
+    # `test_globs` would take an existing test out of this check's sight, since `cfg`
+    # is read from HEAD. A project's first change may create it.
+    guard_config = _exists_at(root, base_sha, CONFIG_PATH)
+    config_finding = f"{CONFIG_PATH} (changed after the base, where it existed)"
+    base_ids: dict[str, set[str]] = {}  # `_licensed_path`'s cache
     findings: list[str] = []
     # Paths any test( commit touched, for the implementer-owned rule below. Over the
     # whole range, not "so far": a test the test writer has extended is never again
@@ -1266,11 +1297,21 @@ def check_history(root: Path, cfg: Config, change: Change, base: str, head: str)
     for line in revs.stdout.decode().splitlines():
         sha, *parents = line.split()
         if len(parents) > 1:
+            # A parent that does not descend from the base brings history no commit in
+            # base..head shows: its tree may carry an old version of a test, which
+            # `diff-tree -c` does not list because it equals that parent.
+            for parent in parents:
+                if _git(root, "merge-base", "--is-ancestor", base_sha, parent).returncode != 0:
+                    findings.append(
+                        f"{sha[:7]} merges {parent[:7]}, which does not descend from the base"
+                    )
             merged = _git(root, "diff-tree", "-c", "--no-commit-id", "--name-only", "-r", "-z", sha)
             if merged.returncode != 0:
                 raise SddError(f"git diff-tree failed in {root}: {merged.stderr.decode().strip()}")
             for path in merged.stdout.decode("utf-8", errors="replace").split("\0"):
-                if path and is_test_path(cfg, path):
+                if guard_config and path == CONFIG_PATH:
+                    findings.append(f"{sha[:7]} {config_finding}")
+                elif path and is_test_path(cfg, path):
                     findings.append(f"{sha[:7]} {path} (changed in merge)")
             continue
         subject = _git(root, "log", "-1", "--format=%s", sha).stdout.decode().strip()
@@ -1280,6 +1321,8 @@ def check_history(root: Path, cfg: Config, change: Change, base: str, head: str)
         # A non-merge commit in base..head always has a parent: `sha^`.
         for status, paths in _name_status(root, f"{sha}^", sha):
             old = paths[0]
+            if guard_config and CONFIG_PATH in paths:
+                findings.append(f"{sha[:7]} {config_finding}")
             if status == "A" or not is_test_path(cfg, old):
                 continue
             existed_at_base = _exists_at(root, base_sha, old)
@@ -1291,7 +1334,7 @@ def check_history(root: Path, cfg: Config, change: Change, base: str, head: str)
                 continue
             if not existed_at_base:
                 continue  # the test writer's own earlier test, not an existing one
-            if _licensed_path(root, base_sha, old, licensed, change):
+            if _licensed_path(root, base_sha, old, licensed, change, base_ids):
                 continue
             # For the change named backfill, `is_test_commit` already means the subject
             # starts `test(backfill):`, which the annotation licence requires.

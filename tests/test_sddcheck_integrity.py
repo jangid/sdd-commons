@@ -230,6 +230,44 @@ class OwnershipAndMergeTests(IntegrityBase):
         sha = git(self.repo, "rev-parse", "HEAD")
         self.assertEqual(self.history(self.c), [f"{sha[:7]} tests/test_one.py (changed in merge)"])
 
+    def test_merge_with_a_parent_from_before_the_base_is_a_finding(self):
+        # A merge whose tree takes a test from a parent older than the base: diff-tree
+        # -c does not list it (it equals that parent) and no commit in base..head
+        # changed it, so only the parent's ancestry shows it.
+        pre_base = git(self.repo, "rev-parse", f"{self.base}^")
+        git(self.repo, "rm", "-q", "tests/test_two.py")  # absent before the base
+        tree = git(self.repo, "write-tree")
+        merge = git(self.repo, "commit-tree", tree, "-p", "HEAD", "-p", pre_base, "-m", "Merge old")
+        git(self.repo, "reset", "-q", "--hard", merge)
+        self.assertEqual(
+            self.history(self.c),
+            [f"{merge[:7]} merges {pre_base[:7]}, which does not descend from the base"],
+        )
+
+    def test_changing_the_config_that_existed_at_the_base_is_a_finding(self):
+        # Narrowing the test globs would take test_two.py out of the check's sight.
+        narrowed = 'test_command = "true"\nsource_globs = ["src/**"]\ntest_globs = ["tests/test_one.py"]\n'
+        cfg_sha = commit(self.repo, "chore: narrow", {".sdd/config.toml": narrowed})
+        commit(self.repo, "fix(c): weaken", {"tests/test_two.py": "# AC-p-2\npass\n"})
+        found = check_history(self.repo, load_config(self.repo), self.c, self.base, "HEAD")
+        self.assertEqual(
+            found, [f"{cfg_sha[:7]} .sdd/config.toml (changed after the base, where it existed)"]
+        )
+
+    def test_creating_the_config_after_the_base_is_not_a_finding(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        repo = make_repo(Path(t.name) / "fresh", config=None)
+        write_area(repo, "p", CRITERIA)
+        base = commit(repo, "docs: specify p", BASE_TESTS)
+        write_area(repo, "p", {**CRITERIA, 3: "Three holds."})
+        write_change(repo, "c", base=base)
+        approve(repo, "c")
+        config = 'test_command = "true"\nsource_globs = ["src/**"]\ntest_globs = ["tests/**"]\n'
+        commit(repo, "chore: configure sdd", {".sdd/config.toml": config})
+        change = load_change(repo, "c")
+        self.assertEqual(check_history(repo, load_config(repo), change, base, "HEAD"), [])
+
     def test_head_must_descend_from_base(self):
         git(self.repo, "branch", "old", self.base)
         later = commit(self.repo, "feat(c): a", {"src/app.py": "x=2\n"})
@@ -246,12 +284,34 @@ class AnnotationOnlyTests(IntegrityBase):
         sha = commit(self.repo, "test(backfill): annotate", {"tests/test_app.py": text})
         return annotation_only(self.repo, sha, "tests/test_app.py")
 
-    def test_every_comment_marker_with_a_token_is_accepted(self):
-        for marker in ("#", "//", "--", ";", "%", "/*", "*"):
+    def test_every_line_comment_marker_with_a_token_is_accepted(self):
+        for marker in ("#", "//", "--", ";", "%"):
             with self.subTest(marker=marker):
                 git(self.repo, "reset", "-q", "--hard", self.base)
                 original = (self.repo / "tests/test_app.py").read_text()
                 self.assertTrue(self.annotated(f"\t{marker} AC-p-2\n" + original))
+
+    def test_tokens_may_be_listed_with_spaces_or_commas(self):
+        for line in ("    # AC-p-1", "// AC-p-1, AC-p-2", "-- AC-p-1 AC-q-3  "):
+            with self.subTest(line=line):
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                original = (self.repo / "tests/test_app.py").read_text()
+                self.assertTrue(self.annotated(original + line + "\n"))
+
+    def test_lines_that_could_disable_code_are_refused(self):
+        # Block comments and preprocessor lines can switch code off, so a marker
+        # followed by anything but criterion tokens never qualifies.
+        for added in (
+            "/* AC-p-1\n",  # opens a block comment ...
+            "/* AC-p-1\n* AC-p-1 */\n",  # ... and closes it a line later
+            "--[[ AC-p-1\n",  # a Lua block comment
+            "#if 0 // AC-p-1\n",  # the C preprocessor
+            "# AC-p-1 see below\n",  # any other text on the line
+        ):
+            with self.subTest(added=added):
+                git(self.repo, "reset", "-q", "--hard", self.base)
+                original = (self.repo / "tests/test_app.py").read_text()
+                self.assertFalse(self.annotated(added + original))
 
     def test_a_comment_without_a_token_or_any_other_line_is_refused(self):
         original = (self.repo / "tests/test_app.py").read_text()
