@@ -7,10 +7,9 @@ description: Takes one change (a new feature, an alteration, a removal or a bug)
 
 The system specification under `docs/sdd/spec/` describes the system as it
 stands, one file per area. A change is an edit to it on its own branch plus a
-note saying why; the build's contract is the difference the edit makes
-(`sddcheck.py delta`). `sdd:build` runs unattended from it: nobody can ask what
-was meant. Run this as a conversation (ask, read the code, search the web) and
-record what the build will need (real API behaviour, a decision and why) in the note.
+note saying why; the difference the edit makes (`sddcheck.py delta`) is the
+contract `sdd:build` runs from, unattended. Hold a conversation (ask, read the
+code, search the web); record what the build will need in the note.
 
 ## Before the first word
 
@@ -104,17 +103,18 @@ wrong (add or modify criteria).
 ## Approval
 
 When the edit is complete, run `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py"
-delta <change>`, show the operator what it prints with the defects and other
-tests, and ask plainly whether they approve. Anything short of a clear yes stays
-draft. On yes, with `base:` already written (the hash covers `base:`, so it must
-not move afterwards), set `status: approved` and `approved_by: operator`, run
+delta <change>`, show the operator its output with the defects and other tests,
+and ask plainly whether they approve; anything short of a clear yes stays draft.
+On yes, with `base:` already written (the hash covers `base:`, so it must not
+move afterwards), set `status: approved` and `approved_by: operator`, run
 `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash <change>`,
-write its output as `contract_sha256: <hex>`, and commit the area files, the
-index and the note, by name, as `docs(<change>): approve`: the first human gate.
-The next step is `sdd:build`; no build agent edits the specification or note.
+write its output as `contract_sha256: <hex>`, and commit the area files, index
+and note by name as `docs(<change>): approve`: the first human gate, before
+`sdd:build`. No build agent edits the specification or note.
 
 **Amending an approved change** (the operator's wish, a build's `spec` question
 or an `## Unspecified behaviour` entry, settled by a new criterion or a
-`## Left open on purpose` line): edit as above; the recorded hash no longer
-matches, so the change reads `approval-stale` until approved again the same
-way; the build then extends the plan if the amendment only adds, else re-plans.
+`## Left open on purpose` line): first set the note's `status: draft`, then edit
+as above; passed or not, it reads `draft` (`blocked` while a blocked report
+stands) until approved again the same way, which writes the new hash; the build
+then extends the plan if the amendment only adds, else re-plans.

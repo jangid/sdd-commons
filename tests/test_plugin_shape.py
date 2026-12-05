@@ -323,6 +323,16 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("focused_test_command", skill_text("migrate"))
         self.assertIn('focusedTestCommand: "<focused_test_command', skill_text("build"))
 
+    def test_spec_skill_amends_from_draft(self):
+        # A passed change's pass is judged at its report's head while the note on disk
+        # keeps its approval; an amendment sets the note back to draft first, so a
+        # change being amended reads `draft`, passed or not, never a leftover `pass`.
+        text = skill_text("spec")
+        amend = " ".join(paragraph_with(text, "**Amending an approved change**").split())
+        self.assertIn("first set the note's `status: draft`", amend)
+        self.assertIn("passed or not, it reads `draft`", amend)
+        self.assertNotIn("reads `approval-stale`", amend)
+
     def test_spec_skill_splits_a_larger_input_into_a_run_plan(self):
         # An input holding several changes is split into a run plan the operator
         # confirms; one change is specced per conversation, sdd:run drives the rest.
@@ -420,6 +430,13 @@ class SkillShapeTest(unittest.TestCase):
         # A change the run may not approve is the operator's, through sdd:spec.
         self.assertIn("sdd:spec <change>", pause)
         self.assertIn("approved_by: operator", pause)
+        self.assertIn("stop before the step", pause)
+        # One rule for every operator answer: the run records one it may record and
+        # resumes; any other goes through sdd:spec, whose newer approval commit then
+        # sends a `blocked` change to the build (no loop back to the same pause).
+        self.assertIn("records it as `sdd:spec` would", pause)
+        self.assertIn("record the answer and approve", pause)
+        self.assertIn("the newer approval commit sends a `blocked` change to the build", pause)
         self.assertIn("sdd:run <run>", flat)
         self.assertIn('sddcheck.py" status', flat)
         self.assertIn("from disk", flat)
