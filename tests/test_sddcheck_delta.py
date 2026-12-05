@@ -50,6 +50,9 @@ class DeltaTests(unittest.TestCase):
         text = self.area.read_text().replace(
             "- **AC-p-1** a", "-   **AC-p-1**\n      a"
         ).replace("- **AC-p-2** b", "- **AC-p-2**   b  ")
+        # Both replacements took effect, or the test would compare a file with itself.
+        self.assertNotIn("- **AC-p-1** a", text)
+        self.assertNotIn("- **AC-p-2** b\n", text)
         commit(self.repo, "docs: reflow p", {"docs/sdd/spec/p.md": text})
         d = compute_delta(self.repo, self.base)
         self.assertEqual((d.added, d.modified, d.removed), ([], [], []))
@@ -78,7 +81,9 @@ class DeltaTests(unittest.TestCase):
     def test_hash_changes_with_the_note_body_not_its_frontmatter(self):
         note = self.repo / "docs/sdd/changes/c/change.md"
         before = contract_hash(self.repo, "c")
-        note.write_text(note.read_text().replace("approved_by: \n", "approved_by: run\n"))
+        text = note.read_text()
+        self.assertIn("approved_by: \n", text)  # so the edit below really edits
+        note.write_text(text.replace("approved_by: \n", "approved_by: run\n"))
         self.assertEqual(contract_hash(self.repo, "c"), before)
         note.write_text(note.read_text() + "\n## Notes\n\nOne more line for the build.\n")
         self.assertNotEqual(contract_hash(self.repo, "c"), before)
