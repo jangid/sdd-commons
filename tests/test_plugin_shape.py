@@ -41,6 +41,8 @@ class PluginShapeTest(unittest.TestCase):
         agents = {f"./agents/{f.name}" for f in (PLUGIN / "agents").glob("*.md")}
         self.assertEqual(set(entry["skills"]), skills)
         self.assertEqual(set(entry["agents"]), agents)
+        # Five skills: spec, build, run, status, migrate (design §7.4).
+        self.assertEqual(len(entry["skills"]), 5)
 
     def test_no_skill_has_references_dir_or_exceeds_120_lines(self):
         for d in sorted(p for p in (PLUGIN / "skills").glob("*") if p.is_dir()):
@@ -60,10 +62,12 @@ class PluginShapeTest(unittest.TestCase):
 
 
 class SkillShapeTest(unittest.TestCase):
-    """The four operator skills: their frontmatter, and every name they drive is real."""
+    """The five operator skills: their frontmatter, and every name they drive is real."""
 
-    def test_the_four_skills_exist(self):
-        self.assertEqual({d.name for d in skill_dirs()}, {"spec", "build", "status", "migrate"})
+    def test_the_five_skills_exist(self):
+        self.assertEqual(
+            {d.name for d in skill_dirs()}, {"spec", "build", "run", "status", "migrate"}
+        )
 
     def test_skill_frontmatter_is_name_and_description_only(self):
         for d in skill_dirs():
@@ -347,6 +351,69 @@ class SkillShapeTest(unittest.TestCase):
         # A broken plan.md is re-planned by sdd:build, not fixed through sdd:spec.
         self.assertIn("a broken `plan.md` is re-planned by `sdd:build`", flat)
         self.assertNotIn("features.md", text)
+
+    def test_run_skill_executes_an_approved_run_plan(self):
+        # Design §7.7 step 1: the plan approved once is the run's first human gate.
+        flat = " ".join(skill_text("run").split())
+        self.assertIn("docs/sdd/runs/<run>/plan.md", flat)
+        self.assertIn("status: approved", flat)
+        # Stacking: each change branches from the tip of the one before it.
+        self.assertIn("tip of the last change that passed", flat)
+
+    def test_run_skill_states_the_ask_rule(self):
+        # Design §7.7: the four conditions under which the run must pause and ask.
+        flat = " ".join(skill_text("run").split())
+        for condition in ("two reasonable readings", "the plan did not name",
+                          "security, loss of data or money", "nothing written settles it"):
+            self.assertIn(condition, flat)
+
+    def test_run_skill_self_approves_only_within_the_plan(self):
+        # Design §7.7 step 2.4 and §7.5 check 3: a run never approves a change that
+        # uses `## Other tests that change`, nor one adding an unplanned left-open line.
+        text = skill_text("run")
+        approval = " ".join(paragraph_with(text, "approved_by: run").split())
+        self.assertIn("`## Other tests that change` is `None.`", approval)
+        self.assertIn("no `## Left open on purpose` line the plan did not name", approval)
+        self.assertIn("only criteria the plan named", approval)
+        self.assertIn("no question under the ask rule is open", approval)
+        self.assertIn("without changing what the plan intended", approval)
+        # The hash covers `base:`: it is written before `contract_sha256`, as sdd:spec does.
+        self.assertIn('sddcheck.py" contract-hash <change>', text)
+        self.assertLess(approval.index("base:"), approval.index("contract_sha256"))
+
+    def test_run_skill_cold_checks_once_with_the_reviewer(self):
+        # Design §7.7 step 2.3: the reviewer reads the delta and note, one pass.
+        flat = " ".join(skill_text("run").split())
+        self.assertIn("sdd:reviewer", flat)
+        self.assertIn('sddcheck.py" delta <change>', flat)
+        self.assertIn("one pass", flat)
+        self.assertIn("not re-reviewed", flat)
+
+    def test_run_skill_builds_as_sdd_build_and_handles_a_block(self):
+        # Design §7.7 steps 2.5 and 2.6.
+        flat = " ".join(skill_text("run").split())
+        self.assertIn("sdd:build", flat)
+        for kind in ("`spec`", "`attempts`", "`agent-died`", "`integrity`", "`unspecified`"):
+            self.assertIn(kind, flat)
+        self.assertIn("retried once", flat)
+
+    def test_run_skill_pauses_the_whole_run_and_resumes_from_disk(self):
+        # A pause stops the whole run at that change (the operator's decision,
+        # 2026-12-05); all state is files and git, so `sdd:run <run>` resumes.
+        flat = " ".join(skill_text("run").split())
+        self.assertIn("A pause stops the whole run at that change", flat)
+        self.assertIn("sdd:run <run>", flat)
+        self.assertIn('sddcheck.py" status', flat)
+        self.assertIn("from disk", flat)
+
+    def test_run_skill_never_pushes_or_edits_the_config(self):
+        text = skill_text("run")
+        flat = " ".join(text.split())
+        self.assertIn("never pushes", flat)
+        self.assertIn("never opens a pull request", flat)
+        self.assertIn(".sdd/config.toml", flat)
+        # Push commands are shown to the operator at the end, never run.
+        self.assertIn("never run", paragraph_with(text, "git push"))
 
     def test_test_writer_changes_tests_of_modified_or_removed_criteria(self):
         # That is check 3's licence (design §7.6).

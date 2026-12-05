@@ -1,6 +1,6 @@
 ---
 name: build
-description: Builds an approved sdd change unattended from its contract (the edit it makes to the system specification, plus its note's defects) — launches the sdd:build workflow (plan, independent implementer and test writer per chunk, sabotage check, cold review), then writes docs/sdd/changes/<change>/report.md and runs the gate; it never pushes and never opens a pull request. Use when a change is approved, or to resume or re-run a build that blocked or failed. Do not use while the change is draft or its approval is stale (use sdd:spec), to see where changes stand (use sdd:status), or to fix code or tests by hand.
+description: Builds an approved sdd change unattended from its contract (the edit it makes to the system specification, plus its note's defects) — launches the sdd:build workflow (plan, independent implementer and test writer per chunk, sabotage check, cold review), then writes docs/sdd/changes/<change>/report.md and runs the gate; it never pushes and never opens a pull request. Use when a change is approved, or to resume or re-run a build that blocked or failed. Do not use while the change is draft or its approval is stale (use sdd:spec), to drive several changes after one approval (use sdd:run), to see where changes stand (use sdd:status), or to fix code or tests by hand.
 ---
 
 # Building an approved change

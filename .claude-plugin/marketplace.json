@@ -12,6 +12,7 @@
       "skills": [
         "./skills/build",
         "./skills/migrate",
+        "./skills/run",
         "./skills/spec",
         "./skills/status"
       ],
