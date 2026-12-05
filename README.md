@@ -183,7 +183,10 @@ covers. You approve the plan once: that is the first human gate for the whole
 run. Then, one change after another, each on a branch stacked on the one
 before, it drafts the change as `/sdd:spec` would, has the reviewer cold-check
 the edit once, approves it itself (`approved_by: run`) only when the edit stays
-within what the plan named, and builds and gates it as `/sdd:build` does.
+within what the plan named (its defects included: the plan's `Defects` column
+names, per change, the criteria it may fix as defects; a change listing other
+tests to change is always yours to approve, and the gate holds a run to that),
+and builds and gates it as `/sdd:build` does.
 
 It answers a question itself only when the document, the specification or the
 existing code settles it, and records every such answer under the change's

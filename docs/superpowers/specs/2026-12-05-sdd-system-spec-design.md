@@ -338,7 +338,11 @@ The 1.x flow stands. Differences:
       areas the plan named; it adds no `## Left open on purpose` line the
       plan did not name; no question under the ask rule is open; the cold
       check's findings are resolved without changing what the plan intended;
-      `## Other tests that change` is `None.`. Otherwise pause.
+      `## Other tests that change` is `None.`. Otherwise pause. (Amended in
+      implementation: every `## Defects` entry must also name a criterion the
+      run plan's `Defects` column named for that change, since a defect
+      licenses changing tests; and the gate fails a note `approved_by: run`
+      whose `## Other tests that change` is not `None.`.)
    5. Build and gate, as `sdd:build`.
    6. On `blocked`: a `spec` question is put to the ask rule (answer, amend,
       approve again, resume, or pause); `attempts` and `agent-died` are

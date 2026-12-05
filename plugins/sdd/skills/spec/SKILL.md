@@ -50,17 +50,18 @@ any change is written. Propose the changes in build order (a name, one line of
 scope, the parts of the source each covers, what it depends on) and ask the
 operator to confirm or change the list. Write `docs/sdd/runs/<run>/plan.md`:
 frontmatter `run: <run>`, `status: draft`, `base: <sha>`; the source's path
-(offer to copy one from outside the repository in); a table
-`| Change | Scope | Source | Depends on |`; under a heading per change the
-criteria it intends to add, modify or remove, one plain line each (ids for
-existing criteria, areas for new ones); the assumptions; and what in the source
-no change covers. It holds no status per change: that is read from disk. On a
-clear yes set `status: approved` and commit it on the run's branch as
-`docs(<run>): plan run`; in a new project set-up is the first commit on the
-run's branch and the plan follows it. The run plan's `base:` is the commit the
-plan is committed on top of, and the run's first change branches from the
-plan's commit. Then spec one change in this conversation, the first in the
-table; `sdd:run <run>` is the unattended route for the rest.
+(offer to copy one from outside the repository in); a table `| Change | Scope |
+Source | Depends on | Defects |`, the last cell the ids the change may fix as
+`## Defects` entries, or `none`; under a heading per change the criteria it
+intends to add, modify or remove, one plain line each (ids for existing
+criteria, areas for new ones); the assumptions; and what in the source no change
+covers. It holds no status per change: that is read from disk. On a clear yes
+set `status: approved` and commit it on the run's branch as `docs(<run>): plan
+run`; in a new project set-up is the first commit on the run's branch and the
+plan follows it. The run plan's `base:` is the commit the plan is committed on
+top of, and the run's first change branches from the plan's commit: create the
+branch named after that change there, then spec one change in this
+conversation, that first one; `sdd:run <run>` is the unattended route for the rest.
 
 ## The change note
 

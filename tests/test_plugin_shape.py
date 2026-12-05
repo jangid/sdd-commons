@@ -490,7 +490,16 @@ class SkillShapeTest(unittest.TestCase):
         # confirms; one change is specced per conversation, sdd:run drives the rest.
         text = " ".join(skill_text("spec").split())  # line breaks read as spaces
         self.assertIn("docs/sdd/runs/<run>/plan.md", text)
-        self.assertIn("| Change | Scope | Source | Depends on |", text)
+        self.assertIn("| Change | Scope | Source | Depends on | Defects |", text)
+        self.assertIn("the last cell the ids the change may fix as `## Defects` entries, "
+                      "or `none`", text)
+        # The first change's branch: named after it, made at the plan's commit, and
+        # sdd:run switches to it rather than making another.
+        self.assertIn("create the branch named after that change there, then spec one "
+                      "change in this conversation", text)
+        run = " ".join(skill_text("run").split())
+        self.assertIn("(for the first, the plan's commit on `<run>`; `sdd:spec` may have "
+                      "made it)", run)
         self.assertIn("ask the operator to confirm", text)
         self.assertIn("spec one change in this conversation", text)
         self.assertIn("sdd:run <run>", text)
@@ -522,6 +531,10 @@ class SkillShapeTest(unittest.TestCase):
         plan = " ".join(paragraph_with(text, "The run needs an approved").split())
         self.assertIn("docs/sdd/runs/<run>/plan.md", plan)
         self.assertIn("status: approved", plan)
+        # A draft plan is not under way: shown for approval, never executed.
+        self.assertIn("a plan still `status: draft` (`status` says `awaiting approval`) "
+                      "is shown to them for approval, never executed", plan)
+        self.assertIn("`awaiting approval` to step 1", flat)
         # Stacking: each change branches from the tip of the one before it.
         self.assertIn("tip of the last change that passed", flat)
 
@@ -543,6 +556,10 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("only criteria the plan named", approval)
         self.assertIn("no question under the ask rule is open", approval)
         self.assertIn("without changing what the plan intended", approval)
+        # A defect licenses changing the tests that name its criterion: the run may
+        # approve one only where the plan's Defects cell named it for this change.
+        self.assertIn("every `## Defects` entry names a criterion the plan named as a "
+                      "defect for this change", approval)
         # The hash covers `base:`: it is written before `contract_sha256`, as sdd:spec does.
         self.assertIn('sddcheck.py" contract-hash <change>', text)
         self.assertLess(approval.index("base:"), approval.index("contract_sha256"))
