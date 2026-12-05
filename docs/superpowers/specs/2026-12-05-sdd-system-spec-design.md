@@ -254,9 +254,10 @@ changes:
    approval (the hash), and neither role may edit them. The id rules of §7.2
    are checked here. One more licence exists, for the change named `backfill`
    only (§8.3): a `test(backfill):` commit may change an existing test file
-   if the change deletes no line and every line it adds contains a criterion
-   token. The checker enforces that shape, so annotating a test cannot alter
-   what it tests.
+   if the change deletes no line and every line it adds is a comment-only
+   line containing a criterion token (after leading whitespace it starts with
+   `#`, `//`, `--`, `;`, `%`, `/*` or `*`). The checker enforces that shape,
+   so annotating a test cannot alter what it tests.
 4. **Sabotage.** Unchanged, plus: no entry left `unspecified` (§7.6).
 
 The approved-state checks become: `status: approved`, `contract_sha256`
@@ -389,7 +390,7 @@ delta is every derived criterion and whose plan has one chunk per area.
 area:
 
 1. A test writer adds the criterion's token to existing tests that already
-   pin it (a comment or name, nothing else) and writes tests for criteria
+   pin it (a comment line, nothing else: §7.5) and writes tests for criteria
    nothing pins. Commits are `test(backfill):`.
 2. The tests run. A new test that fails is a dispute: the code is wrong or
    the criterion is. Disputes are returned, not guessed.
