@@ -193,8 +193,11 @@ code fix, and changes no criterion. A change with an empty delta and no
 defects is refused; one that only adds a `## Left open on purpose` line is a
 valid change.
 
-`contract_sha256` is the SHA-256 of the canonical delta JSON followed by the
-change note with its frontmatter removed. Approval writes it. Any later edit
+`contract_sha256` is the SHA-256 of the canonical delta JSON, then the full
+sha of the note's `base:`, then the change note with its frontmatter removed.
+The base is in the hash because every check measures from it: moving it
+forward would otherwise narrow what the gate inspects without disturbing the
+approval. Approval writes it. Any later edit
 to a criterion or to the note makes the recorded hash wrong: `sdd:build` and
 the gate then refuse until the change is approved again, and a `plan.md`
 carrying the old hash is stale. This replaces 1.x's convention that the skill
@@ -299,7 +302,9 @@ The 1.x flow stands. Differences:
   the chunk's `Paths:` line names, restricted to the behaviour the chunk's
   criteria describe, and the ledger gets its entries as usual.
 - **Additive amendment.** When an approved change is amended and the new
-  delta differs from the planned one only by added criteria or added
+  delta differs from the planned one (the delta at the newest commit that
+  wrote the plan's `contract_sha256`: its `plan` or latest `amend plan`
+  commit) only by added criteria or added
   `## Left open on purpose` lines, `sdd:build` does not re-plan: a planning
   agent appends chunks for the added criteria, `plan.md` takes the new hash,
   finished chunks and the sabotage ledger are kept, and `unspecified` entries
