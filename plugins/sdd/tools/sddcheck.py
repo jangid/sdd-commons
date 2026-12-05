@@ -820,8 +820,11 @@ def classify_subject(change: str, subject: str) -> str | None:
     appends chunks, or `record-amend`, when it adds only left-open lines, and its
     `replan` of one chunk), the record of re-classified sabotage entries
     (`chore(<c>): reclassify …`, build.js's `record-ledger`, which ends a
-    re-classification's kill merges and never touches plan.md) and the build skill's
-    re-plan (`chore(<c>): re-plan`). Work is what the build
+    re-classification's kill merges and never touches plan.md), the end of a landed
+    review finding (`chore(<c>): land …`, build.js's `land:<id>`, after the finding's
+    suite merges) and the build skill's re-plan (`chore(<c>): re-plan`). So every way a
+    normal run ends (the last close, a chunkless plan, an amend plan, a recorded
+    re-classification, a landed finding) ends on a boundary. Work is what the build
     lands between boundaries, and every such landing is a `--no-ff` merge by the merge
     agent, `chore(<c>): merge …`: the agents' own `feat(`, `fix(` and `test(` commits
     are made in worktrees and arrive only through those merges. On the first-parent
@@ -832,7 +835,7 @@ def classify_subject(change: str, subject: str) -> str | None:
     """
     own = f"chore({change}): "
     if subject in (own + "plan", own + "re-plan") or subject.startswith(
-        (own + "close ", own + "amend plan", own + "reclassify")
+        (own + "close ", own + "amend plan", own + "reclassify", own + "land ")
     ):
         return "boundary"
     if subject.startswith(own + "merge"):
@@ -847,16 +850,18 @@ def find_unfinished(
 
     A run that dies mid-chunk (the session ends, the script throws) leaves the chunk's
     merges on the branch with the chunk unticked; a resumed run would then reset the
-    test writer to a tip that holds the implementation. So when plan.md has an unticked
-    chunk, the most recent boundary commit on the first-parent line of `base..HEAD` is
-    found, and the first-parent commits after it are split, oldest first, each as
+    test writer to a tip that holds the implementation. One that dies with every chunk
+    ticked, during a re-classification's kill rounds or a review finding's landing,
+    leaves merges no later run would remove either. So whenever plan.md exists, the
+    most recent boundary commit on the first-parent line of `base..HEAD` is found, and
+    the first-parent commits after it are split, oldest first, each as
     `<sha> <subject>`: workflow merges (`classify_subject` work) and everything else
     (the operator's own commits, which a reset to the boundary would also discard).
-    Only merges are a reason to refuse: no plan, a fully ticked plan, no boundary or
-    no merge after it gives None, however many operator commits follow it.
+    Every way a normal run ends is a boundary (`classify_subject`), so a finished build
+    reports nothing. Only merges are a reason to refuse: no plan, no boundary or no
+    merge after it gives None, however many operator commits follow it.
     """
-    plan = load_plan(root, change)
-    if plan is None or all(ticked for _, ticked in plan.chunks):
+    if load_plan(root, change) is None:
         return None
     base_sha = _require_commit(root, base)
 

@@ -159,13 +159,53 @@ class UnfinishedTests(unittest.TestCase):
             find_unfinished(self.repo, "c", self.base)[0], f"{amended} chore(c): amend plan for C2"
         )
 
-    def test_a_fully_ticked_plan_or_no_plan_is_never_unfinished(self):
+    def finish(self):
+        """Land and close both chunks, as a run that reached the review does."""
         self.merge_chunk("C1")
         self.tick(1)
         self.merge_chunk("C2")
-        self.tick(2)
-        self.merge_chunk("R1-1")  # a review finding's suite merge
+        return self.tick(2)
+
+    def test_a_completed_build_reports_nothing(self):
+        # Every way a normal run ends is a boundary: the last close, the record of a
+        # re-classification, and each landed review finding.
+        self.finish()
         self.assertIsNone(find_unfinished(self.repo, "c", self.base))
+        self.merge_chunk("C1k")  # a re-classified entry's kill merge
+        commit(self.repo, "chore(c): reclassify sabotage entries", {"docs/sdd/changes/c/n1.md": "x\n"})
+        self.assertIsNone(find_unfinished(self.repo, "c", self.base))
+        self.merge_chunk("R1-1")  # a review finding's suite merges
+        commit(self.repo, "chore(c): land review finding R1-1", {"docs/sdd/changes/c/n2.md": "x\n"})
+        self.assertIsNone(find_unfinished(self.repo, "c", self.base))
+
+    def test_a_dead_re_classification_on_a_ticked_plan_is_unfinished(self):
+        # A run that died after a re-classified entry's kill merge and before
+        # `record-ledger`: every chunk is ticked, and its merges are still dead work.
+        close = self.finish()
+        self.merge_chunk("C1k")
+        boundary, merges, operator = find_unfinished(self.repo, "c", self.base)
+        self.assertEqual(boundary, f"{close} chore(c): close C2")
+        self.assertEqual(
+            [line.split(" ", 1)[1] for line in merges],
+            ["chore(c): merge C1k tests", "chore(c): merge C1k impl"],
+        )
+        self.assertEqual(operator, [])
+
+    def test_a_dead_review_landing_is_unfinished(self):
+        self.finish()
+        landed = commit(self.repo, "chore(c): land review finding R1-1", {"docs/sdd/changes/c/n.md": "x\n"})
+        self.merge_chunk("R1-2")
+        boundary, merges, _ = find_unfinished(self.repo, "c", self.base)
+        self.assertEqual(boundary, f"{landed} chore(c): land review finding R1-1")
+        self.assertEqual(len(merges), 2)
+
+    def test_operator_commits_after_a_finished_build_are_never_a_refusal(self):
+        self.finish()
+        commit(self.repo, "test(c): catch C1-2", {"tests/test_catch.py": "x\n"})
+        self.assertIsNone(find_unfinished(self.repo, "c", self.base))
+
+    def test_no_plan_is_never_unfinished(self):
+        self.merge_chunk("C1")
         commit(self.repo, "chore: drop plan", {"docs/sdd/changes/c/plan.md": None})
         self.assertIsNone(find_unfinished(self.repo, "c", self.base))
 
