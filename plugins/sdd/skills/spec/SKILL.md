@@ -6,13 +6,11 @@ description: Takes one change (a new feature, an alteration, a removal or a bug)
 # Specifying a change
 
 The system specification under `docs/sdd/spec/` describes the system as it
-stands, one file per area. A change is an edit to it on the change's branch,
-plus a note saying why; the build's contract is the difference the edit makes
-(`sddcheck.py delta`), so nothing is copied. `sdd:build` then runs unattended,
-nobody in it can ask what was meant, and the test writer never sees the code.
-Run this as a conversation: ask, read the code and the specification, search
-the web. Record what the build will need (an API's real behaviour, a
-constraint, a decision and why) in the note's notes.
+stands, one file per area. A change is an edit to it on its own branch plus a
+note saying why; the build's contract is the difference the edit makes
+(`sddcheck.py delta`). `sdd:build` runs unattended from it: nobody can ask what
+was meant. Run this as a conversation (ask, read the code, search the web) and
+record what the build will need (real API behaviour, a decision and why) in the note.
 
 ## Before the first word
 
@@ -22,9 +20,8 @@ The project must be the root of its git repository (`git rev-parse
 - **`6`**: set up; go on.
 - **Any other number, or no marker but a `docs/sdd/` directory**: an older
   layout. Stop and point to `sdd:migrate`.
-- **No marker.** Detect the test command and where source and tests live (a
-  Makefile `test` target, `package.json`, `pyproject.toml`, `Cargo.toml`,
-  `go.mod`, test directories) and propose it for the operator to confirm:
+- **No marker.** Detect the test command and where source and tests live
+  (Makefile, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`) and propose:
 
   ```toml
   test_command = "make test"
@@ -36,13 +33,19 @@ The project must be the root of its git repository (`git rev-parse
 
   If a tracked file (`git ls-files`) matches the source globs, the project has
   code but has never used sdd: stop and point to `sdd:migrate`, which derives
-  a specification of what exists first; write nothing.
-  Otherwise write `.sdd/config.toml` and `docs/.sdd-version` containing `6`. If
-  `git check-ignore -q .sdd/config.toml` exits 0 it is ignored: stop and offer
-  `!.sdd/config.toml` in `.gitignore` (a rule `.sdd/` becomes `.sdd/*`). Commit
-  both by name as `chore(sdd): set up`, the first commit on the change's branch
-  (below) and before its base: the gate refuses a change that edits a config
-  its base already had, so the config is settled now, never during a build.
+  a specification of what exists first; write nothing. Otherwise the project
+  is set up once its branch exists (next section).
+
+## The branch, and set-up
+
+Names (area, change, run) match `[a-z0-9]+(-[a-z0-9]+)*`. Name the change (or,
+for several, the run: below); on the default branch, create and switch to a
+branch named after it before committing anything. With no marker, now write
+`.sdd/config.toml` and `docs/.sdd-version` containing `6` (if `git check-ignore
+-q .sdd/config.toml` exits 0, stop and offer `!.sdd/config.toml` in
+`.gitignore`) and commit both by name as `chore(sdd): set up`, the first commit
+on that branch. For a single change, the set-up commit is the change's `base:`:
+the gate refuses a change that edits a config its base already had.
 
 ## When the input holds more than one change
 
@@ -56,21 +59,23 @@ frontmatter `run: <run>`, `status: draft`, `base: <sha>`; the source's path
 criteria it intends to add, modify or remove, one plain line each (ids for
 existing criteria, areas for new ones); the assumptions; and what in the source
 no change covers. It holds no status per change: that is read from disk. On a
-clear yes set `status: approved` and commit it on a branch named after the run
-as `docs(<run>): plan run`. Then spec one change in this conversation, the
-first in the table, branched from there; `sdd:run <run>` is the unattended
-route for the rest.
+clear yes set `status: approved` and commit it on the run's branch as
+`docs(<run>): plan run`; in a new project set-up is the first commit on the
+run's branch and the plan follows it. The run plan's `base:` is the commit the
+plan is committed on top of, and the run's first change branches from the
+plan's commit. Then spec one change in this conversation, the first in the
+table; `sdd:run <run>` is the unattended route for the rest.
 
-## The change's branch and note
+## The change note
 
-Names (area, change, run) match `[a-z0-9]+(-[a-z0-9]+)*`. On the default branch,
-create and switch to a branch named after the change first; the build refuses
-the default branch. Write `docs/sdd/changes/<change>/change.md`: frontmatter
-`change: <change>`, `status: draft`, `base: <sha>` (the commit the change starts
-from: `git rev-parse HEAD` as the branch leaves its parent, or the set-up
-commit); then `## Intent`, `## Non-goals`, `## Assumptions` (each decision
-taken without asking and what it rests on, or `None.`), `## Defects`,
-`## Other tests that change`, and any notes. It holds no criterion text.
+Write `docs/sdd/changes/<change>/change.md`: frontmatter `change: <change>`,
+`status: draft`, `base: <sha>` (the set-up commit if you just made one, the
+plan's commit for a run's first change, else `git rev-parse HEAD` as the branch
+leaves its parent); then `## Intent`, `## Non-goals`, `## Assumptions` (each
+decision taken without asking and what it rests on, or `None.`), `## Defects`
+(each item naming one criterion id and the input that shows it, or `None.`),
+`## Other tests that change` (paths of old tests naming no criterion that the
+change must alter, or `None.`), and notes. It holds no criterion text.
 
 ## Editing the specification
 
@@ -92,11 +97,9 @@ the project deliberately does not pin ("the wording of error messages").
 - Silence is a gap: what the change leaves deliberately unpinned goes under
   `## Left open on purpose`. A change that only adds such a line is valid.
 
-**A bug.** Decide with the operator which case it is. The code violates a
-criterion: a `## Defects` item names exactly that one id and the input that
-shows it, and no criterion changes. The specification is silent or wrong: add
-or modify criteria instead. **Other tests that change** lists the path of each
-old test naming no criterion that the change must alter; normally `None.`.
+**A bug.** Decide with the operator: the code violates a criterion (a
+`## Defects` item; no criterion changes), or the specification is silent or
+wrong (add or modify criteria).
 
 ## Approval
 
@@ -107,13 +110,11 @@ draft. On yes, with `base:` already written (the hash covers `base:`, so it must
 not move afterwards), set `status: approved` and `approved_by: operator`, run
 `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash <change>`,
 write its output as `contract_sha256: <hex>`, and commit the area files, the
-index and the note, staged by name, as `docs(<change>): approve`. This is the
-first of the two human gates; no build agent edits the specification or the
-note. Tell the operator the next step is `sdd:build`.
+index and the note, by name, as `docs(<change>): approve`: the first human gate.
+The next step is `sdd:build`; no build agent edits the specification or note.
 
 **Amending an approved change** (the operator's wish, a build's `spec` question
 or an `## Unspecified behaviour` entry, settled by a new criterion or a
 `## Left open on purpose` line): edit as above; the recorded hash no longer
-matches, so the change reads `approval-stale` and the build refuses it. Approve
-again the same way. The next `sdd:build` extends the plan when the amendment
-only adds, and offers a re-plan otherwise.
+matches, so the change reads `approval-stale` until approved again the same
+way; the build then extends the plan if the amendment only adds, else re-plans.

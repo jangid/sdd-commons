@@ -38,10 +38,11 @@ Only then, on `plan-stale` (or `blocked` with a plan whose `contract_sha256` is
 not the note's: approved again after `plan.md` was written), run
 `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" amendment <change>`. On
 `"additive": true` the plan is kept: launch with `amend` (below). Otherwise ask
-whether to re-plan. On yes, `git rm` exactly `docs/sdd/changes/<change>/plan.md`
-and its `sabotage.json` (if it exists) and commit only those paths,
-`git commit -m "chore(<change>): re-plan" -- <those paths>`. Resuming otherwise
-is the same launch: ticked chunks are passed as done and skipped.
+whether to re-plan. On no, stop. On yes, `git rm` exactly
+`docs/sdd/changes/<change>/plan.md` and its `sabotage.json` (if it exists),
+`git commit -m "chore(<change>): re-plan" -- <those paths>`. Exit 2 from
+`amendment` or `unfinished`: relay the message and stop. Resuming otherwise is
+the same launch: ticked chunks are passed as done and skipped.
 
 ## Launching
 
@@ -71,9 +72,10 @@ Workflow {name: "sdd:build", args: {
 `chunks` is `null` with no `plan.md`, else each chunk as `{id, title, acs,
 interface, paths, dependsOn, done}` (lists split on commas, `none` empty, `done`
 when ticked). `amend` is `{added: [{id, text}]}`, the ids `amendment` lists
-under `added` with their delta texts (none when only left-open lines were
-added); leave it out otherwise. Pass `maxAttempts` or `maxReviewRounds` only if
-asked. If the named launch is refused, pass `workflows/build.js` as `script`.
+under `added` with their delta texts (none when no criterion was added); leave
+it out otherwise. Pass `maxAttempts` or `maxReviewRounds` only if asked. If the
+named launch is refused, Read `${CLAUDE_PLUGIN_ROOT}/workflows/build.js` and
+pass its text as `script`, with the same `args`.
 
 ## After it returns
 
@@ -91,21 +93,19 @@ If the run threw instead of returning a result, relay the error and stop.
      to build again, amend `plan.md` or re-plan; `attempts`, read the detail and
      re-run or amend; `integrity`, inspect the paths; `agent-died`, re-run;
    - `## Sabotage`: the entries (id, chunk, behaviour, outcome, reason), each
-     `survivors` entry with its route (below), and apart, for information,
-     any `unfinishedSurvivors` (their chunk is rebuilt on the next run);
+     survivor with its route (below), apart any `unfinishedSurvivors` (rebuilt);
    - `## Unspecified behaviour`: each `unspecified` entry, behaviour and question
-     (`None.` if none). The operator settles one through `sdd:spec`, adding a
-     criterion or a `## Left open on purpose` line, then runs `sdd:build` again,
-     which re-classifies it;
+     (`None.` if none). The operator settles one through `sdd:spec` (a new
+     criterion or a `## Left open on purpose` line), then `sdd:build` re-classifies it;
    - `## Review` (rounds, then each confirmed, dropped and unverified claim),
      `## Changed existing tests` (the gate lists them under `changed existing
      tests:`), `## Equivalent sabotage edits`, `## Dropped and advisory findings`,
      `## Known limits` (review-landed code got no second sabotage pass; a
      re-plan discarded the earlier ledger), then `## Gate` with a placeholder.
 2. **Run the gate**: `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" gate <change>`
-   (from the note's base), with a ten-minute Bash timeout: it overwrites in turn
-   each test file naming a criterion the change added or modified; the
-   `git checkout` it prints first recovers one a killed gate left overwritten.
+   (from the note's base; ten-minute Bash timeout). It overwrites in turn each
+   test file naming a criterion the change added or modified, or one a defect
+   names; the `git checkout` it prints first recovers one a killed gate left.
 3. **Commit** the report by name as `chore(<change>): gate`. Relay the gate's
    output, the summary, each unspecified question, and any `## Blocked`.
 

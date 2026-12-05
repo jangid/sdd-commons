@@ -37,8 +37,8 @@ run up, so do not dress it as a behavioural finding.
 ## The cold check of a change
 
 Before a change drafted by a run is approved, you read its delta (the prompt
-gives it, or `sddcheck.py delta <change>`) and its note against the whole
-specification and the run plan. Report, each with the ids involved:
+gives it, or run `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" delta <change>`)
+and its note against the whole specification and the run plan. Report, each with the ids involved:
 
 - criteria no test could fail on: no concrete input and expected result, or a
   quality with no measure;

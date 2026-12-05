@@ -32,7 +32,7 @@ export const meta = {
 //             plan.md and returns the chunks. Chunks marked `done` are skipped.
 //             With `args.amend` (an additive amendment) the plan is kept:
 //             `plan-amend` appends chunks for the added criteria, or
-//             `record-amend` (left-open lines only) appends none; either writes
+//             `record-amend` (no criterion added) appends none; either writes
 //             the new contract_sha256 into plan.md in one `amend plan` commit.
 //   Re-classify  After the last chunk closes, on any run: the ledger entries
 //             that were `unspecified` when the run started (`args.ledger`) go to
@@ -945,7 +945,8 @@ async function kill(chunk, e, entry) {
 // `chore(<change>): amend plan` (the subject sddcheck.py's `amendment` and
 // `unfinished` treat as a boundary), writes the new contract_sha256 into
 // plan.md and, when criteria were added, appends chunks for them
-// (`plan-amend`; `record-amend` when only left-open lines were added). The
+// (`plan-amend`; `record-amend` when no criterion was added: left-open lines
+// only, or an edit of the note's prose). The
 // appended chunks are then built like any other, and the earlier runs'
 // `unspecified` entries are re-classified after them (below).
 
@@ -1839,8 +1840,8 @@ function reclassifyContext() {
 
 /**
  * The amend commit's prompt: `plan-amend` (criteria were added: append chunks
- * for them, the first numbered `first`) or `record-amend` (left-open lines
- * only: append none). Both write the new contract_sha256 into plan.md.
+ * for them, the first numbered `first`) or `record-amend` (no criterion
+ * added: left-open lines, or only an edit of the note's prose; append none). Both write the new contract_sha256 into plan.md.
  */
 function amendPrompt(first) {
   const appending = AMEND.added.length > 0
@@ -1854,9 +1855,9 @@ and change nothing else in the frontmatter.`
 
 ${describeContract()}
 
-The change was amended and approved again after ${planPath()} was written, and the amendment only adds ${appending ? 'criteria (and perhaps lines under `## Left open on purpose`)' : 'lines under `## Left open on purpose`'}. The plan's existing chunks stand: leave every existing chunk line, its checkbox and its indented lines exactly as they are.`
+The change was amended and approved again after ${planPath()} was written, and the amendment ${appending ? 'only adds criteria (and perhaps lines under `## Left open on purpose`)' : 'adds no criterion: it may add lines under `## Left open on purpose` or only edit the change note'}. The plan's existing chunks stand: leave every existing chunk line, its checkbox and its indented lines exactly as they are.`
   if (!appending) {
-    return `${opening} The added lines ask for no code, so append no chunk.
+    return `${opening} The contract changed without adding a criterion, so it asks for no new code: append no chunk.
 
 ${hash}
 

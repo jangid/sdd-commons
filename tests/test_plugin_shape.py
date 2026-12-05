@@ -158,9 +158,23 @@ class SkillShapeTest(unittest.TestCase):
         # `gh pr create --base` is another command; no sddcheck call carries one.
         self.assertIsNone(re.search(r'sddcheck\.py"?[^\n`]*--base', text))
 
+    def test_build_skill_stops_on_a_checker_error_or_a_declined_replan(self):
+        flat = " ".join(skill_text("build").split())
+        self.assertIn("Exit 2 from `amendment` or `unfinished`: relay the message and stop", flat)
+        self.assertIn("On no, stop", flat)
+        # The gate probes files naming a criterion the change added or modified,
+        # or one a defect names (`touched_ids`).
+        self.assertIn("added or modified, or one a defect names", flat)
+
     def test_build_skill_launches_the_workflow_by_name(self):
         text = skill_text("build")
         self.assertIn('name: "sdd:build"', text)
+        # The fallback reads the script from the installed plugin and passes its
+        # text: a relative path string would fail in a consumer repository.
+        self.assertIn(
+            "Read `${CLAUDE_PLUGIN_ROOT}/workflows/build.js` and pass its text as `script`",
+            " ".join(text.split()),
+        )
         # Measured: a scriptPath into the plugin directory is refused (design §12, S2).
         self.assertNotIn("scriptPath", text)
 
@@ -273,6 +287,22 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("the hash covers `base:`", " ".join(approval.split()))
         self.assertIn("no criterion text", flat)
 
+    def test_spec_skill_sets_up_on_the_branch_and_makes_set_up_the_base(self):
+        # The change (or run) is named and its branch created before the set-up
+        # commit, and that commit is the change's base.
+        text = skill_text("spec")
+        flat = " ".join(text.split())
+        self.assertLess(flat.index("create and switch to a branch"), flat.index("chore(sdd): set up"))
+        self.assertIn("the set-up commit is the change's `base:`", flat)
+        self.assertIn("the first commit on the run's branch", flat)
+        # The plan cannot record its own commit: its base is the commit it sits on,
+        # and the run's first change branches from the plan's commit.
+        self.assertIn("The run plan's `base:` is the commit the plan is committed on top of", flat)
+        self.assertIn("the run's first change branches from the plan's commit", flat)
+        # Every list section of the note says `None.` when empty, or sddcheck refuses it.
+        self.assertIn("`## Defects` (each item naming", flat)
+        self.assertIn("or `None.`), `## Other tests that change`", flat)
+
     def test_spec_skill_points_a_project_with_code_to_migrate(self):
         # A project with code that never used sdd needs its specification derived
         # first (design §7.4); one with no source code yet is set up here.
@@ -312,6 +342,10 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("spec\\t<areas>\\t<criteria>", text)
         self.assertIn("totals", flat)
         self.assertIn("error: <message>", text)
+        self.assertIn("run\\t<run>\\terror:", text)
+        self.assertIn("spec\\terror:", text)
+        # A broken plan.md is re-planned by sdd:build, not fixed through sdd:spec.
+        self.assertIn("a broken `plan.md` is re-planned by `sdd:build`", flat)
         self.assertNotIn("features.md", text)
 
     def test_test_writer_changes_tests_of_modified_or_removed_criteria(self):
@@ -327,6 +361,7 @@ class SkillShapeTest(unittest.TestCase):
         # Its second job, given by prompt (design §7.7 step 3, §7.8).
         text = " ".join((PLUGIN / "agents" / "reviewer.md").read_text().split())
         self.assertIn("cold check of a change", text)
+        self.assertIn('python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" delta <change>', text)
         for phrase in ("no test could fail on", "contradict", "outside the plan"):
             self.assertIn(phrase, text)
 

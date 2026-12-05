@@ -1882,6 +1882,9 @@ test('an amendment that adds only left-open lines plans nothing', async () => {
   const p = prompt(calls, 'record-amend')
   assert.ok(p.includes('sddcheck.py" contract-hash f') && p.includes('`chore(f): amend plan`'))
   assert.match(p, /append no chunk/i)
+  // True also for an amendment that only edited the note's prose (amend.added empty).
+  assert.match(p, /changed without adding a criterion/)
+  assert.ok(!/only adds lines under/.test(p), 'it does not claim only left-open lines were added')
   assert.ok(!p.includes('sabotage.json'))
   assert.equal(result.head, 'sha-record-ledger')
   assert.deepEqual(result.sabotage, [{ id: 'C1-1', chunk: 'C1', behaviour: 'B-C1-1', outcome: 'equivalent', reason: 'LEFT-OPEN-LINE' }])
