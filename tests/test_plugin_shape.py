@@ -380,7 +380,12 @@ class SkillShapeTest(unittest.TestCase):
         # area's paths, and its detail says to correct the area's `Paths:` line in
         # plan.md. That fix is the plan's, under the plan-amending subject `unfinished`
         # treats as a boundary, not an edit of code or tests.
-        blocked = " ".join(paragraph_with(skill_text("backfill"), "**`blocked`**").split())
+        # The `blocked` handling is its own paragraph, not under the lead-in for
+        # `done` or `disputed`.
+        blocked = " ".join(
+            paragraph_with(skill_text("backfill"), "When a run returns `blocked`").split()
+        )
+        self.assertNotIn("`disputed`", blocked)
         integrity = blocked[blocked.index("`integrity`"):]
         self.assertIn(
             "a wrong `Paths:` line is corrected in `plan.md` and committed as "
@@ -617,7 +622,12 @@ class SkillShapeTest(unittest.TestCase):
         # One rule for every operator answer: the run records one it may record and
         # resumes; any other goes through sdd:spec, whose newer approval commit then
         # sends a `blocked` change to the build (no loop back to the same pause).
-        self.assertIn("records it as `sdd:spec` would", pause)
+        self.assertIn("records the operator's answer itself, as `sdd:spec` would", pause)
+        # An answer touching what the ask rule reserves is the operator's to record.
+        self.assertIn("what the ask rule reserves", pause)
+        self.assertIn("the run does not record: the operator does, through `sdd:spec`", pause)
+        # Every pause, a question or not, names what resumes it.
+        self.assertIn("Every pause, a question or not", pause)
         self.assertIn("record the answer and approve", pause)
         self.assertIn("the newer approval commit sends a `blocked` change to the build", pause)
         self.assertIn("sdd:run <run>", flat)

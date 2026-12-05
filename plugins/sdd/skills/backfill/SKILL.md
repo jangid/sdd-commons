@@ -63,26 +63,31 @@ Workflow {name: "sdd:backfill", args: {
 ```
 
 Pass `maxAttempts` only if asked. If refused, Read `${CLAUDE_PLUGIN_ROOT}/workflows/backfill.js`
-and pass its text as `script`. If the run threw, relay the error.
+and pass its text as `script`, with the same `args`. If the run threw, relay the
+error and stop.
 
 ## What the operator settles
+
+When a run returns `blocked`, relay kind, where, detail and whether it rewound.
+`agent-died`: launch again. `integrity`: inspect the paths with the operator; a
+wrong `Paths:` line is corrected in `plan.md` and committed as
+`chore(backfill): amend plan`.
 
 When a run returns `done` or `disputed`, before any gate, read every open entry
 of `docs/sdd/changes/backfill/sabotage.json` (the result lists only this run's
 areas) and put each, with each dispute, to the operator one at a time:
 
-- **`blocked`**: relay kind, where, detail and whether it rewound. `agent-died`:
-  launch again. `integrity`: inspect the paths with the operator; a wrong `Paths:`
-  line is corrected in `plan.md` and committed as `chore(backfill): amend plan`.
 - **Disputes** (status `disputed`): a new test fails on the existing code, or a
   test was marked as an expected failure without a ruling; the area was rewound
   and left open. Is the code wrong, or the criterion? A criterion ruled wrong is
   amended or removed. A code bug goes under the note's `## Expected failures` as
   `- <id>: <test> — <failure>`: its criterion stays, and the relaunched test
   writer keeps the test, marked as an expected failure in the project's own test
-  framework. A later change fixes the code, with a `## Defects` entry for it.
-- **`unspecified` entries**: the question, answered with a new criterion (from
-  the area's `next`) or a line under its `## Left open on purpose`.
+  framework. A later change fixes the code, with a `## Defects` entry naming
+  that criterion.
+- **`unspecified` entries**: the question, answered with a new criterion or a
+  line under the area's `## Left open on purpose`. A new criterion takes the
+  area's `next:` number, and `next:` then increases by one.
 - **`survived` entries**: the operator marks one `equivalent` with a reason, or
   commits a catching test as `test(backfill):` and marks it `test-added`; commit
   the ledger as `chore(backfill): settle sabotage entries`.

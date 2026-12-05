@@ -50,7 +50,8 @@ declares (Makefile `test` target, `package.json` scripts, `pyproject.toml`,
 `pytest.ini`, `tox.ini`, `Cargo.toml`, `go.mod`, the source and test dirs),
 preferring its own entry point (`make test` over a bare `pytest`). Ask the
 operator to confirm or correct, then write `test_command`, `source_globs`,
-`test_globs` and `mutation_command` (`""` for none; globs as lists). Offer
+`test_globs` and `mutation_command` (`""` for none). `source_globs` and
+`test_globs` are TOML lists of strings, such as `["src/**"]`, never one string. Offer
 `focused_test_command` (it must contain `{files}`): the backfill runs the tests
 after every edit it plants, so a slow suite needs it most here. Run
 `git check-ignore -q .sdd/config.toml` even when the file already existed (exit
@@ -64,7 +65,11 @@ rewriting the branch.
 
 ### 2. Lay out what 1.x and 0.x left
 
-Every 1.x and 0.x document stays where it is, as history, never read again.
+Every 1.x and 0.x document stays where it is, as history, never read again:
+from 1.x, each `docs/sdd/<feature>/` (`spec.md`, `plan.md`,
+`report.md`, `sabotage.json`) and `docs/sdd/features.md`; from 0.x,
+`docs/requirements/`, `docs/spec/`, `docs/research/`, `docs/ws/`,
+`docs/handoff/`, `docs/plan.md`, `docs/plan-history/` and `docs/verification.md`.
 An area file is frontmatter `area:` and `next:` (above every id in it),
 `## Purpose`, `## Criteria` (items `**AC-<area>-<n>** ...`) and optionally
 `## Left open on purpose`; each gets a line in `docs/sdd/spec/README.md`, the

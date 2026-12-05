@@ -27,13 +27,21 @@ answer. It must pause and ask when any of these holds:
 **Pausing** means: commit any work in progress by name (area files, index, the
 note at `status: draft`) as `docs(<change>): draft`, so the tree is clean; stop
 before the step; say in one message what is needed and why, and what resumes
-it; notify the operator too if the session has a notification tool. If the run
-may record the operator's answer itself under the ask rule, it records it as
-`sdd:spec` would and resumes the paused step on `sdd:run <run>`. Any other
-answer (one changing what the plan did not name, or a change 3.4 cannot
-approve) is the operator's: the message names `sdd:spec <change>` (record the
-answer and approve, `approved_by: operator`), then `sdd:run <run>`; on resume
-the newer approval commit sends a `blocked` change to the build. A pause stops
+it; notify the operator too if the session has a notification tool. Every
+pause, a question or not (an `unfinished` refusal, an exit 2, attempts used up,
+a failing gate), names `sdd:run <run>` as what resumes it, and first what the
+operator must do where the skill knows it: run the `git reset --hard` an
+`unfinished` refusal shows, fix what an exit 2's message names, or settle what
+the report's `## Blocked` or `## Gate` section names.
+The run records the operator's answer itself, as `sdd:spec` would, and resumes
+the paused step on `sdd:run <run>`, only when the answer settles a reading or a
+gap within what the plan named. An answer that touches what the ask rule
+reserves (it modifies or removes a criterion the plan did not name, or touches
+security, loss of data or money), or that leaves a change 3.4 cannot approve,
+the run does not record: the operator does, through `sdd:spec`, so the message
+names `sdd:spec <change>` (record the answer and approve, `approved_by:
+operator`), then `sdd:run <run>`; on resume the newer approval commit sends a
+`blocked` change to the build. A pause stops
 the whole run at that change, whatever the later ones depend on: criterion
 numbers are handed out along the stacked line, so a change built past a paused
 one could mint the same id for a different criterion.
@@ -75,8 +83,9 @@ Each change starts only after the one before it has reached `pass`.
    may already have created it there, in which case switch to it. Changes are
    stacked in one line.
 2. **Draft** the change as `sdd:spec` would, within the plan's heading for it,
-   `base:` the commit the branch left from. Answer each question under the ask
-   rule and record every answer, with what settles it, under `## Assumptions`.
+   `base:` the commit the branch left from. Follow `sdd:spec`'s sections "The
+   change note" and "Editing the specification". Answer each question under the
+   ask rule and record every answer, with what settles it, under `## Assumptions`.
 3. **Cold check.** Run `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" delta
    <change>`, then dispatch the `sdd:reviewer` agent (`Agent`) for the cold
    check of a change, giving it the change name, the delta's output and the
@@ -105,7 +114,8 @@ Each change starts only after the one before it has reached `pass`.
    it writes the report, runs the gate and commits). Where it would ask
    whether to re-plan, the run answers yes (any amendment that is not additive
    re-plans); an `unfinished` refusal, or exit 2 from any check, is a pause that
-   relays its message. `pass`: go straight on to the next change; if a further
+   relays its message. `pass`: go straight on to the next change in this same
+   invocation, without waiting for the operator; if a further
    workflow launch is refused, stop and tell the operator to run `sdd:run <run>`.
 6. **On `blocked`**, by the report's `## Blocked` kind: a `spec` question, and
    on **`fail`** each `unspecified` entry, goes to the ask rule; an answer the

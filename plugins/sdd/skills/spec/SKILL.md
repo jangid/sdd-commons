@@ -9,7 +9,9 @@ The system specification under `docs/sdd/spec/` describes the system as it
 stands, one file per area. A change is an edit to it on its own branch plus a
 note saying why; the difference the edit makes (`sddcheck.py delta`) is the
 contract `sdd:build` runs from, unattended. Hold a conversation (ask, read the
-code, search the web); record what the build will need in the note.
+code, search the web); record what the build will need in the note, such as an
+API's real behaviour, a constraint in the existing code, or a decision and the
+reason for it.
 
 ## Before the first word
 
