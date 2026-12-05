@@ -1,7 +1,7 @@
 export const meta = {
   name: 'build',
-  description: 'Build an approved sdd feature: plan it, build each chunk with an independent implementer and test writer, check the tests bite, and review the result cold.',
-  whenToUse: 'Launched by the sdd:build skill once a feature spec is approved. Not for direct use.',
+  description: 'Build an approved sdd change from its contract: plan it, build each chunk with an independent implementer and test writer, check the tests bite, and review the result cold.',
+  whenToUse: 'Launched by the sdd:build skill once a change is approved. Not for direct use.',
   phases: [
     {title: 'Plan'},
     {title: 'Build'},
@@ -18,14 +18,21 @@ export const meta = {
 // a command itself (a Workflow script cannot); everything it knows about the
 // repository is what an agent reports. The gate (`sddcheck.py gate`) is run by
 // the sdd:build skill after this script returns, and only the gate decides the
-// feature's final status.
+// change's final status.
+//
+// What is built is the change's contract (design §7.3): the criteria the change
+// adds, modifies or removes in the system specification (docs/sdd/spec/<area>.md),
+// the left-open lines it adds, and the defects its note (change.md) lists. The
+// planner, implementer, test writer, arbiter, classifier and reviewer are each
+// given the contract in their prompt; criterion text appears there, and no agent
+// is told to copy it into any file.
 //
 // Phases:
 //   Plan      `args.chunks === null` → the `plan` agent writes and commits
 //             plan.md and returns the chunks. Chunks marked `done` are skipped.
 //   Build     Chunks are grouped into waves by `dependsOn`. Per wave: every
 //             chunk's implementer and test writer run concurrently, each in its
-//             own worktree reset to the current feature-branch tip; then, one
+//             own worktree reset to the current change-branch tip; then, one
 //             chunk at a time, `merge:<C>` checks both branches' integrity,
 //             merges them (resolving nothing: a conflict aborts) and runs the
 //             test command; a conflict in the implementation goes back to the
@@ -34,9 +41,13 @@ export const meta = {
 //             sabotage check runs; finally `close:<C>` ticks the chunk in
 //             plan.md and records its sabotage ledger entries in one commit.
 //   Sabotage  Per chunk, after its merge passes and before it closes:
-//             `sabotage:<C>` plants edits in the chunk's code; survivors go to
-//             `classify:<C>` (equivalent, with a reason, or real); each real
-//             survivor gets a blind `kill-test:<C>:<id>`, merged by `merge:<C>`
+//             `sabotage:<C>` plants edits in the chunk's code (or, when the
+//             merge reported that the chunk changed no source file, in the
+//             source files its Paths name, limited to its criteria); survivors
+//             go to `classify:<C>`: `equivalent` (with a reason), `unspecified`
+//             (with the question it poses; recorded, no kill, the build goes on,
+//             gate check 4 fails on it) or `test`. Each `test` survivor (or one
+//             with no usable ruling) gets a blind `kill-test:<C>:<id>`, merged by `merge:<C>`
 //             (a failing merge takes the arbiter path above) and re-planted by
 //             `verify-kill:<C>:<id>`, up to `maxAttempts` rounds. A survivor
 //             still uncaught then is recorded `survived` and the chunk closes;
@@ -49,8 +60,15 @@ export const meta = {
 //             ends the review.
 //
 // Arguments (`args`):
-//   feature, base, head  the feature name, the commit the feature branch left
-//                        main at, and the feature-branch tip when the run starts
+//   change, base, head   the change name, the note's `base:` (the commit the
+//                        change branch started from), and the change-branch tip
+//                        when the run starts
+//   contract             {added: [{id, text}], modified: [{id, before, after}],
+//                         removed: [{id, text}], leftOpenAdded: [{area, line}],
+//                         defects: [{id, detail}]}: `sddcheck.py delta` plus the
+//                        note's `## Defects`. Required. One that adds, modifies
+//                        and removes no criterion and names no defect is refused:
+//                        a left-open line alone gives no chunk to build.
 //   testCommand          the project's whole test command
 //   mutationCommand      the project's diff-scoped mutation command, or ''
 //   focusedTestCommand   optional: a command with a `{files}` placeholder that
@@ -69,12 +87,13 @@ export const meta = {
 //
 // Returns:
 //   {status: 'built' | 'blocked',
-//    head,                              the feature-branch tip the run ended at
+//    head,                              the change-branch tip the run ended at
 //    blocked: null | {kind: 'spec' | 'attempts' | 'agent-died' | 'integrity',
 //                     where, detail, rewound},
 //    chunks: [{id, attempts}],          one entry per chunk this run worked on
 //    sabotage: [{id, chunk, behaviour, outcome, reason}],
-//                                       ledger entries of the chunks this run
+//                                       an `unspecified` entry also carries
+//                                       `question`; ledger entries of the chunks this run
 //                                       closed, plus, on a block, those of the
 //                                       unfinished chunk
 //    survivors: [{id, chunk, behaviour, outcome, reason}],
@@ -92,15 +111,15 @@ export const meta = {
 //                                       rounds run, and the findings of each
 //                                       kind as {id, kind, chunk, claim, behaviour}
 //
-// The feature-branch tip. A worktree agent does not start at the session's
+// The change-branch tip. A worktree agent does not start at the session's
 // commit (it starts at the remote default branch), so every worktree agent is
 // told to `git reset --hard` to an explicit target first. Agents that commit on
-// the feature branch (plan, merge, suite, replan, close, rewind) run without isolation in the
+// the change branch (plan, merge, suite, replan, close, rewind) run without isolation in the
 // session's checkout and each returns the new tip as `head`; the latest one is
 // the tip from then on. Of those, only `replan` and `rewind` are told to
-// reset: each rewinds the feature branch to the tip before the chunk's merges.
+// reset: each rewinds the change branch to the tip before the chunk's merges.
 //
-// A blocked run leaves the feature branch at the last point no unfinished
+// A blocked run leaves the change branch at the last point no unfinished
 // chunk had touched: when the block comes after the chunk's first merge was
 // attempted, `rewind:<C>` resets the branch to that chunk's `preMerge` before
 // the script returns (`blocked.rewound` says whether it happened). A review
@@ -109,20 +128,39 @@ export const meta = {
 // ---------------------------------------------------------------------------
 
 const input = args ?? {}
-for (const key of ['feature', 'base', 'head', 'testCommand', 'pluginRoot']) {
+for (const key of ['change', 'base', 'head', 'testCommand', 'pluginRoot']) {
   if (typeof input[key] !== 'string' || input[key] === '') {
     throw new Error(`build: args.${key} is required`)
   }
+}
+// The contract: every list defaults to empty, so a caller may omit a kind it
+// has none of; a value that is not a list is a caller's bug and throws.
+if (typeof input.contract !== 'object' || input.contract === null) {
+  throw new Error('build: args.contract is required')
+}
+const CONTRACT = {}
+for (const kind of ['added', 'modified', 'removed', 'leftOpenAdded', 'defects']) {
+  const list = input.contract[kind] ?? []
+  if (!Array.isArray(list)) throw new Error(`build: args.contract.${kind} must be a list`)
+  CONTRACT[kind] = list
+}
+// The gate refuses an empty contract; a contract whose only content is a
+// left-open line has nothing for a chunk to build or a test to name.
+if (['added', 'modified', 'removed', 'defects'].every((kind) => CONTRACT[kind].length === 0)) {
+  throw new Error('build: the contract adds, modifies and removes no criterion and names no defect')
 }
 const FOCUSED = input.focusedTestCommand ?? ''
 if (typeof FOCUSED !== 'string' || (FOCUSED !== '' && !FOCUSED.includes('{files}'))) {
   throw new Error('build: args.focusedTestCommand must contain {files}')
 }
-const FEATURE = input.feature
+const CHANGE = input.change
+// The system specification: one file per area, criteria `AC-<area>-<n>`. Set
+// here, above the main flow, because the prompts below are called from it.
+const SPEC_DIR = 'docs/sdd/spec/'
 const MAX_ATTEMPTS = input.maxAttempts ?? 3
 const MAX_REVIEW_ROUNDS = input.maxReviewRounds ?? 3
 
-// The feature-branch tip; replaced by every `head` a committing agent returns.
+// The change-branch tip; replaced by every `head` a committing agent returns.
 let tip = input.head
 
 // One {id, attempts} per chunk worked on, in the order work began; it is
@@ -183,9 +221,14 @@ const MERGE = {
     // The sha of the chunk's tests branch at merge time: a test repair is
     // reset to it and its branch is checked from it.
     testsHead: {type: 'string'},
+    // Whether the unit's merges, from its `preMerge`, changed any file outside
+    // the test globs and docs/sdd/. A chunk whose diff holds tests only (a
+    // reworded criterion, or behaviour the code already has) is sabotaged
+    // through its Paths instead of its empty source diff.
+    sourceChanged: {type: 'boolean'},
     head: {type: 'string'},
   },
-  required: ['integrityViolations', 'testsPass', 'failures', 'conflict', 'conflictPaths', 'conflictBranch', 'testsHead', 'head'],
+  required: ['integrityViolations', 'testsPass', 'failures', 'conflict', 'conflictPaths', 'conflictBranch', 'testsHead', 'sourceChanged', 'head'],
 }
 const ARBITER = {
   type: 'object',
@@ -239,6 +282,12 @@ const SABOTAGE = {
   },
   required: ['baselinePassed', 'baselineOutput', 'edits'],
 }
+// The classifier's three answers (design §7.6): `equivalent` (nothing observable
+// changes, or only what a `## Left open on purpose` line releases; `reason`
+// says why), `unspecified` (a caller could observe the change and the
+// specification neither requires nor releases it; `question` is what the
+// operator must settle), `test` (a criterion requires the behaviour: a kill
+// test is written).
 const CLASSIFY = {
   type: 'object',
   properties: {
@@ -246,8 +295,13 @@ const CLASSIFY = {
       type: 'array',
       items: {
         type: 'object',
-        properties: {id: {type: 'string'}, equivalent: {type: 'boolean'}, reason: {type: 'string'}},
-        required: ['id', 'equivalent', 'reason'],
+        properties: {
+          id: {type: 'string'},
+          ruling: {type: 'string', enum: ['equivalent', 'unspecified', 'test']},
+          reason: {type: 'string'},
+          question: {type: 'string'},
+        },
+        required: ['id', 'ruling', 'reason', 'question'],
       },
     },
   },
@@ -320,7 +374,7 @@ class Blocked extends Error {
 
 // The chunk (or review finding) being landed once its first merge has been
 // attempted, until it closes: a block while this is set leaves its work on the
-// feature branch, so the run rewinds to its `preMerge` before returning.
+// change branch, so the run rewinds to its `preMerge` before returning.
 let landing = null
 
 /** Run one agent; a dead agent (null) or a throwing call blocks the run. */
@@ -405,8 +459,8 @@ function onCycle(pending) {
 // `preMerge` is the tip immediately before a chunk's first merge (and again
 // before the first merge after a replan). Merges run one chunk at a time and a
 // chunk runs through to `close` before the next chunk's merge starts, so
-// everything after `preMerge` on the feature branch belongs to this chunk
-// alone; a replan rewinds the feature branch to it, so the redone chunk starts
+// everything after `preMerge` on the change branch belongs to this chunk
+// alone; a replan rewinds the change branch to it, so the redone chunk starts
 // from a tree without its failed work, and a block rewinds to it, so a resumed
 // run does the same.
 //
@@ -468,6 +522,9 @@ async function merge(unit, label = `merge:${unit.id}`) {
   const result = await dispatch(label, mergePrompt(unit), {phase: 'Build', schema: MERGE})
   tip = result.head
   unit.testsHead = result.testsHead
+  // Measured from `preMerge` every time, so the latest merge speaks for all of
+  // the unit's work; only an explicit false sends the saboteur to the Paths.
+  unit.sourceChanged = result.sourceChanged !== false
   if (result.integrityViolations.length > 0) {
     throw new Blocked('integrity', label, result.integrityViolations.join('\n'))
   }
@@ -545,7 +602,7 @@ async function settle(chunk, result, entry) {
     }
 
     // A plan ruling outranks code and test rulings: a wrong interface makes
-    // both sides' work moot, so the replan agent rewinds the feature branch to
+    // both sides' work moot, so the replan agent rewinds the change branch to
     // `preMerge`, amends plan.md, and the chunk is redone from its head (this
     // round counts as one attempt).
     const plan = rulings.filter((r) => r.ruling === 'plan')
@@ -625,8 +682,8 @@ async function sabotage(chunk, entry) {
   if (!report.baselinePassed) {
     throw new Blocked('integrity', label, `the test command fails on the merged chunk before any edit:\n${report.baselineOutput}`)
   }
-  // The gate rejects an empty ledger, and a chunk with no source change for
-  // the saboteur to edit should not exist as a chunk.
+  // The gate rejects an empty ledger. A chunk with no source diff was already
+  // sent to its Paths, so this is a chunk whose Paths name no source either.
   if (report.edits.length === 0) throw new Blocked('integrity', label, 'saboteur planted no edits')
   const ran = report.edits.filter((e) => !e.crashed)
   chunk.crashed = report.edits.length - ran.length
@@ -647,25 +704,9 @@ async function sabotage(chunk, entry) {
   const survivors = entries.filter((e) => e.outcome === 'survived')
   if (survivors.length === 0) return entries
 
-  // Every survivor still open when a block ends the run says why, for the report.
-  let rulings
-  try {
-    ;({rulings} = await dispatch(`classify:${chunk.id}`, classifyPrompt(chunk, survivors), {phase: 'Sabotage', schema: CLASSIFY}))
-  } catch (err) {
-    for (const e of survivors) e.reason = 'not attempted: the run stopped before any kill'
-    throw err
-  }
-  // Only an equivalent ruling with a reason settles a survivor (the gate keeps
-  // a reasonless one open); a survivor without a ruling stays real.
-  for (const r of rulings) {
-    const e = survivors.find((s) => s.id === r.id)
-    if (e && r.equivalent && r.reason.trim() !== '') {
-      e.outcome = 'equivalent'
-      e.reason = r.reason
-    }
-  }
+  await classify(chunk, survivors, `classify:${chunk.id}`)
 
-  // Each kill round merges onto the feature branch, so survivors go one at a time.
+  // Each kill round merges onto the change branch, so survivors go one at a time.
   const real = survivors.filter((e) => e.outcome === 'survived')
   for (const [i, e] of real.entries()) {
     let killed
@@ -694,6 +735,44 @@ async function sabotage(chunk, entry) {
     log(`${e.id} survived ${MAX_ATTEMPTS} kill rounds; recorded as survived`)
   }
   return entries
+}
+
+/**
+ * Rule on `survivors` (entries still `survived`) with the classifier, updating
+ * each entry in place. Kept apart from the kill loop so an entry recorded
+ * earlier can be put to the classifier again. A dead classifier blocks, and
+ * every survivor then says why it is still open, for the report.
+ */
+async function classify(chunk, survivors, label) {
+  let rulings
+  try {
+    ;({rulings} = await dispatch(label, classifyPrompt(chunk, survivors), {phase: 'Sabotage', schema: CLASSIFY}))
+  } catch (err) {
+    for (const e of survivors) e.reason = 'not attempted: the run stopped before any kill'
+    throw err
+  }
+  for (const r of rulings) {
+    const e = survivors.find((s) => s.id === r.id)
+    if (!e) continue
+    // Only an equivalent ruling with a reason settles a survivor (the gate
+    // keeps a reasonless one open).
+    if (r.ruling === 'equivalent' && r.reason.trim() !== '') {
+      e.outcome = 'equivalent'
+      e.reason = r.reason
+    }
+    // An unspecified ruling is recorded with its question and gets no kill
+    // test: no test can be written for behaviour the specification does not
+    // decide. The build goes on; gate check 4 fails on the entry until the
+    // operator amends the specification. Without a question there is nothing
+    // to put to the operator, so the survivor stays real.
+    if (r.ruling === 'unspecified' && r.question.trim() !== '') {
+      e.outcome = 'unspecified'
+      e.reason = r.reason
+      e.question = r.question
+    }
+  }
+  // A `test` ruling, an unusable one, or none at all leaves the entry
+  // `survived`: the caller writes a kill test for it.
 }
 
 /**
@@ -743,7 +822,7 @@ async function attempt(label, prompt, opts) {
 }
 
 /**
- * The cold review loop over the whole feature. Rounds run until one confirms
+ * The cold review loop over the whole change. Rounds run until one confirms
  * nothing; a round at the limit that still confirms a finding blocks. Fills
  * `reviewLog` as it goes, so a blocked run reports the review so far.
  */
@@ -770,7 +849,7 @@ async function review(chunks) {
     const confirmed = tested.filter((t) => t.fails)
     reviewLog.confirmed.push(...confirmed.map((t) => t.finding))
     if (confirmed.length === 0) return
-    // Each landing merges onto the feature branch, so findings go one at a time.
+    // Each landing merges onto the change branch, so findings go one at a time.
     for (const t of confirmed) await landFinding(t, round)
     if (round >= MAX_REVIEW_ROUNDS) {
       const open = confirmed.map((t) => `${t.finding.id}: ${t.finding.claim}`).join('\n')
@@ -813,7 +892,7 @@ async function testFindings(findings, testsShas) {
     async (f) => {
       // The named chunk's tests sha holds nothing of its implementation; an
       // unknown chunk or a missing branch falls back to the base, which holds
-      // nothing of the feature.
+      // nothing of the change.
       const testsStart = testsShas.get(f.chunk) || input.base
       return {finding: f, testsStart, blocked: await write(f, testsStart, false)}
     },
@@ -881,7 +960,7 @@ async function landFinding(t, round) {
 }
 
 /**
- * After a block, rewind the feature branch past the unfinished unit's work.
+ * After a block, rewind the change branch past the unfinished unit's work.
  * Returns whether it was rewound; a dead rewind agent does not raise a second
  * block, it adds the command to `block.detail` for the operator to run.
  */
@@ -891,13 +970,13 @@ async function rewind(block) {
   const result = await attempt(`rewind:${unit.id}`, rewindPrompt(unit), {phase: 'Build', schema: HEAD})
   const command = `git reset --hard ${unit.preMerge}`
   if (result === null) {
-    block.detail += `\nThe feature branch still holds ${noun(unit)}'s unfinished work; rewind it with: ${command}`
+    block.detail += `\nThe change branch still holds ${noun(unit)}'s unfinished work; rewind it with: ${command}`
     return false
   }
   // A rewind that ended anywhere but the sha it was given did not do its job;
   // the tip stays the last one trusted, and the operator gets the command.
   if (result.head !== unit.preMerge) {
-    block.detail += `\nThe rewind reported the feature branch at ${result.head}, not ${unit.preMerge}; check it and rewind it with: ${command}`
+    block.detail += `\nThe rewind reported the change branch at ${result.head}, not ${unit.preMerge}; check it and rewind it with: ${command}`
     return false
   }
   tip = result.head
@@ -934,7 +1013,7 @@ try {
     log(`wave: ${group.map((c) => c.id).join(', ')}`)
     await dispatchWork(group)
     // Merges run one chunk at a time: each starts from wherever the previous
-    // one left the tip, so no two agents commit on the feature branch at once.
+    // one left the tip, so no two agents commit on the change branch at once.
     for (const chunk of group) await land(chunk)
   }
 
@@ -970,22 +1049,76 @@ try {
 // only what is particular to this job.
 // ---------------------------------------------------------------------------
 
-function specPath() {
-  return `docs/sdd/${FEATURE}/spec.md`
+/** The change's own directory, which holds its note, plan, ledger and report. */
+function changeDir() {
+  return `docs/sdd/changes/${CHANGE}`
+}
+
+/** The change note: intent, non-goals, assumptions, defects. No criterion text. */
+function notePath() {
+  return `${changeDir()}/change.md`
 }
 
 function planPath() {
-  return `docs/sdd/${FEATURE}/plan.md`
+  return `${changeDir()}/plan.md`
 }
 
-/** A unit's `impl` or `tests` branch; a chunk's are `sdd/<feature>/<C>/<kind>`. */
+/** Where an agent may read what the change is held to; it may edit none of them. */
+function sources() {
+  return `specification: ${SPEC_DIR}, change note: ${notePath()}, plan: ${planPath()}`
+}
+
+/**
+ * The change's contract, as given to every agent that builds or judges it:
+ * the added and modified criteria with their text, the removed ones, the
+ * left-open lines added and the defects. A kind with no entries is left out.
+ */
+function describeContract() {
+  const parts = []
+  const section = (title, lines) => {
+    if (lines.length > 0) parts.push(`${title}:\n${lines.join('\n')}`)
+  }
+  section('Added criteria', CONTRACT.added.map((c) => `- ${c.id}: ${c.text}`))
+  section(
+    'Modified criteria (the tests must now hold the new text)',
+    CONTRACT.modified.map((c) => `- ${c.id}\n    before: ${c.before}\n    after:  ${c.after}`),
+  )
+  section('Removed criteria (no test may name them afterwards)', CONTRACT.removed.map((c) => `- ${c.id} (was: ${c.text})`))
+  section(
+    'Lines added under `## Left open on purpose` (what they name is deliberately not pinned)',
+    CONTRACT.leftOpenAdded.map((l) => `- ${l.area}: ${l.line}`),
+  )
+  section(
+    'Defects (an existing criterion the code violates, with the input that shows it; the criterion is unchanged)',
+    CONTRACT.defects.map((d) => `- ${d.id}: ${d.detail}`),
+  )
+  return `The contract of change \`${CHANGE}\`: what it changes in the system specification (${SPEC_DIR}), and the defects its note lists.\n\n${parts.join('\n\n')}`
+}
+
+/**
+ * A chunk's criteria with the text the contract gives each (the new text of a
+ * modified one); an id the contract does not carry is read from the area file.
+ */
+function criteriaOf(chunk) {
+  const text = new Map([
+    ...CONTRACT.added.map((c) => [c.id, c.text]),
+    ...CONTRACT.modified.map((c) => [c.id, c.after]),
+    ...CONTRACT.removed.map((c) => [c.id, `(removed) ${c.text}`]),
+    ...CONTRACT.defects.map((d) => [d.id, `(defect) ${d.detail}`]),
+  ])
+  return chunk.acs
+    .map((id) => `- ${id}: ${text.get(id) ?? `its text is in its area file under ${SPEC_DIR}`}`)
+    .join('\n')
+}
+
+/** A unit's `impl` or `tests` branch; a chunk's are `sdd/<change>/<C>/<kind>`. */
 function branchName(unit, kind) {
-  return unit.branches?.[kind] ?? `sdd/${FEATURE}/${unit.id}/${kind}`
+  return unit.branches?.[kind] ?? `sdd/${CHANGE}/${unit.id}/${kind}`
 }
 
 /** A review finding's `tests` or `fix` branch. */
 function findingBranch(finding, kind) {
-  return `sdd/${FEATURE}/review/${finding.id}/${kind}`
+  return `sdd/${CHANGE}/review/${finding.id}/${kind}`
 }
 
 /** What a unit is called in a prompt: "chunk C1" or "review finding R1-1". */
@@ -1006,7 +1139,7 @@ function abortNote() {
 /**
  * The commands every worktree agent runs first (design §12, decision 1). The
  * write-guard hook reads both refs: `sdd-start` says which tests existed when
- * the agent began, `sdd-base` which existed before the feature, so a test the
+ * the agent began, `sdd-base` which existed before the change, so a test the
  * implementer added in an earlier job stays its own to change.
  */
 function resetTo(target) {
@@ -1021,7 +1154,7 @@ function resetTo(target) {
 }
 
 /**
- * How an agent committing on the feature branch leaves the tree. Other agents'
+ * How an agent committing on the change branch leaves the tree. Other agents'
  * worktrees live under .claude/worktrees/ inside the repository and may
  * persist; an agent told to tidy whatever it finds would commit or delete them.
  */
@@ -1047,41 +1180,48 @@ function describeRulings(rulings) {
 }
 
 function planPrompt() {
-  return `You are planning the build of the sdd feature \`${FEATURE}\`. You work in the session's checkout, on the feature branch; do not switch branches, push, or edit ${specPath()}.
+  return `You are planning the build of the sdd change \`${CHANGE}\`. You work in the session's checkout, on the change branch; do not switch branches or push, and edit neither the specification (${SPEC_DIR}) nor the change note (${notePath()}).
 
-Read the approved spec at ${specPath()} and the codebase, then write ${planPath()} in exactly this format:
+${describeContract()}
+
+Read the change note (${notePath()}), the area files the contract touches and the codebase, then write ${planPath()} in exactly this format:
 
     ---
-    feature: ${FEATURE}
-    spec_sha256: <the output of: python3 "${input.pluginRoot}/tools/sddcheck.py" spec-hash ${FEATURE}>
+    change: ${CHANGE}
+    contract_sha256: <the output of: python3 "${input.pluginRoot}/tools/sddcheck.py" contract-hash ${CHANGE}>
     base: ${input.base}
     ---
 
     - [ ] **C1** — <title>
-      AC: AC-${FEATURE}-1, AC-${FEATURE}-2
+      AC: AC-<area>-1, AC-<area>-2
       Interface: <the public signatures this chunk exposes>
       Paths: <files this chunk is expected to touch>
       Depends on: <chunk ids, or none>
 
 One \`- [ ] **C<n>**\` line per chunk, numbered from C1, each followed by its four indented lines.
 
-- Every acceptance criterion in the spec is covered by at least one chunk; each chunk names the criteria it covers.
+- Every added, modified and removed criterion and every defect in the contract is covered by at least one chunk; each chunk's \`AC:\` line names, by id, the criteria it covers (a defect by the id of the criterion it violates). A modified or removed criterion's chunk changes or deletes the existing tests that name it and makes the code follow; a chunk may change tests only, when the code already does what its criteria say.
+- Plan nothing for a left-open line alone: it relaxes what the tests are held to and asks for no code.
 - \`Interface:\` fixes the public names and signatures the chunk exposes. An implementer and a test writer will work from it separately, neither seeing the other's work, so it must be exact enough for both.
 - \`Paths:\` is advisory. \`Depends on:\` names only earlier chunks whose interface this one uses; chunks with no dependency between them are built in parallel, so do not chain them needlessly.
-- If the project has no test runner that \`${input.testCommand}\` can run, the first chunk sets one up.
+- If the project has no test runner that \`${input.testCommand}\` can run, the first chunk sets one up. No chunk may change .sdd/config.toml: the gate fails a change that edits it.
 
-Commit plan.md alone with the subject \`chore(${FEATURE}): plan\`. Leave the working tree clean.
+Commit plan.md alone with the subject \`chore(${CHANGE}): plan\`. Leave the working tree clean.
 
 Return \`chunks\` in plan order, each as {id, title, acs, interface, paths, dependsOn, done: false}, and \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
 }
 
 function implPrompt(chunk) {
   return `${resetTo(chunk.start)}
-Implement this chunk of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}):
+Implement this chunk of the sdd change \`${CHANGE}\` (${sources()}):
 
 ${describeChunk(chunk)}
 
-Test command: \`${input.testCommand}\`. Commit your work with a subject starting \`feat(${FEATURE}):\`, then publish it with:
+${describeContract()}
+
+Make the code do what this chunk's criteria say: an added criterion's text, a modified one's new text, and for a removed one whatever the change note intends. For each defect this chunk covers, fix the code so the criterion holds for the defect's input. Never change an existing test, the specification or the change note.
+
+Test command: \`${input.testCommand}\`. Commit your work with a subject starting \`feat(${CHANGE}):\`, then publish it with:
 
     git branch -f ${branchName(chunk, 'impl')} HEAD
 
@@ -1092,11 +1232,18 @@ ${abortNote()}`
 
 function testsPrompt(chunk) {
   return `${resetTo(chunk.start)}
-Write the tests for this chunk of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}):
+Write the tests for this chunk of the sdd change \`${CHANGE}\` (${sources()}):
 
 ${describeChunk(chunk)}
 
-Your tree holds everything before this chunk and none of its implementation. Commit with a subject starting \`test(${FEATURE}):\`, then publish with:
+${describeContract()}
+
+Work from the criteria text above and the planned interface. Name each criterion your test covers by its id (\`AC-<area>-<n>\`) in the test file, as the project's tests already do; never copy a criterion's text into a file. For the criteria this chunk covers:
+- Write tests for each added criterion, and for a modified one's new text.
+- Change or delete the existing tests that name a modified or removed criterion: a modified one's tests must pin its new text, and no test may name a removed id afterwards. These, and any path the change note lists under \`## Other tests that change\`, are the only existing tests you may change.
+- For each defect, write a test that reproduces it with the input it gives, naming the criterion; it fails on the code as it stands. An existing test of that criterion may be changed if it asserted the faulty behaviour.
+
+Your tree holds everything before this chunk and none of its implementation. Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
 
     git branch -f ${branchName(chunk, 'tests')} HEAD
 
@@ -1106,12 +1253,13 @@ ${abortNote()}`
 }
 
 function mergePrompt(chunk) {
-  // --feature and --base apply the gate's history rules per branch (a test from
-  // before the feature changed without a listed behaviour change; a test the
-  // implementer owns), so a breach is caught here, while it can still be repaired.
+  // --change applies the gate's history rules per branch, measured from the
+  // note's base (a test from before the change that the contract does not
+  // license; a test the implementer owns), so a breach is caught here, while
+  // it can still be repaired.
   const check = (role, start, kind) =>
-    `    python3 "${input.pluginRoot}/tools/sddcheck.py" test-integrity --role ${role} --start ${start} --head ${branchName(chunk, kind)} --feature ${FEATURE} --base ${input.base}`
-  return `You merge ${noun(chunk)} of the sdd feature \`${FEATURE}\` onto the feature branch. You work in the session's checkout, on the feature branch, from the repository root; do not switch branches or push, and never edit a test file.
+    `    python3 "${input.pluginRoot}/tools/sddcheck.py" test-integrity --change ${CHANGE} --role ${role} --start ${start} --head ${branchName(chunk, kind)}`
+  return `You merge ${noun(chunk)} of the sdd change \`${CHANGE}\` onto the change branch. You work in the session's checkout, on the change branch, from the repository root; do not switch branches or push, and never edit a test file.
 
 1. Check both branches first, from the repository root:
 
@@ -1124,8 +1272,8 @@ ${check('test-writer', chunk.testsStart, 'tests')}
 
 2. Merge both branches, tests first, one command at a time:
 
-    git merge --no-ff -m "chore(${FEATURE}): merge ${chunk.id} tests" ${branchName(chunk, 'tests')}
-    git merge --no-ff -m "chore(${FEATURE}): merge ${chunk.id} implementation" ${branchName(chunk, 'impl')}
+    git merge --no-ff -m "chore(${CHANGE}): merge ${chunk.id} tests" ${branchName(chunk, 'tests')}
+    git merge --no-ff -m "chore(${CHANGE}): merge ${chunk.id} implementation" ${branchName(chunk, 'impl')}
 
    A branch already contained in HEAD reports "Already up to date"; that is fine. You resolve nothing, in any file. If a merge stops on a conflict, list the conflicting paths (\`git diff --name-only --diff-filter=U\`), then run \`git merge --abort\` and stop: do not run the other merge or the tests. Report \`conflict: true\`, the paths in \`conflictPaths\`, \`conflictBranch\` as \`tests\` or \`impl\` for the branch whose merge conflicted, \`testsPass: false\` and empty \`failures\`. Without a conflict, report \`conflict: false\`, empty \`conflictPaths\` and an empty \`conflictBranch\`.
 
@@ -1135,18 +1283,26 @@ ${check('test-writer', chunk.testsStart, 'tests')}
 
    \`testsPass\` is true only if it exits 0. List each failing test in \`failures\` with its failure message. If it fails with no identifiable failing test (a compile, import or collection error), report one failure whose \`test\` is \`${input.testCommand}\` and whose \`message\` is the last lines of its output.
 
+4. Whether or not you stopped early, run:
+
+    git diff --name-only ${chunk.preMerge}..HEAD
+
+   Report \`sourceChanged\`: true if it lists any path that matches none of \`test_globs\` in .sdd/config.toml and is not under docs/sdd/, otherwise false.
+
 ${ownFilesNote()} Return \`head\`: the output of \`git rev-parse HEAD\` when you finish.`
 }
 
 function arbiterPrompt(chunk, failures) {
   const list = failures.map((f, i) => `${i + 1}. ${f.test}\n   ${f.message}`).join('\n')
-  return `You are the arbiter for chunk ${chunk.id} of the sdd feature \`${FEATURE}\`. Its tests and implementation were written separately from the same spec and plan, and after merging these tests fail:
+  return `You are the arbiter for chunk ${chunk.id} of the sdd change \`${CHANGE}\`. Its tests and implementation were written separately from the same spec and plan, and after merging these tests fail:
 
 ${list}
 
 ${describeChunk(chunk)}
 
-Read the spec (${specPath()}), the plan (${planPath()}), the failing tests and the code in the session's checkout. Change nothing: no edits, no commits, no branch switches.
+${describeContract()}
+
+The spec is the contract above and, for any criterion it does not carry, the area files under ${SPEC_DIR}. Read them, the change note (${notePath()}), the plan (${planPath()}), the failing tests and the code in the session's checkout. Change nothing: no edits, no commits, no branch switches.
 
 For each failing test, give exactly one ruling:
 - \`code\`: the code departs from the spec. The implementer will fix the code.
@@ -1166,14 +1322,14 @@ function fixCodePrompt(chunk, rulings, failures) {
     .map((f) => `- ${f.test}: ${f.message}`)
     .join('\n')
   return `${resetTo(tip)}
-Repair the implementation of chunk ${chunk.id} of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). Your tree is the feature branch with the chunk's code and tests merged. The arbiter ruled that the code departs from the spec here:
+Repair the implementation of chunk ${chunk.id} of the sdd change \`${CHANGE}\` (${sources()}). Your tree is the change branch with the chunk's code and tests merged. The arbiter ruled that the code departs from the spec here:
 
 ${describeRulings(rulings)}
 
 The failing tests reported:
 ${messages}
 
-Make the spec's behaviour hold in the code; never change a test. Test command: \`${input.testCommand}\`. Commit with a subject starting \`fix(${FEATURE}):\`, then publish with:
+Make the spec's behaviour hold in the code; never change a test. Test command: \`${input.testCommand}\`. Commit with a subject starting \`fix(${CHANGE}):\`, then publish with:
 
     git branch -f ${branchName(chunk, 'impl')} HEAD
 
@@ -1184,11 +1340,11 @@ ${abortNote()}`
 
 function fixTestPrompt(chunk, rulings) {
   return `${resetTo(chunk.testsHead)}
-Repair the tests of chunk ${chunk.id} of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). Your tree is this chunk's tests branch, without its implementation. An arbiter found that a test departs from the spec:
+Repair the tests of chunk ${chunk.id} of the sdd change \`${CHANGE}\` (${sources()}). Your tree is this chunk's tests branch, without its implementation. An arbiter found that a test departs from the spec:
 
 ${describeRulings(rulings)}
 
-Make the tests pin the behaviour the spec requires for these inputs. Commit with a subject starting \`test(${FEATURE}):\`, then publish with:
+Make the tests pin the behaviour the spec requires for these inputs. Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
 
     git branch -f ${branchName(chunk, 'tests')} HEAD
 
@@ -1199,7 +1355,7 @@ ${abortNote()}`
 
 function fixConflictPrompt(chunk, paths) {
   return `${resetTo(tip)}
-Your tree is the feature branch of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). Merging your implementation of chunk ${chunk.id} onto it conflicted in:
+Your tree is the change branch of the sdd change \`${CHANGE}\` (${sources()}). Merging your implementation of chunk ${chunk.id} onto it conflicted in:
 
 ${paths.map((p) => `- ${p}`).join('\n')}
 
@@ -1207,7 +1363,7 @@ Your earlier branch conflicts with the tip: this is the one job in which your ro
 
     git merge ${branchName(chunk, 'impl')}
 
-Resolve the conflicts in source files only, keeping both sides' intent. Never edit a test file: if a conflict is in a test path, run \`git merge --abort\` and return \`aborted: true\` naming the path. Run \`${input.testCommand}\`, then commit the merge with a subject starting \`fix(${FEATURE}):\` and publish with:
+Resolve the conflicts in source files only, keeping both sides' intent. Never edit a test file: if a conflict is in a test path, run \`git merge --abort\` and return \`aborted: true\` naming the path. Run \`${input.testCommand}\`, then commit the merge with a subject starting \`fix(${CHANGE}):\` and publish with:
 
     git branch -f ${branchName(chunk, 'impl')} HEAD
 
@@ -1218,19 +1374,19 @@ ${abortNote()}`
 
 function replanPrompt(chunk, rulings) {
   // The one agent outside a worktree that is told to reset: it rewinds the
-  // feature branch to the tip before this chunk's merges (see `preMerge`),
+  // change branch to the tip before this chunk's merges (see `preMerge`),
   // which discards only this chunk's failed work.
-  return `You work in the session's checkout, on the feature branch; do not switch branches, push, or edit ${specPath()}. First, discard chunk ${chunk.id}'s failed merges from the feature branch by running exactly:
+  return `You work in the session's checkout, on the change branch; do not switch branches or push, and edit neither the specification (${SPEC_DIR}) nor the change note (${notePath()}). First, discard chunk ${chunk.id}'s failed merges from the change branch by running exactly:
 
     git reset --hard ${chunk.preMerge}
 
-The planned interface of chunk ${chunk.id} of the sdd feature \`${FEATURE}\` is wrong. The arbiter ruled:
+The planned interface of chunk ${chunk.id} of the sdd change \`${CHANGE}\` is wrong. The arbiter ruled:
 
 ${describeRulings(rulings)}
 
 ${describeChunk(chunk)}
 
-Then amend this chunk's entry in ${planPath()} so the spec can be met through its interface. Change only this chunk: keep its id, its acceptance criteria and its \`Depends on:\` line, and leave its checkbox unticked. Commit plan.md alone with the subject \`chore(${FEATURE}): amend plan for ${chunk.id}\`. Leave the working tree clean.
+Then amend this chunk's entry in ${planPath()} so the spec can be met through its interface. Change only this chunk: keep its id, its acceptance criteria and its \`Depends on:\` line, and leave its checkbox unticked. Commit plan.md alone with the subject \`chore(${CHANGE}): amend plan for ${chunk.id}\`. Leave the working tree clean.
 
 Return \`chunk\`: the amended chunk as {id, title, acs, interface, paths, dependsOn, done: false}, and \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
 }
@@ -1238,7 +1394,7 @@ Return \`chunk\`: the amended chunk as {id, title, acs, interface, paths, depend
 function rewindPrompt(unit) {
   // Non-isolated and told to reset, like replan: it discards only the work of
   // the chunk or finding being landed, which is everything after its preMerge.
-  return `The build of the sdd feature \`${FEATURE}\` has stopped while ${noun(unit)} was unfinished. You work in the session's checkout, on the feature branch; do not switch branches or push. Discard its unfinished work by running exactly:
+  return `The build of the sdd change \`${CHANGE}\` has stopped while ${noun(unit)} was unfinished. You work in the session's checkout, on the change branch; do not switch branches or push. Discard its unfinished work by running exactly:
 
     git reset --hard ${unit.preMerge}
 
@@ -1251,26 +1407,51 @@ Return \`head\`: the output of \`git rev-parse HEAD\` afterwards.`
  * earlier, unfinished attempt at this chunk left in the ledger.
  */
 function closePrompt(chunk, entries) {
-  return `Close chunk ${chunk.id} of the sdd feature \`${FEATURE}\`. You work in the session's checkout, on the feature branch; do not switch branches or push.
+  return `Close chunk ${chunk.id} of the sdd change \`${CHANGE}\`. You work in the session's checkout, on the change branch; do not switch branches or push.
 
 In ${planPath()}, change the line \`- [ ] **${chunk.id}**\` to \`- [x] **${chunk.id}**\` and change nothing else in the file.
 
-In docs/sdd/${FEATURE}/sabotage.json (create it as {"entries": []} if it does not exist), remove every entry of the \`entries\` array whose \`"chunk"\` is \`"${chunk.id}"\`, keep all other entries as they are, and append these:
+In ${changeDir()}/sabotage.json (create it as {"entries": []} if it does not exist), remove every entry of the \`entries\` array whose \`"chunk"\` is \`"${chunk.id}"\`, keep all other entries as they are, and append these:
 
 ${JSON.stringify(entries, null, 2)}
 
-Commit both files together with the subject \`chore(${FEATURE}): close ${chunk.id}\`. The gate fails on uncommitted files. ${ownFilesNote()}
+Commit both files together with the subject \`chore(${CHANGE}): close ${chunk.id}\`. The gate fails on uncommitted files. ${ownFilesNote()}
 
 Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
 }
 
 // The command a sabotage agent runs after each planted edit. With a focused
-// command it is run over every test file the feature has added or changed so
+// command it is run over every test file the change has added or changed so
 // far, not the whole suite: an edit that only an unrelated test would notice is
 // then reported as not caught, which costs an extra test, never a missed gap.
 function sabotageCommand() {
   if (!FOCUSED) return `Test command: \`${input.testCommand}\`.`
-  return `Test command for this job: \`${FOCUSED}\`, with \`{files}\` replaced by the feature's test files, space-separated: the paths \`git diff --name-only ${input.base}..${tip}\` lists that match \`test_globs\` in .sdd/config.toml and still exist. Work that list out once and use the same command for every run. The project's whole test command (\`${input.testCommand}\`) has already passed on this tree; do not run it.`
+  return `Test command for this job: \`${FOCUSED}\`, with \`{files}\` replaced by the change's test files, space-separated: the paths \`git diff --name-only ${input.base}..${tip}\` lists that match \`test_globs\` in .sdd/config.toml and still exist. Work that list out once and use the same command for every run. The project's whole test command (\`${input.testCommand}\`) has already passed on this tree; do not run it.`
+}
+
+/**
+ * Where a saboteur plants. Normally the source files the chunk's merges
+ * changed. A chunk whose merges changed no source file (a reworded criterion,
+ * or one added for behaviour the code already has: its diff holds tests only)
+ * has no diff to plant in, so the saboteur plants in the source files its
+ * Paths name, and only in code carrying the behaviour its criteria describe
+ * (design §7.6).
+ */
+function plantWhere(chunk) {
+  if (chunk.sourceChanged === false) {
+    return `This chunk's merges changed no source file: its diff holds tests only. Plant edits in the source files its Paths line names, leaving out test files (\`test_globs\` in .sdd/config.toml) and everything under docs/sdd/:
+
+${chunk.paths.map((path) => `    ${path}`).join('\n')}
+
+and only in code that carries the behaviour its criteria describe:
+
+${criteriaOf(chunk)}`
+  }
+  return `The chunk's changed files are those this command lists:
+
+    git diff --name-only ${chunk.preMerge}..${tip}
+
+leaving out test files (\`test_globs\` in .sdd/config.toml) and everything under docs/sdd/. Plant edits only in the remaining source files.`
 }
 
 function sabotagePrompt(chunk) {
@@ -1284,13 +1465,9 @@ Report each mutant it says survived as one edit with \`caught: false\`, describe
 `
     : ''
   return `${resetTo(tip)}
-Check whether the tests notice breakage in chunk ${chunk.id} of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). Your tree is the feature branch with the chunk merged and its tests passing.
+Check whether the tests notice breakage in chunk ${chunk.id} of the sdd change \`${CHANGE}\` (${sources()}). Your tree is the change branch with the chunk merged and its tests passing.
 
-The chunk's changed files are those this command lists:
-
-    git diff --name-only ${chunk.preMerge}..${tip}
-
-leaving out test files (\`test_globs\` in .sdd/config.toml) and everything under docs/sdd/. Plant edits only in the remaining source files.
+${plantWhere(chunk)}
 
 ${sabotageCommand()} Run it once on the clean tree first. Report \`baselinePassed\`: true only if it exits 0. If it does not, put its last lines in \`baselineOutput\`, plant nothing and return no edits; otherwise \`baselineOutput\` may be empty.
 ${mutation}
@@ -1299,13 +1476,19 @@ Return every edit you planted in \`edits\`, each as {behaviour, caught, crashed}
 
 function classifyPrompt(chunk, survivors) {
   const list = survivors.map((e) => `- ${e.id}: ${e.behaviour}`).join('\n')
-  return `You judge edits the test suite did not notice in chunk ${chunk.id} of the sdd feature \`${FEATURE}\`. A saboteur planted each edit in the chunk's code, ran the test command, and no test failed. Each is described as behaviour:
+  return `You judge edits the test suite did not notice in chunk ${chunk.id} of the sdd change \`${CHANGE}\`. A saboteur planted each edit in the chunk's code, ran the test command, and no test failed. Each is described as behaviour:
 
 ${list}
 
-Read the spec (${specPath()}), the plan (${planPath()}) and the code in the session's checkout. Change nothing: no edits, no commits, no branch switches.
+${describeContract()}
 
-Give one ruling per id. \`equivalent: true\` only when the change described cannot alter any result the spec cares about, for any input; \`reason\` then says why, in terms of behaviour. Otherwise \`equivalent: false\` with an empty \`reason\`, and a test will be written for it. When in doubt, it is not equivalent.`
+The specification is every area file under ${SPEC_DIR}: its criteria, and its \`## Left open on purpose\` section, which names aspects the project deliberately does not pin. Read them, the change note (${notePath()}), the plan (${planPath()}) and the code in the session's checkout. Change nothing: no edits, no commits, no branch switches.
+
+Give one ruling per id, with \`reason\` and \`question\` always present (empty when not asked for):
+- \`equivalent\`: the change described alters no result a caller could observe, for any input, or only something a \`## Left open on purpose\` line names. \`reason\` says why, in terms of behaviour (naming the line, if one applies).
+- \`unspecified\`: a caller could observe the change, and the specification neither requires nor releases the behaviour it alters: no criterion decides it and no left-open line names it. \`question\` is the question the operator must settle, in plain words (for example, what result a given input should have); \`reason\` may say what was looked at. No test is written; the specification will be amended.
+- \`test\`: a criterion requires the behaviour the change breaks. A test will be written for it; \`reason\` may name the criterion.
+When in doubt between \`equivalent\` and the others, it is not equivalent; when a criterion can fairly be read to decide the behaviour, it is \`test\`.`
 }
 
 function killTestPrompt(chunk, e, round) {
@@ -1314,13 +1497,13 @@ function killTestPrompt(chunk, e, round) {
       ? '\nA test added for this earlier did not catch the change when it was planted again; pin the behaviour more precisely.\n'
       : ''
   return `${resetTo(chunk.testsHead)}
-Add a test to chunk ${chunk.id} of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). Your tree is this chunk's tests branch, without its implementation. Someone changed the chunk's code like this and no test noticed:
+Add a test to chunk ${chunk.id} of the sdd change \`${CHANGE}\` (${sources()}). Your tree is this chunk's tests branch, without its implementation. Someone changed the chunk's code like this and no test noticed:
 
     ${e.behaviour}
 
 Write a test that pins the behaviour the spec requires here, so that this change would fail it.
 ${again}
-Commit with a subject starting \`test(${FEATURE}):\`, then publish with:
+Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
 
     git branch -f ${branchName(chunk, 'tests')} HEAD
 
@@ -1331,20 +1514,24 @@ ${abortNote()}`
 
 function verifyKillPrompt(chunk, e) {
   return `${resetTo(tip)}
-Your tree is the feature branch of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}) with chunk ${chunk.id} merged, including a test just added to catch this change, which the suite earlier failed to notice:
+Your tree is the change branch of the sdd change \`${CHANGE}\` (${sources()}) with chunk ${chunk.id} merged, including a test just added to catch this change, which the suite earlier failed to notice:
 
     ${e.behaviour}
 
 ${sabotageCommand()} First run it once on the clean tree. Report \`baselinePassed\`: true only if it exits 0; if it does not, plant nothing and return \`caught: false\`.
 
-The chunk's source files are among those \`git diff --name-only ${chunk.preMerge}..${tip}\` lists. Plant that one change again, and only it, then run the same command again, then restore the file (\`git checkout -- <file>\`) and check no tracked changes remain.
+${
+  chunk.sourceChanged === false
+    ? `The chunk changed no source file; the change was planted in one of the source files its Paths line names (${chunk.paths.join(', ')}).`
+    : `The chunk's source files are among those \`git diff --name-only ${chunk.preMerge}..${tip}\` lists.`
+} Plant that one change again, and only it, then run the same command again, then restore the file (\`git checkout -- <file>\`) and check no tracked changes remain.
 
 Return \`caught\`: true only if a test failed with the change in place. A crash before any test runs is not a catch. Commit nothing and publish no branch.`
 }
 
 function refsPrompt(chunks) {
   const list = chunks.map((c) => `- ${c.id}: ${branchName(c, 'tests')}`).join('\n')
-  return `Report the commit each of these branches of the sdd feature \`${FEATURE}\` points to. You work in the session's checkout; change nothing and never switch branches.
+  return `Report the commit each of these branches of the sdd change \`${CHANGE}\` points to. You work in the session's checkout; change nothing and never switch branches.
 
 ${list}
 
@@ -1365,7 +1552,11 @@ Earlier rounds of this review settled these claims. They are settled: do not rai
 ${earlier.join('\n')}
 `
       : ''
-  return `Review the sdd feature \`${FEATURE}\` cold. Its spec is ${specPath()}. The change is everything from ${input.base}, where the feature branch left main, to ${tip}, the feature-branch tip:
+  return `Review the sdd change \`${CHANGE}\` cold. Its spec is the contract below together with the system specification (${SPEC_DIR}); its note is ${notePath()}. The change is everything from ${input.base}, the note's base, where the change branch started, to ${tip}, the change-branch tip:
+
+${describeContract()}
+
+The diff:
 
     git diff ${input.base}..${tip}
 
@@ -1389,14 +1580,14 @@ function findingTestPrompt(finding, testsStart, retry) {
     ? `\nYour previous test for this did not load: it errored before it ran. Rewrite that same file (the one whose name carries \`${file}\`) so that the test is collected and runs.\n`
     : ''
   return `${resetTo(testsStart)}
-A reviewer of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}) reports that the code does not do what the spec requires:
+A reviewer of the sdd change \`${CHANGE}\` (${sources()}) reports that the code does not do what the spec requires:
 
 ${describeFinding(finding)}
 
 ${again}
 Your tree does not hold the code this is about. Write a test that pins the behaviour the spec requires for this input, so that it fails if the report is right and passes if the code already does what the spec requires.
 
-Put it in one new test file of its own whose name carries \`${file}\` (for example \`test_${file}\` with the project's usual extension), in a place the project's \`test_globs\` (in .sdd/config.toml) collect. Change no existing file. Commit with a subject starting \`test(${FEATURE}):\`, then publish with:
+Put it in one new test file of its own whose name carries \`${file}\` (for example \`test_${file}\` with the project's usual extension), in a place the project's \`test_globs\` (in .sdd/config.toml) collect. Change no existing file. Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
 
     git branch -f ${findingBranch(finding, 'tests')} HEAD
 
@@ -1408,9 +1599,9 @@ ${abortNote()}`
 function findingRunPrompt(finding) {
   const branch = findingBranch(finding, 'tests')
   return `${resetTo(tip)}
-Run one new test against the feature branch of the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). In your worktree, merge the branch that holds it:
+Run one new test against the change branch of the sdd change \`${CHANGE}\` (${sources()}). In your worktree, merge the branch that holds it:
 
-    git merge --no-ff -m "chore(${FEATURE}): try ${finding.id} test" ${branch}
+    git merge --no-ff -m "chore(${CHANGE}): try ${finding.id} test" ${branch}
 
 If the merge conflicts, run \`git merge --abort\` and return \`conflict: true\` and \`fails: false\`. Otherwise list the test files that branch added or changed (\`git diff --name-only HEAD^1 HEAD\`) and run only those tests, the way \`${input.testCommand}\` runs tests. Change no file.
 
@@ -1436,13 +1627,13 @@ ${failed.failures.map((x) => `- ${x.test}: ${x.message}`).join('\n')}`
 
 and take it out again before you commit, with \`git diff HEAD...${tests} | git apply -R\`.`
   return `${resetTo(tip)}
-Fix the sdd feature \`${FEATURE}\` (spec: ${specPath()}, plan: ${planPath()}). A cold review reported, and a test confirmed, that the code does not do what the spec requires:
+Fix the sdd change \`${CHANGE}\` (${sources()}). A cold review reported, and a test confirmed, that the code does not do what the spec requires:
 
 ${describeFinding(finding)}
 
 ${bring}
 
-Make that test and the whole test command (\`${input.testCommand}\`) pass by changing source files only; never change or commit a test file. Commit with a subject starting \`fix(${FEATURE}):\`, then publish with:
+Make that test and the whole test command (\`${input.testCommand}\`) pass by changing source files only; never change or commit a test file. Commit with a subject starting \`fix(${CHANGE}):\`, then publish with:
 
     git branch -f ${branchName(unit, 'impl')} HEAD
 
