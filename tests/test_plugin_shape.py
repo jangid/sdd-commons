@@ -307,14 +307,14 @@ class SkillShapeTest(unittest.TestCase):
         flat = " ".join(text.split())
         # A failed gate with every area ticked must not loop.
         failed = " ".join(paragraph_with(text, "Every area ticked and `fail`").split())
-        self.assertIn("A coverage, test or integrity failure (a changed source file, a "
-                      "config edit) is not repaired automatically", failed)
+        self.assertIn("A coverage, test or integrity failure (for example a changed source "
+                      "file or a config edit) is not repaired automatically", failed)
         self.assertIn("never re-run the gate unchanged", failed)
         # Settling open entries is followed by the gate again, not by a stop.
-        self.assertIn("then the gate is run again", failed)
+        self.assertIn("once they are settled, run the gate again", failed)
         # A config edit after the base fails the gate; the skill says so up front.
-        self.assertIn("edits the config (`focused_test_command` too)", flat)
-        self.assertIn("only a branch rewrite puts the edit first", flat)
+        self.assertIn("edits `.sdd/config.toml` at all, adding `focused_test_command` included", flat)
+        self.assertIn("placed before the base only by rewriting the branch", flat)
         # Open entries are read from the ledger, not only from this run's result, and
         # settled before the gate; the ledger edit has its own subject.
         self.assertIn("read every open entry of `docs/sdd/changes/backfill/sabotage.json`", flat)
@@ -501,15 +501,15 @@ class SkillShapeTest(unittest.TestCase):
         text = " ".join(skill_text("spec").split())  # line breaks read as spaces
         self.assertIn("docs/sdd/runs/<run>/plan.md", text)
         self.assertIn("| Change | Scope | Source | Depends on | Defects |", text)
-        self.assertIn("the last cell the ids the change may fix as `## Defects` entries, "
-                      "or `none`", text)
+        self.assertIn("A row's `Defects` cell names the criteria that change may fix as "
+                      "`## Defects` entries (their ids), or `none`", text)
         # The first change's branch: named after it, made at the plan's commit, and
         # sdd:run switches to it rather than making another.
-        self.assertIn("create the branch named after that change there, then spec one "
-                      "change in this conversation", text)
+        self.assertIn("create the branch named after it at the plan's commit and switch "
+                      "to it; then spec one change in this conversation", text)
         run = " ".join(skill_text("run").split())
-        self.assertIn("(for the first, the plan's commit on `<run>`; `sdd:spec` may have "
-                      "made it)", run)
+        self.assertIn("The first change's branch starts at the plan's commit on the branch "
+                      "`<run>`; `sdd:spec` may already have created it there", run)
         self.assertIn("ask the operator to confirm", text)
         self.assertIn("spec one change in this conversation", text)
         self.assertIn("sdd:run <run>", text)
@@ -542,9 +542,10 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("docs/sdd/runs/<run>/plan.md", plan)
         self.assertIn("status: approved", plan)
         # A draft plan is not under way: shown for approval, never executed.
-        self.assertIn("a plan still `status: draft` (`status` says `awaiting approval`) "
-                      "is shown to them for approval, never executed", plan)
-        self.assertIn("`awaiting approval` to step 1", flat)
+        draft = " ".join(paragraph_with(text, "A plan still at `status: draft`").split())
+        self.assertIn("(`status` reports its run as `awaiting approval`) is not executed: "
+                      "show it to the operator and ask for that yes", draft)
+        self.assertIn("`awaiting approval` goes to step 1", flat)
         # Stacking: each change branches from the tip of the one before it.
         self.assertIn("tip of the last change that passed", flat)
 

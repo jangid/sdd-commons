@@ -10,8 +10,14 @@ cannot settle to the operator, and hands the verdict to the gate. Never edit
 code or tests here, never settle a dispute or a gap on the operator's behalf,
 and never push. The marker is written last, only after `gate backfill` passes:
 until then `sdd:status` reads `migrating`. The gate fails a backfill whose
-range changes any source file or edits the config (`focused_test_command` too):
-the base cannot pass the derived areas; only a branch rewrite puts the edit first.
+range changes any source file: the code is tested as it stands.
+
+The gate also fails a backfill whose range edits `.sdd/config.toml` at all,
+adding `focused_test_command` included, and the backfill's base cannot move
+forward past the derived areas (they are its delta). So the commands are set
+before the base, in `sdd:migrate`'s first step; a config edit made later can be
+placed before the base only by rewriting the branch, which is the operator's
+call.
 
 ## Before launching
 
@@ -31,7 +37,8 @@ These refusals come first and change nothing tracked; refuse unless each holds:
    fails, first add `.claude/worktrees/` to `git rev-parse --git-path
    info/exclude`; then `git status --porcelain -- . ':(exclude).claude/worktrees'`
    prints nothing.
-5. **The test command passes** on `HEAD`, and **the Workflow tool is available**.
+5. **The test command passes** on `HEAD` (every dispute would otherwise be the
+   suite's own failure), and **the Workflow tool is available**.
 6. **No dead run left work behind.**
    `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" unfinished backfill`. Exit
    1: show its `git reset --hard <boundary>` for the operator to run (never you).
@@ -87,18 +94,19 @@ and `## Expected failures` only), show them, and on the operator's clear yes set
 `status: approved`, `approved_by: operator` and the new `contract_sha256:` from
 `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash backfill`;
 commit as `docs(backfill): approve`. Then write that hash into `plan.md`,
-untick the chunk of every area an answer touched (its close redoes its tests
-and entries), add a chunk for a new area, delete the chunk line, area file and
-index line of an area whose criteria were all ruled wrong, and commit as
-`chore(backfill): amend plan`. Launch again; repeat until `done`.
+untick the chunk of every area an answer touched (its tests and ledger entries
+are redone at its close), add a chunk for a new area, delete the chunk line,
+area file and index line of an area whose criteria were all ruled wrong, and
+commit as `chore(backfill): amend plan`. Launch again; repeat until `done`.
 
 ## After a failed gate
 
 Every area ticked and `fail`: read the report's `## Gate`. Open sabotage entries
-are settled as above (reopening an area where an answer changed it), then the
-gate is run again (below). A coverage, test or integrity failure (a changed
-source file, a config edit) is not repaired automatically: show it to the
-operator, who decides what to amend, and stop; never re-run the gate unchanged.
+are settled as above (reopening an area where an answer changed it); once they
+are settled, run the gate again ("Report, gate" below). A coverage, test or
+integrity failure (for example a changed source file or a config edit) is not
+repaired automatically: show it to the operator, who decides what to amend, and
+stop; never re-run the gate unchanged.
 
 ## Report, gate, then `docs/.sdd-version`
 
@@ -107,10 +115,11 @@ operator, who decides what to amend, and stop; never re-run the gate unchanged.
    `## Counts`, `## Sabotage`, `## Unspecified behaviour`, `## Known limits`,
    `## Gate` placeholder), plus `## Expected failures`: each test so marked, its
    criterion, and that a later change takes it as a `## Defects` entry.
-2. **Run the gate**: `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" gate backfill`.
-   Its probe runs the whole test command once per test file naming a derived
-   criterion (it lists them first): tell the operator how many, and run it in
-   the background when that may pass ten minutes.
+2. **Run the gate**:
+   `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" gate backfill`. Its probe
+   runs the whole test command once per test file naming a derived criterion
+   (it lists them first): tell the operator how many, and run it in the
+   background when that may pass ten minutes.
 3. **Commit** the report as `chore(backfill): gate`, and relay the gate's output.
 4. **Only when the gate passes**, write `6` to `docs/.sdd-version` and stage by
    name every uncommitted path of the migration's own outputs (as `sdd:migrate`

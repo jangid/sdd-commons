@@ -8,9 +8,10 @@ description: Drives the changes of an approved run plan (docs/sdd/runs/<run>/pla
 A run is several changes planned from one input, driven in order in this main
 session: the operator approves the run plan once, then the run specs, approves,
 builds and gates each change, stopping where the ask rule needs a person. All
-state is files and git, so `sdd:run <run>` resumes from disk. It never pushes and
-never opens a pull request; neither it nor a build agent edits `.sdd/config.toml`
-during a change; criterion text goes nowhere but `docs/sdd/spec/<area>.md`.
+state is files and git, so `sdd:run <run>` resumes from disk. The run never
+pushes and never opens a pull request; neither it nor a build agent edits
+`.sdd/config.toml` during a change; no criterion text goes anywhere but
+`docs/sdd/spec/<area>.md`.
 
 ## The ask rule
 
@@ -33,8 +34,9 @@ answer (one changing what the plan did not name, or a change 3.4 cannot
 approve) is the operator's: the message names `sdd:spec <change>` (record the
 answer and approve, `approved_by: operator`), then `sdd:run <run>`; on resume
 the newer approval commit sends a `blocked` change to the build. A pause stops
-the whole run at that change, whatever the later ones depend on: ids are handed
-out along the stacked line, so a later change could mint a paused one's ids.
+the whole run at that change, whatever the later ones depend on: criterion
+numbers are handed out along the stacked line, so a change built past a paused
+one could mint the same id for a different criterion.
 
 ## 1. The plan
 
@@ -44,8 +46,10 @@ Depends on | Defects |` table in build order. Given an input document, not a run
 name, write and approve the plan as `sdd:spec` says under "When the input holds
 more than one change" (the branch `<run>`, any set-up, `docs(<run>): plan run`),
 not specing the first change by hand. Only the operator's clear yes approves a
-plan, the run's first human gate: a plan still `status: draft` (`status` says
-`awaiting approval`) is shown to them for approval, never executed.
+plan: the run's first human gate.
+
+A plan still at `status: draft` (`status` reports its run as `awaiting
+approval`) is not executed: show it to the operator and ask for that yes.
 
 ## 2. Where the run stands
 
@@ -54,18 +58,22 @@ Refuse unless the project is its repository's root, `docs/.sdd-version` is
 branch of the last change in the table that has one (`git rev-parse --verify
 --quiet refs/heads/<change>`), else the run's branch `<run>`. Run
 `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" status`: in its
-`run\t<run>\t<position>` line, `done` goes to step 4, `awaiting approval` to
-step 1, an error is relayed and stops the run, and a change is the one to drive.
-Pick up step 3 at its phase (its own line): no note, 3.1; `draft`, 3.2 with the operator's
+`run\t<run>\t<position>` line, `done` goes to step 4, `awaiting approval` goes
+to step 1, an error is relayed and stops the run, and a change is the one to
+drive (its own line gives its phase).
+Pick up step 3 at that phase: no note, 3.1; `draft`, 3.2 with the operator's
 answer (3.4 once the branch holds `docs(<change>): cold check`); `approved`,
 `plan-stale`, `building` or `built`, 3.5; `approval-stale`, 3.4; `fail`, 3.6;
 `blocked`, 3.6, but 3.5 when an approval commit is newer than the report's.
 
-## 3. Each change, in plan order, once the one before has reached `pass`
+## 3. Each change, in plan order
 
+Each change starts only after the one before it has reached `pass`.
 1. **Branch.** Switch to the branch named after the change, creating it from
-   the tip of the last change that passed (for the first, the plan's commit on
-   `<run>`; `sdd:spec` may have made it) if it does not exist. One stacked line.
+   the tip of the last change that passed if it does not exist. The first
+   change's branch starts at the plan's commit on the branch `<run>`; `sdd:spec`
+   may already have created it there, in which case switch to it. Changes are
+   stacked in one line.
 2. **Draft** the change as `sdd:spec` would, within the plan's heading for it,
    `base:` the commit the branch left from. Answer each question under the ask
    rule and record every answer, with what settles it, under `## Assumptions`.
@@ -79,11 +87,14 @@ answer (3.4 once the branch holds `docs(<change>): cold check`); `approved`,
    modifies or removes only criteria the plan named for this change and adds
    only in areas the plan named; it adds no `## Left open on purpose` line the
    plan did not name; every `## Defects` entry names a criterion the plan named
-   as a defect for this change (its `Defects` cell); no question under the ask
-   rule is open; the cold check's findings were resolved without changing what
-   the plan intended; `## Other tests that change` is `None.`. Otherwise pause.
-   When they hold, approve as `sdd:spec`'s "Approval" says, `base:` unmoved (the
-   hash covers it): set `status: approved` and `approved_by: run`, write what
+   as a defect for this change (in its row's `Defects` cell), since a defect
+   licenses changing the tests that name it; no question under the ask rule is
+   open; the cold check's findings were resolved without changing what the
+   plan intended; `## Other tests that change` is `None.` (the gate fails a
+   run's approval of a change that lists any). Otherwise pause. When they
+   hold, approve as
+   `sdd:spec`'s "Approval" says, `base:` already written and unmoved (the hash
+   covers it): set `status: approved` and `approved_by: run`, write what
    `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash <change>`
    prints as `contract_sha256: <hex>`, and commit the area files, index and
    note by name as `docs(<change>): approve`.

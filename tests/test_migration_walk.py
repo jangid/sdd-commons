@@ -208,8 +208,10 @@ class MigratedDraftTests(unittest.TestCase):
 
     def test_sdd_spec_says_how_to_pick_such_a_draft_up(self):
         spec = " ".join((ROOT / "plugins/sdd/skills/spec/SKILL.md").read_text().split())
-        self.assertIn("A draft `sdd:migrate` laid out (no `base:`, criteria under `## Notes`)", spec)
-        self.assertIn("move each criterion into its area (below), delete it here, and write `base:`", spec)
+        self.assertIn("**A draft change laid out by `sdd:migrate`** has no `base:` and keeps "
+                      "its criteria under `## Notes`", spec)
+        self.assertIn("move each of those criteria into its area file", spec)
+        self.assertIn("delete their text from the note, and write `base:`", spec)
 
 
 if __name__ == "__main__":

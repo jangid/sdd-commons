@@ -21,6 +21,7 @@ The project must be the root of its git repository (`git rev-parse
   layout. Stop and point to `sdd:migrate`.
 - **No marker.** Detect the test command and where source and tests live
   (Makefile, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`) and propose:
+
   ```toml
   test_command = "make test"
   source_globs = ["src/**"]
@@ -28,9 +29,11 @@ The project must be the root of its git repository (`git rev-parse
   mutation_command = ""        # optional diff-scoped mutation tool; empty means none
   focused_test_command = ""    # optional, for a slow suite: e.g. "pytest {files}"
   ```
+
   If a tracked file (`git ls-files`) matches the source globs, the project has
-  code but has never used sdd: write nothing; stop and point to `sdd:migrate`.
-  Otherwise the project is set up once its branch exists (next section).
+  code but has never used sdd: stop and point to `sdd:migrate`, which derives
+  a specification of what exists first; write nothing. Otherwise the project
+  is set up once its branch exists (next section).
 
 ## The branch, and set-up
 
@@ -50,18 +53,21 @@ any change is written. Propose the changes in build order (a name, one line of
 scope, the parts of the source each covers, what it depends on) and ask the
 operator to confirm or change the list. Write `docs/sdd/runs/<run>/plan.md`:
 frontmatter `run: <run>`, `status: draft`, `base: <sha>`; the source's path
-(offer to copy one from outside the repository in); a table `| Change | Scope |
-Source | Depends on | Defects |`, the last cell the ids the change may fix as
-`## Defects` entries, or `none`; under a heading per change the criteria it
-intends to add, modify or remove, one plain line each (ids for existing
-criteria, areas for new ones); the assumptions; and what in the source no change
-covers. It holds no status per change: that is read from disk. On a clear yes
-set `status: approved` and commit it on the run's branch as `docs(<run>): plan
-run`; in a new project set-up is the first commit on the run's branch and the
-plan follows it. The run plan's `base:` is the commit the plan is committed on
-top of, and the run's first change branches from the plan's commit: create the
-branch named after that change there, then spec one change in this
-conversation, that first one; `sdd:run <run>` is the unattended route for the rest.
+(offer to copy one from outside the repository in); a table
+`| Change | Scope | Source | Depends on | Defects |`; under a heading per change the
+criteria it intends to add, modify or remove, one plain line each (ids for
+existing criteria, areas for new ones); the assumptions; and what in the source
+no change covers. A row's `Defects` cell names the criteria that change may fix
+as `## Defects` entries (their ids), or `none`: `sdd:run` approves no other
+defect itself. It holds no status per change: that is read from disk. On a
+clear yes set `status: approved` and commit it on the run's branch as
+`docs(<run>): plan run`; in a new project set-up is the first commit on the
+run's branch and the plan follows it. The run plan's `base:` is the commit the
+plan is committed on top of, and the run's first change branches from the
+plan's commit. To spec that first change now, create the branch named after it
+at the plan's commit and switch to it; then spec one change in this
+conversation, the first in the table, on that branch. `sdd:run <run>` is the
+unattended route for the rest.
 
 ## The change note
 
@@ -72,9 +78,12 @@ leaves its parent); then `## Intent`, `## Non-goals`, `## Assumptions` (each
 decision taken without asking and what it rests on, or `None.`), `## Defects`
 (each item naming one criterion id and the input that shows it, or `None.`),
 `## Other tests that change` (paths of old tests naming no criterion that the
-change must alter, or `None.`), and notes. It holds no criterion text. A draft
-`sdd:migrate` laid out (no `base:`, criteria under `## Notes`): on its branch,
-move each criterion into its area (below), delete it here, and write `base:`.
+change must alter, or `None.`), and notes. It holds no criterion text.
+
+**A draft change laid out by `sdd:migrate`** has no `base:` and keeps its
+criteria under `## Notes`. On picking one up, on its own branch: move each of
+those criteria into its area file as "Editing the specification" says, delete
+their text from the note, and write `base:` as above.
 
 ## Editing the specification
 
@@ -113,8 +122,8 @@ and note by name as `docs(<change>): approve`: the first human gate, before
 `sdd:build`. No build agent edits the specification or note.
 
 **Amending an approved change** (the operator's wish, a build's `spec` question
-or an `## Unspecified behaviour` entry, settled by a new criterion or a `## Left
-open on purpose` line): first set the note's `status: draft`, then edit as above;
-passed or not, it reads `draft` (`blocked` while a blocked report stands) until
-approved again the same way, which writes the new hash; the build then extends
-the plan if the amendment only adds, else re-plans.
+or an `## Unspecified behaviour` entry, settled by a new criterion or a
+`## Left open on purpose` line): first set the note's `status: draft`, then edit
+as above; passed or not, it reads `draft` (`blocked` while a blocked report
+stands) until approved again the same way, which writes the new hash; the build
+then extends the plan if the amendment only adds, else re-plans.
