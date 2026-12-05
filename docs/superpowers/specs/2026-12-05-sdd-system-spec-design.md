@@ -254,10 +254,17 @@ changes:
    approval (the hash), and neither role may edit them. The id rules of §7.2
    are checked here. One more licence exists, for the change named `backfill`
    only (§8.3): a `test(backfill):` commit may change an existing test file
-   if the change deletes no line and every line it adds is a comment-only
-   line containing a criterion token (after leading whitespace it starts with
-   `#`, `//`, `--`, `;`, `%`, `/*` or `*`). The checker enforces that shape,
-   so annotating a test cannot alter what it tests.
+   if the change deletes no line and every line it adds holds nothing but a
+   line-comment marker (`#`, `//`, `--`, `;` or `%`) followed by criterion
+   tokens separated by spaces or commas. Block-comment markers and
+   preprocessor lines therefore never qualify. The checker enforces that
+   shape. One known gap remains: such a line added inside a multi-line string
+   literal changes that string.
+   Two further rules close routes around the check: a merge commit in the
+   range with a parent that does not descend from the base is a finding (it
+   could carry an old version of a test in unseen), and `.sdd/config.toml`,
+   where it existed at the base, may not change in the range (narrowing the
+   test globs would take a test out of the check's sight).
 4. **Sabotage.** Unchanged, plus: no entry left `unspecified` (§7.6).
 
 The approved-state checks become: `status: approved`, `contract_sha256`
