@@ -31,12 +31,18 @@ export const meta = {
 //   Plan      `args.chunks === null` → the `plan` agent writes and commits
 //             plan.md and returns the chunks. Chunks marked `done` are skipped.
 //             With `args.amend` (an additive amendment) the plan is kept:
-//             `reclassify:<C>` puts the ledger's `unspecified` entries to the
-//             classifier again (a `test` ruling gets the kill flow), then
 //             `plan-amend` appends chunks for the added criteria, or
 //             `record-amend` (left-open lines only) appends none; either writes
-//             the new contract_sha256 into plan.md and the re-classified
-//             entries into sabotage.json in one `amend plan` commit.
+//             the new contract_sha256 into plan.md in one `amend plan` commit.
+//   Re-classify  After the last chunk closes, on any run: the ledger entries
+//             that were `unspecified` when the run started (`args.ledger`) go to
+//             `reclassify:<C>` against the specification and code as they now
+//             stand. `equivalent` and `unspecified` rulings are recorded; a
+//             `test` ruling restates the edit as a departure from what the
+//             specification now requires and gets the kill flow (`branches:<C>`
+//             finds the finished chunk's shas first). `record-ledger` commits
+//             the changed entries to sabotage.json (`chore(<change>):
+//             reclassify sabotage entries`), never touching plan.md.
 //   Build     Chunks are grouped into waves by `dependsOn`. Per wave: every
 //             chunk's implementer and test writer run concurrently, each in its
 //             own worktree reset to the current change-branch tip; then, one
@@ -91,10 +97,14 @@ export const meta = {
 //   chunks               null to plan, else [{id, title, acs, interface, paths,
 //                        dependsOn, done}]
 //   amend                null, or for an additive amendment (`sddcheck.py
-//                        amendment` says additive) {added: [{id, text}], the
-//                        criteria the amendment added; ledger: [{id, chunk,
-//                        behaviour, outcome, reason}], sabotage.json's entries}.
-//                        `chunks` then holds the existing plan.
+//                        amendment` says additive) {added: [{id, text}]}, the
+//                        criteria the amendment added. `chunks` then holds the
+//                        existing plan.
+//   ledger               sabotage.json's entries when the run starts, [{id,
+//                        chunk, behaviour, outcome, reason, question?}];
+//                        default []. Its `unspecified` entries are
+//                        re-classified once every chunk is done; each must
+//                        belong to a chunk `chunks` marks done.
 //   maxAttempts          repair rounds allowed per chunk, kill rounds per
 //                        sabotage survivor, and repair rounds per confirmed
 //                        review finding (default 3)
@@ -105,16 +115,24 @@ export const meta = {
 //    head,                              the change-branch tip the run ended at
 //    blocked: null | {kind: 'spec' | 'plan' | 'attempts' | 'agent-died' | 'integrity',
 //                     where, detail, rewound},
-//                                       `plan`: the plan gave a tests-only chunk
-//                                       no source file to sabotage on its Paths
-//                                       line; amend the plan and build again
+//                                       `plan`, in four cases: the plan gave a
+//                                       tests-only chunk no source file to
+//                                       sabotage on its Paths line (amend the
+//                                       plan and build again); `plan-amend`
+//                                       appended no chunk or reused an existing
+//                                       id (its commit is rewound; build again);
+//                                       the arbiter ruled the plan of a finished
+//                                       chunk wrong during a re-classified
+//                                       entry's kill (amend the plan); or a
+//                                       finished chunk's impl or tests branch is
+//                                       gone, so no kill test can be written for
+//                                       it (a full re-plan is needed)
 //    chunks: [{id, attempts}],          one entry per chunk this run worked on
 //    sabotage: [{id, chunk, behaviour, outcome, reason}],
 //                                       an `unspecified` entry also carries
-//                                       `question`; for an amendment, the earlier
-//                                       runs' entries first (as re-classified,
-//                                       once the amend commit recorded them);
-//                                       then the ledger entries of the chunks this run
+//                                       `question`; `args.ledger`'s entries first
+//                                       (as re-classified, once `record-ledger`
+//                                       recorded them); then the entries of the chunks this run
 //                                       closed, plus, on a block, those of the
 //                                       unfinished chunk
 //    survivors: [{id, chunk, behaviour, outcome, reason}],
@@ -139,8 +157,8 @@ export const meta = {
 // told to `git reset --hard` to an explicit target first. Agents that commit on
 // the change branch (plan, merge, suite, replan, close, rewind) run without isolation in the
 // session's checkout and each returns the new tip as `head`; the latest one is
-// the tip from then on. The amendment's `plan-amend` and `record-amend` commit
-// there too. Of those, only `replan` and `rewind` are told to
+// the tip from then on. The amendment's `plan-amend` and `record-amend`, and
+// the re-classification's `record-ledger`, commit there too. Of those, only `replan` and `rewind` are told to
 // reset: each rewinds the change branch to the tip before the chunk's merges.
 //
 // A blocked run leaves the change branch at the last point no unfinished
@@ -183,17 +201,24 @@ if (typeof FOCUSED !== 'string' || (FOCUSED !== '' && !FOCUSED.includes('{files}
 const CHANGE = input.change
 // An additive amendment (design §7.6): the approved change was amended only by
 // added criteria or added left-open lines since its plan was written. `added`
-// is the criteria the amendment added ({id, text}); `ledger` is sabotage.json's
-// entries as the earlier runs left them. The existing plan is kept, so `chunks`
-// must hold it.
+// is the criteria the amendment added ({id, text}). The existing plan is kept,
+// so `chunks` must hold it.
 const AMEND = input.amend ?? null
 if (AMEND !== null) {
-  if (typeof AMEND !== 'object' || !Array.isArray(AMEND.added) || !Array.isArray(AMEND.ledger)) {
-    throw new Error('build: args.amend must be null or {added: [...], ledger: [...]}')
+  const criterion = (c) => typeof c === 'object' && c !== null && typeof c.id === 'string' && typeof c.text === 'string'
+  if (typeof AMEND !== 'object' || !Array.isArray(AMEND.added) || !AMEND.added.every(criterion)) {
+    throw new Error('build: args.amend must be null or {added: [{id, text}, ...]}')
   }
   if (!Array.isArray(input.chunks)) {
     throw new Error('build: args.chunks must hold the existing plan when args.amend is set')
   }
+}
+// sabotage.json's entries when the run starts. Those already `unspecified`
+// are re-classified once every chunk is done, on any run, so a run that dies
+// before recording their rulings is recovered by the next (design §7.6).
+const START_LEDGER = input.ledger ?? []
+if (!Array.isArray(START_LEDGER) || !START_LEDGER.every((e) => typeof e === 'object' && e !== null)) {
+  throw new Error('build: args.ledger must be a list of ledger entries')
 }
 // The system specification: one file per area, criteria `AC-<area>-<n>`. Set
 // here, above the main flow, because the prompts below are called from it.
@@ -349,6 +374,31 @@ const CLASSIFY = {
     },
   },
   required: ['rulings'],
+}
+// A re-classifier's rulings carry one more field: for `test`, `behaviour` is
+// the edit restated as a departure from what the specification now requires
+// (empty for the other rulings). The kill test and its check use it instead of
+// the old description, which may describe what an amendment now requires.
+const RULING = CLASSIFY.properties.rulings.items
+const RECLASSIFY = {
+  type: 'object',
+  properties: {
+    rulings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {...RULING.properties, behaviour: {type: 'string'}},
+        required: [...RULING.required, 'behaviour'],
+      },
+    },
+  },
+  required: ['rulings'],
+}
+// The impl and tests branch shas of a finished chunk ('' when one is gone).
+const BRANCHES = {
+  type: 'object',
+  properties: {impl: {type: 'string'}, tests: {type: 'string'}},
+  required: ['impl', 'tests'],
 }
 // As for SABOTAGE: a catch on a suite that already fails is no catch.
 const VERIFY = {
@@ -813,14 +863,15 @@ async function killAll(chunk, real, entry) {
 /**
  * Rule on `survivors` (entries still `survived`) with the classifier, updating
  * each entry in place. Kept apart from the kill loop so an entry recorded
- * earlier can be put to the classifier again (`reclassify`, with `context`
- * saying so in the prompt). A dead classifier blocks, and every survivor then
- * says why it is still open, for the report. Returns the classifier's rulings.
+ * earlier can be put to the classifier again (`reclassify`: with `context`
+ * saying so in the prompt, and the RECLASSIFY schema). A dead classifier
+ * blocks, and every survivor then says why it is still open, for the report.
+ * Returns the classifier's rulings.
  */
-async function classify(chunk, survivors, label, context = '') {
+async function classify(chunk, survivors, label, context = '', schema = CLASSIFY) {
   let rulings
   try {
-    ;({rulings} = await dispatch(label, classifyPrompt(chunk, survivors, context), {phase: 'Sabotage', schema: CLASSIFY}))
+    ;({rulings} = await dispatch(label, classifyPrompt(chunk, survivors, context), {phase: 'Sabotage', schema}))
   } catch (err) {
     for (const e of survivors) e.reason = 'not attempted: the run stopped before any kill'
     throw err
@@ -886,101 +937,141 @@ async function kill(chunk, e, entry) {
 // --- Additive amendment -----------------------------------------------------
 //
 // An approved change amended only by added criteria or added left-open lines
-// is not re-planned (design §7.6). Before any chunk is built: the ledger's
-// `unspecified` entries are put to the classifier again (`reclassify:<C>`),
-// since the amendment may settle them, and those it now finds a criterion
-// requires get kill tests; then one commit, `chore(<change>): amend plan` (the
-// subject sddcheck.py's `amendment` and `unfinished` treat as a boundary),
-// writes the new contract_sha256 into plan.md, records the re-classified
-// entries in sabotage.json and, when criteria were added, appends chunks for
-// them (`plan-amend`; `record-amend` when only left-open lines were added).
-// The appended chunks are then built like any other.
-//
-// The kill merges of a re-classification land before that commit, so from the
-// first of them until the commit `landing` is the amendment as a whole: a
-// block rewinds the change branch to before the first kill merge.
+// is not re-planned (design §7.6). Before any chunk is built, one commit,
+// `chore(<change>): amend plan` (the subject sddcheck.py's `amendment` and
+// `unfinished` treat as a boundary), writes the new contract_sha256 into
+// plan.md and, when criteria were added, appends chunks for them
+// (`plan-amend`; `record-amend` when only left-open lines were added). The
+// appended chunks are then built like any other, and the earlier runs'
+// `unspecified` entries are re-classified after them (below).
 
 /**
- * Re-classify the ledger's open entries, then make the amend commit. Returns
- * the plan's chunks with the appended ones (not done) after the existing ones.
+ * Make the amend commit. Returns the plan's chunks with the appended ones (not
+ * done) after the existing ones.
  */
 async function amendPlan(chunks) {
-  // Copies to work on: `ledger` keeps what sabotage.json holds until the amend
-  // commit records the rulings, so a block reports the ledger as it stands.
-  const work = AMEND.ledger.map((e) => ({...e}))
-  const open = new Map()
-  for (const e of work.filter((x) => x.outcome === 'unspecified')) {
-    if (!open.has(e.chunk)) open.set(e.chunk, [])
-    open.get(e.chunk).push(e)
-  }
-  // Checked for every chunk before any is dispatched.
-  for (const [id, entries] of open) {
-    if (!chunks.some((c) => c.id === id)) {
-      throw new Blocked('integrity', `reclassify:${id}`, `ledger entries ${entries.map((e) => e.id).join(', ')} name chunk ${id}, which ${planPath()} lacks`)
-    }
-  }
-  for (const [id, entries] of open) await reclassify(chunks.find((c) => c.id === id), entries)
-
-  // Only entries whose ruling changed something are rewritten in sabotage.json.
-  const changed = work.filter((e, i) => JSON.stringify(e) !== JSON.stringify(AMEND.ledger[i]))
   const appending = AMEND.added.length > 0
   const label = appending ? 'plan-amend' : 'record-amend'
   // Appended chunks are numbered on from the highest existing one.
   const last = Math.max(0, ...chunks.map((c) => Number(/^C(\d+)$/.exec(c.id)?.[1] ?? 0)))
   const before = tip
-  const done = await dispatch(label, amendPrompt(`C${last + 1}`, changed), {phase: 'Plan', schema: appending ? PLAN_AMEND : HEAD})
+  const done = await dispatch(label, amendPrompt(`C${last + 1}`), {phase: 'Plan', schema: appending ? PLAN_AMEND : HEAD})
   tip = done.head
-  if (appending) {
-    const ids = new Set(chunks.map((c) => c.id))
-    const clash = done.chunks.filter((c) => ids.has(c.id)).map((c) => c.id)
-    if (done.chunks.length === 0 || clash.length > 0) {
-      // The amend commit already holds the new hash: a re-run would then see
-      // no added criterion and plan nothing for it, so the block rewinds it.
-      if (landing === null) landing = amendUnit(before)
-      const why = clash.length > 0 ? `reused the ids of existing chunks: ${clash.join(', ')}` : 'appended no chunk'
-      throw new Blocked('plan', label, `the amending planner ${why} for the added criteria ${AMEND.added.map((c) => c.id).join(', ')}; build again`)
-    }
+  if (!appending) return chunks
+  const ids = new Set(chunks.map((c) => c.id))
+  const clash = done.chunks.filter((c) => ids.has(c.id)).map((c) => c.id)
+  if (done.chunks.length === 0 || clash.length > 0) {
+    // The amend commit already holds the new hash: a re-run would then see no
+    // added criterion and plan nothing for it, so the block rewinds it.
+    landing = rewindUnit('amend', 'the amendment', before)
+    const why = clash.length > 0 ? `reused the ids of existing chunks: ${clash.join(', ')}` : 'appended no chunk'
+    throw new Blocked('plan', label, `the amending planner ${why} for the added criteria ${AMEND.added.map((c) => c.id).join(', ')}; build again`)
   }
-  landing = null // the amend commit recorded the re-classification's work
-  ledger.splice(0, ledger.length, ...work)
-  return appending ? [...chunks, ...done.chunks.map((c) => ({...c, done: false}))] : chunks
+  landing = null
+  return [...chunks, ...done.chunks.map((c) => ({...c, done: false}))]
 }
 
-/** The amendment as one unit to rewind: everything after `preMerge`. */
-function amendUnit(preMerge) {
-  return {id: 'amend', noun: 'the amendment', preMerge}
+/** A unit to rewind that is not a chunk: everything after `preMerge`. */
+function rewindUnit(id, noun, preMerge) {
+  return {id, noun, preMerge}
+}
+
+// --- Re-classification ------------------------------------------------------
+//
+// On any run, once every chunk is done (so after an amendment's appended
+// chunks are built), the ledger entries that were `unspecified` when the run
+// started are put to the classifier again (`reclassify:<C>`) against the
+// specification and the code as they now stand: an amendment may settle them.
+// Entries this run's own classifier recorded are not: nothing has changed
+// since. A `test` ruling restates the edit as a departure from what the
+// specification now requires, so that whichever result an operator's new
+// criterion chose, the planted edit breaks it, and the kill flow runs on it.
+// One commit, `record-ledger` (`chore(<change>): reclassify sabotage entries`,
+// a boundary for sddcheck.py), records the changed entries in sabotage.json
+// and never touches plan.md. From the first kill merge until that commit,
+// `landing` is the re-classification as a whole: a block rewinds the change
+// branch to before the first kill merge.
+
+/**
+ * Before anything is dispatched: every open entry of the starting ledger must
+ * belong to a chunk the plan marks done, since only a finished chunk has
+ * recorded entries.
+ */
+function checkStartLedger(chunks) {
+  const done = new Set((chunks ?? []).filter((c) => c.done).map((c) => c.id))
+  const stray = START_LEDGER.filter((e) => e.outcome === 'unspecified' && !done.has(e.chunk))
+  if (stray.length > 0) {
+    const names = [...new Set(stray.map((e) => e.chunk))].join(', ')
+    throw new Blocked('integrity', 'ledger', `ledger entries ${stray.map((e) => e.id).join(', ')} name chunk ${names}, which ${planPath()} lacks or has not finished`)
+  }
+}
+
+/** Re-classify the starting ledger's open entries, chunk by chunk, and record them. */
+async function reclassifyAll(chunks) {
+  // Copies to work on: `ledger` keeps what sabotage.json holds until the
+  // record commit, so a block reports the ledger as it stands.
+  const work = ledger.slice(0, START_LEDGER.length).map((e) => ({...e}))
+  const open = new Map()
+  for (const e of work.filter((x) => x.outcome === 'unspecified')) {
+    if (!open.has(e.chunk)) open.set(e.chunk, [])
+    open.get(e.chunk).push(e)
+  }
+  if (open.size === 0) return
+  for (const [id, entries] of open) await reclassify(chunks.find((c) => c.id === id), entries)
+  // Only entries whose ruling changed something are rewritten in sabotage.json.
+  const changed = work.filter((e, i) => JSON.stringify(e) !== JSON.stringify(START_LEDGER[i]))
+  if (changed.length > 0) {
+    const recorded = await dispatch('record-ledger', recordLedgerPrompt(changed), {phase: 'Sabotage', schema: HEAD})
+    tip = recorded.head
+  }
+  landing = null // recorded: the kill merges are no longer unfinished work
+  ledger.splice(0, work.length, ...work)
 }
 
 /**
  * Put `open` (a finished chunk's `unspecified` entries, updated in place) to
  * the classifier again. `equivalent` (a new left-open line releases it) and
  * `unspecified` (still undecided, perhaps with a new question) are recorded as
- * ruled; `test` (a new criterion requires it) goes to the kill flow; an entry
- * with no usable ruling stays exactly as it was.
+ * ruled; `test` with a restated behaviour goes to the kill flow on that
+ * behaviour; an entry with no usable ruling stays exactly as it was. An entry
+ * that leaves `unspecified` loses its question.
  */
 async function reclassify(chunk, open) {
   const before = open.map((e) => ({...e}))
   // The classifier rules on survivors, so each open entry is put to it as one.
   for (const e of open) e.outcome = 'survived'
-  const rulings = await classify(chunk, open, `reclassify:${chunk.id}`, reclassifyContext())
-  const tested = new Set(rulings.filter((r) => r.ruling === 'test').map((r) => r.id))
+  const rulings = await classify(chunk, open, `reclassify:${chunk.id}`, reclassifyContext(), RECLASSIFY)
+  const tests = new Map(rulings.filter((r) => r.ruling === 'test' && r.behaviour.trim() !== '').map((r) => [r.id, r]))
   open.forEach((e, i) => {
-    if (e.outcome === 'survived' && !tested.has(e.id)) Object.assign(e, before[i])
+    if (e.outcome === 'survived' && !tests.has(e.id)) return Object.assign(e, before[i])
+    if (e.outcome === 'unspecified') return
+    delete e.question
+    if (e.outcome === 'survived') {
+      // The old description may be what an amendment now requires; the
+      // restated one is a departure from it, whichever way it was answered.
+      e.behaviour = tests.get(e.id).behaviour
+      e.reason = tests.get(e.id).reason
+    }
   })
   const real = open.filter((e) => e.outcome === 'survived')
   if (real.length === 0) return
 
   // The chunk was finished by an earlier run, so this run knows none of its
-  // shas. A kill test is written from its tests branch (blind to its code), or
-  // the base when that branch is gone; its implementation branch, which a kill
-  // round leaves alone, is checked from itself, so the check finds nothing new
-  // on it unless a repair moves `implStart` to the tip.
-  if (landing === null) landing = amendUnit(tip)
+  // shas. A kill test is written from its tests branch (blind to its code);
+  // its implementation branch, which a kill round leaves alone, is checked
+  // from its own sha, so the check finds nothing new on it unless a repair
+  // moves `implStart` to the tip. Without either branch neither can be done.
+  if (landing === null) landing = rewindUnit('reclassify', 'the re-classification', tip)
   const entry = {id: chunk.id, attempts: 0}
   chunkLog.push(entry)
-  const {refs} = await dispatch(`refs:${chunk.id}`, refsPrompt([chunk]), {phase: 'Sabotage', schema: REFS})
-  chunk.testsHead = refs.find((r) => r.chunk === chunk.id && r.sha !== '')?.sha || input.base
-  chunk.implStart = branchName(chunk, 'impl')
+  const label = `branches:${chunk.id}`
+  const shas = await dispatch(label, branchesPrompt(chunk), {phase: 'Sabotage', schema: BRANCHES})
+  const missing = ['impl', 'tests'].filter((kind) => shas[kind] === '').map((kind) => branchName(chunk, kind))
+  if (missing.length > 0) {
+    throw new Blocked('plan', label, `${missing.join(' and ')} no longer exist${missing.length === 1 ? 's' : ''}, so no kill test can be written for finished chunk ${chunk.id} (entries ${real.map((e) => e.id).join(', ')}); a full re-plan is needed`)
+  }
+  chunk.testsHead = shas.tests
+  chunk.implStart = shas.impl
   chunk.preMerge = tip
   // `settle` blocks on a plan ruling for a finished chunk, so this never
   // returns null.
@@ -1167,10 +1258,9 @@ async function rewind(block) {
 
 // --- Main flow --------------------------------------------------------------
 
-// The sabotage ledger entries of every chunk this run closed; for an
-// amendment, the earlier runs' entries first (re-classified once the amend
-// commit records them).
-const ledger = AMEND === null ? [] : AMEND.ledger.map((e) => ({...e}))
+// The sabotage ledger: the starting ledger's entries first (re-classified once
+// `record-ledger` records them), then those of every chunk this run closed.
+const ledger = START_LEDGER.map((e) => ({...e}))
 // Edits of those chunks that crashed the suite before any test ran.
 let crashed = 0
 /** The entries still `survived` among `entries`, for the report to list. */
@@ -1181,10 +1271,11 @@ const reviewLog = {rounds: 0, confirmed: [], dropped: [], unverified: [], adviso
 const NOTHING_NOTE = 'nothing to build: the contract changes only `## Left open on purpose` lines, so the plan has no chunks and no chunk, sabotage or review stage ran'
 
 try {
+  checkStartLedger(input.chunks)
   phase('Plan')
   let chunks = input.chunks
   if (AMEND !== null) {
-    // Copies, as below: the re-classification adds fields to finished chunks.
+    // Copies, as below, so the caller's args are never touched.
     chunks = await amendPlan(chunks.map((c) => ({...c, dependsOn: [...(c.dependsOn ?? [])]})))
   } else if (chunks === null || chunks === undefined) {
     const planned = await dispatch('plan', planPrompt(), {phase: 'Plan', schema: PLAN})
@@ -1216,6 +1307,9 @@ try {
     for (const chunk of group) await land(chunk)
   }
 
+  // Every chunk is done: settle what the starting ledger left open, if the
+  // specification now decides it.
+  await reclassifyAll(chunks)
   await review(chunks)
   return {status: 'built', head: tip, blocked: null, chunks: chunkLog, sabotage: ledger, survivors: survivorsOf(ledger), unfinishedSurvivors: [], crashed, review: reviewLog, note: ''}
 } catch (err) {
@@ -1723,32 +1817,22 @@ When in doubt between \`equivalent\` and the others, it is not equivalent; when 
 
 /** What a re-classifier is told about the entries it is given (design §7.6). */
 function reclassifyContext() {
-  return 'An earlier run of this build recorded each of these edits `unspecified`: the specification then neither required nor released what it changes. The change has since been amended and approved again, and the contract below includes what the amendment added. Rule on each again against the specification as it now stands: a new `## Left open on purpose` line that names the behaviour makes it `equivalent` (name the line in `reason`); a new criterion that decides it makes it `test`; one the specification still does not decide stays `unspecified`.'
+  return 'An earlier run of this build recorded each of these edits `unspecified`: the specification then neither required nor released what it changes. The specification may have been amended since, and the code may have changed with it; the contract below is what the change holds now. Rule on each again against the specification and the code as it now stands: a `## Left open on purpose` line that names the behaviour makes it `equivalent` (name the line in `reason`); a criterion that decides it makes it `test`; one the specification still does not decide stays `unspecified`. For `test`, also give `behaviour`: a change to the code as it now stands that the specification now forbids, in your own words and never quoting a criterion: the input, the result the specification requires, and the wrong result the change would give. If the criterion requires the very result the earlier edit produced, describe the opposite change, so the planted change always breaks what is now required. For the other rulings, `behaviour` is empty.'
 }
 
 /**
  * The amend commit's prompt: `plan-amend` (criteria were added: append chunks
  * for them, the first numbered `first`) or `record-amend` (left-open lines
- * only: append none). Both write the new contract_sha256 into plan.md and
- * record the re-classified entries (`changed`) in sabotage.json.
+ * only: append none). Both write the new contract_sha256 into plan.md.
  */
-function amendPrompt(first, changed) {
+function amendPrompt(first) {
   const appending = AMEND.added.length > 0
-  const files = changed.length > 0 ? `${planPath()} and ${changeDir()}/sabotage.json together` : `${planPath()} alone`
   const hash = `In ${planPath()}'s frontmatter, replace the \`contract_sha256:\` value with the output of:
 
     python3 "${input.pluginRoot}/tools/sddcheck.py" contract-hash ${CHANGE}
 
 and change nothing else in the frontmatter.`
-  const record =
-    changed.length > 0
-      ? `
-
-In ${changeDir()}/sabotage.json, replace each entry of the \`entries\` array whose \`"id"\` is one of those below with the entry given here, and keep every other entry as it is. They were re-classified against the amended specification:
-
-${JSON.stringify(changed, null, 2)}`
-      : ''
-  const commit = `Commit ${files} with the subject \`chore(${CHANGE}): amend plan\`. Leave the working tree clean.`
+  const commit = `Commit ${planPath()} alone with the subject \`chore(${CHANGE}): amend plan\`. Leave the working tree clean.`
   const opening = `You are amending the plan of the sdd change \`${CHANGE}\`. You work in the session's checkout, on the change branch; do not switch branches or push, and edit neither the specification (${SPEC_DIR}) nor the change note (${notePath()}).
 
 ${describeContract()}
@@ -1757,7 +1841,7 @@ The change was amended and approved again after ${planPath()} was written, and t
   if (!appending) {
     return `${opening} The added lines ask for no code, so append no chunk.
 
-${hash}${record}
+${hash}
 
 ${commit}
 
@@ -1772,21 +1856,46 @@ ${AMEND.added.map((c) => `- ${c.id}: ${c.text}`).join('\n')}
 Read the change note, the area files they belong to and the codebase, then append to ${planPath()}, after its last chunk, the chunks that build these criteria, numbered on from the last (the first is \`**${first}**\`), each in the plan's format:
 
     - [ ] **${first}** — <title>
-      AC: <the added criteria it covers>
+      AC: AC-<area>-<n>, ...
       Interface: <the public signatures this chunk exposes>
       Paths: <the source files that carry this chunk's criteria, and files it is expected to touch>
       Depends on: <chunk ids, existing or appended, or none>
 
-- Every criterion listed above is covered by at least one appended chunk, and an appended chunk covers only criteria listed above.
+- Every criterion listed above is covered by at least one appended chunk, and an appended chunk covers only criteria listed above. Each appended chunk's \`AC:\` line names, by id, the added criteria it covers; never copy a criterion's text into plan.md.
 - \`Interface:\` fixes the public names and signatures the chunk exposes. An implementer and a test writer will work from it separately, neither seeing the other's work, so it must be exact enough for both.
 - Every appended chunk's \`Paths:\` names the source files that carry its criteria's behaviour, whether or not the chunk edits them, as well as the files it is expected to touch. \`Depends on:\` names only chunks whose interface this one uses.
 - No chunk may change .sdd/config.toml: the gate fails a change that edits it.
 
-${hash}${record}
+${hash}
 
 ${commit}
 
 Return \`chunks\`: only the chunks you appended, in plan order, each as {id, title, acs, interface, paths, dependsOn, done: false}, and \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+}
+
+/** The record commit of a re-classification: the changed entries, sabotage.json only. */
+function recordLedgerPrompt(changed) {
+  return `Record re-classified sabotage entries of the sdd change \`${CHANGE}\`. You work in the session's checkout, on the change branch; do not switch branches or push.
+
+In ${changeDir()}/sabotage.json, replace each entry of the \`entries\` array whose \`"id"\` is one of those below with the entry given here, exactly as given (an entry given without a \`question\` has none), and keep every other entry as it is:
+
+${JSON.stringify(changed, null, 2)}
+
+Do not touch ${planPath()} or any other file. Commit sabotage.json alone with the subject \`chore(${CHANGE}): reclassify sabotage entries\`. The gate fails on uncommitted files. ${ownFilesNote()}
+
+Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+}
+
+/** A finished chunk's branch shas, for a kill test on it. */
+function branchesPrompt(chunk) {
+  return `Report the commits two branches of the sdd change \`${CHANGE}\` point to. You work in the session's checkout; change nothing and never switch branches.
+
+For each, run \`git rev-parse --verify --quiet refs/heads/<branch>\`:
+
+- \`impl\`: ${branchName(chunk, 'impl')}
+- \`tests\`: ${branchName(chunk, 'tests')}
+
+Return \`impl\` and \`tests\`: each the command's output, or an empty string when the branch does not exist.`
 }
 
 function killTestPrompt(chunk, e, round) {

@@ -477,6 +477,16 @@ class ApprovedStateTests(GateBase):
             self.integrity("l"), ["the contract has nothing to build, but tests/test_l.py changed"]
         )
 
+    def test_a_left_open_only_change_reports_both_paths_of_a_rename(self):
+        self.passing()
+        self.left_open_only("l", ["the wording of errors"])
+        content = (self.repo / "src/app.py").read_text()
+        commit(self.repo, "refactor: move", {"src/app.py": None, "src/core.py": content})
+        self.assertEqual(self.integrity("l"), [
+            "the contract has nothing to build, but src/app.py changed",
+            "the contract has nothing to build, but src/core.py changed",
+        ])
+
     def test_a_left_open_only_change_with_only_its_documents_is_clean(self):
         # The area file, the note, the plan and the ledger are its own documents: they
         # match neither glob, so they are no finding.

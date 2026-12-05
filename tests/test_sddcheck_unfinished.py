@@ -35,6 +35,8 @@ class ClassifyTests(unittest.TestCase):
             "chore(f): amend plan for C1": "boundary",
             # The additive amendment's commit (plan-amend or record-amend).
             "chore(f): amend plan": "boundary",
+            # The record of re-classified sabotage entries (record-ledger).
+            "chore(f): reclassify sabotage entries": "boundary",
             "chore(f): close C1": "boundary",
             "chore(f): re-plan": "boundary",
             "chore(f): merge C1 tests": "work",

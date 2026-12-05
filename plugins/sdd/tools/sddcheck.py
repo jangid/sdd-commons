@@ -816,8 +816,12 @@ def classify_subject(change: str, subject: str) -> str | None:
 
     A boundary is a commit after which no chunk of the build is half-landed: the plan
     (`chore(<c>): plan`), a chunk's close (`chore(<c>): close …`), a plan amendment
-    (`chore(<c>): amend plan …`, written when an additive amendment appends chunks)
-    and the build skill's re-plan (`chore(<c>): re-plan`). Work is what the build
+    (`chore(<c>): amend plan …`: build.js's `plan-amend`, when an additive amendment
+    appends chunks, or `record-amend`, when it adds only left-open lines, and its
+    `replan` of one chunk), the record of re-classified sabotage entries
+    (`chore(<c>): reclassify …`, build.js's `record-ledger`, which ends a
+    re-classification's kill merges and never touches plan.md) and the build skill's
+    re-plan (`chore(<c>): re-plan`). Work is what the build
     lands between boundaries, and every such landing is a `--no-ff` merge by the merge
     agent, `chore(<c>): merge …`: the agents' own `feat(`, `fix(` and `test(` commits
     are made in worktrees and arrive only through those merges. On the first-parent
@@ -828,7 +832,7 @@ def classify_subject(change: str, subject: str) -> str | None:
     """
     own = f"chore({change}): "
     if subject in (own + "plan", own + "re-plan") or subject.startswith(
-        (own + "close ", own + "amend plan")
+        (own + "close ", own + "amend plan", own + "reclassify")
     ):
         return "boundary"
     if subject.startswith(own + "merge"):
