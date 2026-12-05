@@ -23,9 +23,8 @@ These refusals come first and change nothing tracked; refuse unless each holds:
    `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" status backfill` (exit 2:
    relay it and stop). `draft` or `approval-stale`: an answer is being recorded;
    finish it as in "Resuming". `plan-stale`: approved again, `plan.md` not yet
-   amended; do the `amend plan` commit of "Resuming". `building`: launch.
-   `built`: go to "Report, gate". `fail`: see "After a failed gate". `pass`: go
-   to the marker step.
+   amended; do the `amend plan` commit of "Resuming". `building`: launch. `built`:
+   go to "Report, gate". `fail`: see "After a failed gate". `pass`: the marker step.
 3. **Not the default branch** (the remote's `HEAD`, else `main`).
 4. **The working tree is clean.** If `git check-ignore -q .claude/worktrees/x`
    fails, first add `.claude/worktrees/` to `git rev-parse --git-path
@@ -66,7 +65,8 @@ of `docs/sdd/changes/backfill/sabotage.json` (the result lists only this run's
 areas) and put each, with each dispute, to the operator one at a time:
 
 - **`blocked`**: relay kind, where, detail and whether it rewound. `agent-died`:
-  launch again. `integrity`: inspect the paths with the operator.
+  launch again. `integrity`: inspect the paths with the operator; a wrong `Paths:`
+  line is corrected in `plan.md` and committed as `chore(backfill): amend plan`.
 - **Disputes** (status `disputed`): a new test fails on the existing code, or a
   test was marked as an expected failure without a ruling; the area was rewound
   and left open. Is the code wrong, or the criterion? A criterion ruled wrong is

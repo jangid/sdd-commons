@@ -365,6 +365,19 @@ class SkillShapeTest(unittest.TestCase):
                        "chore(backfill): amend plan", "docs(backfill): approve"):
             self.assertIn(phrase, resume)
 
+    def test_backfill_corrects_a_wrong_paths_line_after_an_integrity_block(self):
+        # The workflow blocks with `integrity` when an area's tests or sabotage touch a
+        # source file its chunk's `Paths:` line does not name. When the line was wrong,
+        # the fix is the plan's, under the plan-amending subject `unfinished` treats as
+        # a boundary, not an edit of code or tests.
+        blocked = " ".join(paragraph_with(skill_text("backfill"), "**`blocked`**").split())
+        integrity = blocked[blocked.index("`integrity`"):]
+        self.assertIn(
+            "a wrong `Paths:` line is corrected in `plan.md` and committed as "
+            "`chore(backfill): amend plan`",
+            integrity,
+        )
+
     def test_backfill_writes_the_marker_only_after_the_gate_passes(self):
         text = skill_text("backfill")
         gate = text.index('sddcheck.py" gate backfill')
