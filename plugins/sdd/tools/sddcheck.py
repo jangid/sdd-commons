@@ -43,7 +43,12 @@ Usage:
 refuses a project that is not its repository's root, or whose `docs/.sdd-version`
 is not `6` (`marker <n>: run sdd:migrate`; with no marker, `run sdd:spec to set the
 project up`, or `run sdd:migrate` when `docs/sdd/` exists), and needs a valid
-`.sdd/config.toml`.
+`.sdd/config.toml`. One exception: a project part-way through sdd:migrate (an older
+marker or none, and the note `docs/sdd/changes/backfill/change.md`) is read, since
+the migration writes marker 6 only after `gate backfill` passes; a subcommand naming
+a change may then name only `backfill`, and `status` first prints
+`migrating\\t<areas done>\\t<areas left>` (the backfill plan's ticked and unticked
+chunks; before the plan, every area the backfill's delta adds to is left).
 
 Exit codes (the same for every subcommand in this file):
     0  clean
@@ -1863,14 +1868,62 @@ def _require_toplevel(root: Path) -> None:
         raise SddError("the project must be the root of its git repository")
 
 
-def _require_marker(root: Path) -> None:
+# The change sdd:migrate records the derived specification as (design §8.2). Check 3
+# grants its annotation licence to this name only.
+BACKFILL = "backfill"
+
+
+def migrating(root: Path) -> bool:
+    """True while sdd:migrate is taking the project to marker 6 (design §8.4).
+
+    The migration writes the marker only after `gate backfill` passes, so until then
+    the project has an older marker (a number below 6) or none, and the backfill's
+    note `docs/sdd/changes/backfill/change.md`. A newer marker is never migrating.
+    """
+    if not (root / CHANGES_DIR / BACKFILL / "change.md").is_file():
+        return False
+    path = root / MARKER_PATH
+    if not path.is_file():
+        return True
+    value = _read_text(path).strip()
+    return re.fullmatch(r"[0-9]+", value) is not None and int(value) < int(MARKER)
+
+
+def migration_progress(root: Path) -> tuple[int, int]:
+    """`(done, left)`: the areas the backfill has closed and has still to close.
+
+    The backfill's plan has one chunk per area, so these are its ticked and unticked
+    chunks. Before the plan is written every area the backfill's delta adds a criterion
+    to is left. SddError when the note or the delta cannot be read.
+    """
+    plan = load_plan(root, BACKFILL)
+    if plan is not None:
+        done = sum(1 for _, ticked in plan.chunks if ticked)
+        return done, len(plan.chunks) - done
+    note = load_change(root, BACKFILL)
+    delta = compute_delta(root, _require_base(root, note))
+    return 0, len({c.area for c in delta.added})
+
+
+def _require_marker(root: Path, change: str | None = None) -> None:
     """SddError unless `docs/.sdd-version` holds `6`, the layout this tool reads.
 
     Another value is an older layout (`marker <n>: run sdd:migrate`). A missing marker
     is a project sdd has never set up (`no marker: run sdd:spec to set the project
     up`), unless it has `docs/sdd/`, which only a 0.x project without a marker has
     (`no marker: run sdd:migrate`).
+
+    One exception: a project `migrating` is read already, but only as far as the
+    migration needs: a subcommand naming a change (`change`) may name only `backfill`,
+    since every other change waits for the specification the backfill completes.
     """
+    if migrating(root):
+        if change is not None and change != BACKFILL:
+            raise SddError(
+                "migrating to marker 6: only the change backfill can be checked "
+                "until sdd:migrate writes the marker"
+            )
+        return
     path = root / MARKER_PATH
     if path.is_file():
         value = _read_text(path).strip()
@@ -1882,10 +1935,11 @@ def _require_marker(root: Path) -> None:
         raise SddError("no marker: run sdd:spec to set the project up")
 
 
-def _require_project(root: Path) -> None:
-    """The refusals every subcommand makes first: not the repository root, wrong marker."""
+def _require_project(root: Path, change: str | None = None) -> None:
+    """The refusals every subcommand makes first: not the repository root, wrong marker
+    (`change` is the change the subcommand names, for `_require_marker`)."""
     _require_toplevel(root)
-    _require_marker(root)
+    _require_marker(root, change)
 
 
 def _dirty_paths(root: Path, change: str | None = None) -> list[str]:
@@ -2006,7 +2060,7 @@ def run_gate(
     command so that a failure can only come from the overwritten file, and a clean tree
     so that the announced `git checkout` recovery loses nothing.
     """
-    _require_project(root)
+    _require_project(root, change)
     cfg = load_config(root)
     note = load_change(root, change)
     base_sha = _gate_base(root, note, base)
@@ -2229,6 +2283,12 @@ def _print_status(root: Path, change: str | None) -> None:
     if change is not None:
         print(f"{change}\t{change_phase(root, change)}")
         return
+    if migrating(root):
+        try:
+            done, left = migration_progress(root)
+            print(f"migrating\t{done}\t{left}")
+        except SddError as exc:
+            print(f"migrating\terror: {exc}")
     for name in list_changes(root):
         try:
             print(f"{name}\t{change_phase(root, name)}")
@@ -2255,7 +2315,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # A subdirectory project would lose check 3 silently; another marker is a
         # layout this tool would misread.
-        _require_project(args.root)
+        _require_project(args.root, getattr(args, "change", None))
         cfg = load_config(args.root)  # every subcommand requires a valid project config
         if args.command == "status":
             _print_status(args.root, args.change)

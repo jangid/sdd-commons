@@ -1085,5 +1085,103 @@ class CommandTests(GateBase):
         self.assertEqual((r.returncode, r.stdout), (1, "tests/test_app.py\n"))
 
 
+class MigrationTests(unittest.TestCase):
+    """A project part-way through sdd:migrate: an older marker (or none) and the change
+    `backfill`. The migration writes marker 6 only after `gate backfill` passes (design
+    §8.4), so the tool must read the backfill before the marker says 6."""
+
+    REFUSED = (
+        "sddcheck: migrating to marker 6: only the change backfill can be checked "
+        "until sdd:migrate writes the marker\n"
+    )
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.repo = make_repo(Path(t.name) / "r")
+        # The migration's set-up commit: the old marker, and the config written before
+        # the backfill's base (check 3 forbids changing it inside the change).
+        (self.repo / "docs/.sdd-version").write_text("5\n")
+        set_test_command(self.repo, COLLECTING_COMMAND)
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        write_area(self.repo, "pricing", {1: "Totals add up.", 2: "Tax is rounded."})
+        write_change(self.repo, "backfill", base=self.base)
+        approve(self.repo, "backfill")
+
+    def backfilled(self):
+        """The workflow's result: the plan, an existing test annotated, a new test."""
+        write_plan(self.repo, "backfill", chunks=1, ticked=1)
+        write_ledger(self.repo, "backfill", CAUGHT)
+        commit(self.repo, "chore(backfill): plan", {})
+        original = (self.repo / "tests/test_app.py").read_text()
+        commit(self.repo, "test(backfill): name what the tests pin", {
+            "tests/test_app.py": "# AC-pricing-1\n" + original,
+            "tests/test_pricing.py": "# AC-pricing-2\ndef test_tax():\n    assert True\n",
+        })
+
+    def cli(self, *args):
+        return run_cli("--root", self.repo, *args)
+
+    def test_gate_backfill_passes_before_the_marker_says_six(self):
+        self.backfilled()
+        r = self.cli("gate", "backfill")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("gate: pass", r.stdout)
+        report = (self.repo / "docs/sdd/changes/backfill/report.md").read_text()
+        self.assertIn("status: pass", report)
+        commit(self.repo, "chore(backfill): gate", {})
+        # Until the marker is written, status says the project is migrating, with the
+        # areas (the backfill plan's chunks) done and left.
+        r = self.cli("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            r.stdout.splitlines(), ["migrating\t1\t0", "backfill\tpass", "spec\t1\t2"]
+        )
+        # The marker, last: the backfill stays passed and the migrating line goes.
+        commit(self.repo, "chore(sdd): migrate to marker 6", {"docs/.sdd-version": "6\n"})
+        r = self.cli("status")
+        self.assertEqual(r.stdout.splitlines(), ["backfill\tpass", "spec\t1\t2"])
+
+    def test_status_counts_the_areas_left(self):
+        # Before the plan: every area the backfill adds criteria to is left.
+        write_area(self.repo, "auth", {1: "Logins expire."})
+        commit(self.repo, "docs(backfill): derive auth", {})
+        self.assertEqual(self.cli("status").stdout.splitlines()[0], "migrating\t0\t2")
+        write_plan(self.repo, "backfill", chunks=3, ticked=1, contract_sha="x")
+        self.assertEqual(self.cli("status").stdout.splitlines()[0], "migrating\t1\t2")
+
+    def test_only_the_backfill_is_read_while_migrating(self):
+        write_change(self.repo, "c")
+        commit(self.repo, "docs(c): a draft change from the layout", {})
+        for args in (["delta", "c"], ["contract-hash", "c"], ["status", "c"],
+                     ["sabotage", "c"], ["amendment", "c"], ["gate", "c"],
+                     ["unfinished", "c"],
+                     ["test-integrity", "--change", "c", "--role", "implementer",
+                      "--start", self.base, "--head", "HEAD"]):
+            r = self.cli(*args)
+            self.assertEqual((r.returncode, r.stderr), (2, self.REFUSED), args)
+        with self.assertRaises(SddError):
+            run_gate(self.repo, "c")
+        for args in (["delta", "backfill"], ["status", "backfill"], ["coverage"]):
+            r = self.cli(*args)
+            self.assertNotEqual(r.returncode, 2, (args, r.stderr))
+        # Listing everything shows the draft change too.
+        self.assertIn("c\tdraft", self.cli("status").stdout.splitlines())
+
+    def test_a_project_with_no_marker_migrates_the_same_way(self):
+        # A project with code that never used sdd: the config, then derive.
+        commit(self.repo, "chore: no marker", {"docs/.sdd-version": None})
+        self.assertEqual(self.cli("status").stdout.splitlines()[0], "migrating\t0\t1")
+
+    def test_without_the_backfill_or_with_a_newer_marker_nothing_is_migrating(self):
+        (self.repo / "docs/.sdd-version").write_text("7\n")
+        r = self.cli("status")
+        self.assertEqual((r.returncode, r.stderr), (2, "sddcheck: marker 7: run sdd:migrate\n"))
+        (self.repo / "docs/.sdd-version").write_text("5\n")
+        (self.repo / "docs/sdd/changes/backfill/change.md").unlink()
+        r = self.cli("status")
+        self.assertEqual((r.returncode, r.stderr), (2, "sddcheck: marker 5: run sdd:migrate\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

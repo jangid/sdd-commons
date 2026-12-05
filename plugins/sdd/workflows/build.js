@@ -335,7 +335,7 @@ const HEAD = {
 // The saboteur's report. Edit ids are assigned by the script (`<C>-<n>`, in
 // report order, counting only edits that ran the tests), not by the agent. A
 // baseline that does not pass makes every edit's result meaningless, so the run
-// never records edits from such a report. As in baseline.js, an edit that only
+// never records edits from such a report. As in backfill.js, an edit that only
 // crashed the suite before any test ran (`crashed`) shows nothing about
 // behaviour: it is neither caught nor a survivor, and is counted, not recorded.
 const SABOTAGE = {
@@ -804,7 +804,7 @@ async function sabotage(chunk, entry) {
   const ran = report.edits.filter((e) => !e.crashed)
   chunk.crashed = report.edits.length - ran.length
   // Edits that all crashed measured nothing: 0 survivors must not read as tests
-  // that bite (baseline.js's 'nothing-measured').
+  // that bite.
   if (ran.length === 0) {
     throw new Blocked('integrity', label, `no planted edit ran the tests: all ${chunk.crashed} crashed the suite before any test ran`)
   }

@@ -10,6 +10,7 @@
       "source": "./plugins/sdd",
       "description": "Spec-Driven Development for Claude Code: an approved spec, an unattended build, and independently written tests proven to fail when the code is wrong.",
       "skills": [
+        "./skills/backfill",
         "./skills/build",
         "./skills/migrate",
         "./skills/run",

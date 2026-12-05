@@ -18,6 +18,10 @@ python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" status
 It needs Python 3.11 or later (an `import tomllib` error means an older
 `python3`). It prints, in this order:
 
+- only while a migration is under way (an older marker, and the change
+  `backfill`), first one `migrating\t<done>\t<left>` line: the areas the
+  backfill has closed and has still to close. The project reaches marker 6 when
+  `gate backfill` passes; next `sdd:backfill`, which resumes it;
 - one `<change>\t<phase>` line per directory under `docs/sdd/changes/` holding
   a `change.md`, or `<change>\terror: <message>` for one it cannot read;
 - one `run\t<run>\t<position>` line per run plan under `docs/sdd/runs/`: the

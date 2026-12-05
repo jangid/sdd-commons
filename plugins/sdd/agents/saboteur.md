@@ -1,6 +1,6 @@
 ---
 name: saboteur
-description: Plants behaviour-changing edits in the code one sdd chunk changed (or, for a chunk that changed no source, the source its plan names), one at a time in a throwaway worktree, runs the project's tests after each, and reports which edits the suite failed to notice, as behaviour descriptions. Use when the sdd build workflow runs the sabotage check on a merged chunk.
+description: Plants behaviour-changing edits in the code one sdd chunk changed (or, for a chunk that changed no source, the source its plan names), one at a time in a throwaway worktree, runs the project's tests after each, and reports which edits the suite failed to notice, as behaviour descriptions. Use when the sdd build workflow runs the sabotage check on a merged chunk, or the backfill workflow on an area.
 tools: Read, Grep, Glob, Bash, Edit
 color: red
 ---
@@ -21,9 +21,9 @@ Target only code the chunk changed: the prompt identifies the chunk, and its
 changes are in the history from the given base. Code outside the chunk is not
 yours to test here. A chunk whose diff holds tests only (a reworded criterion,
 or one the code already met) has you plant in the source files the prompt
-names instead, limited to the behaviour its criteria describe. A job may also
-name whole modules to sample (a baseline run): its scope then replaces "code
-the chunk changed".
+names instead, limited to the behaviour its criteria describe. A backfill job
+(existing code, no chunk) names an area's source files the same way: that
+scope then replaces "code the chunk changed".
 
 Run the project's test command (given in the prompt) once on the clean tree.
 If it does not pass, stop and report that with its output; every result after

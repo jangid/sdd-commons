@@ -41,8 +41,10 @@ class PluginShapeTest(unittest.TestCase):
         agents = {f"./agents/{f.name}" for f in (PLUGIN / "agents").glob("*.md")}
         self.assertEqual(set(entry["skills"]), skills)
         self.assertEqual(set(entry["agents"]), agents)
-        # Five skills: spec, build, run, status, migrate (design §7.4).
-        self.assertEqual(len(entry["skills"]), 5)
+        # Six skills: spec, build, run, status, migrate (design §7.4), and backfill,
+        # which holds the migration's §8.3 and §8.4 where migrate's 120 lines cannot
+        # (design §11 allows a sixth skill for exactly that).
+        self.assertEqual(len(entry["skills"]), 6)
 
     def test_no_skill_has_references_dir_or_exceeds_120_lines(self):
         for d in sorted(p for p in (PLUGIN / "skills").glob("*") if p.is_dir()):
@@ -62,11 +64,12 @@ class PluginShapeTest(unittest.TestCase):
 
 
 class SkillShapeTest(unittest.TestCase):
-    """The five operator skills: their frontmatter, and every name they drive is real."""
+    """The six operator skills: their frontmatter, and every name they drive is real."""
 
-    def test_the_five_skills_exist(self):
+    def test_the_six_skills_exist(self):
         self.assertEqual(
-            {d.name for d in skill_dirs()}, {"spec", "build", "run", "status", "migrate"}
+            {d.name for d in skill_dirs()},
+            {"spec", "build", "run", "status", "migrate", "backfill"},
         )
 
     def test_skill_frontmatter_is_name_and_description_only(self):
@@ -195,78 +198,160 @@ class SkillShapeTest(unittest.TestCase):
     def test_build_skill_names_the_result_file(self):
         self.assertIn("docs/sdd/changes/<change>/report.md", skill_text("build"))
 
-    def test_migrate_writes_marker_last(self):
-        # The marker is what says "migrated": a run interrupted before it must
-        # read as unmigrated, so every required step comes before it, and only
-        # the optional baseline after it (design §8.1).
-        steps = migrate_steps()
-        numbers = [n for n, _, _ in steps]
-        self.assertEqual(numbers, list(range(1, len(steps) + 1)), "steps are numbered 1..n")
-        self.assertGreaterEqual(len(steps), 5)
-        *required, marker, baseline = steps
-        self.assertIn("docs/.sdd-version", marker[1])
-        self.assertIn("chore(sdd): migrate to marker 5", marker[2])
-        self.assertIn("baseline", baseline[1].lower())
-        self.assertIn("optional", baseline[1].lower())
-        for _, title, body in required:
-            self.assertNotIn(".sdd-version", title + body, f"step {title!r} writes the marker early")
-
-    def test_migrate_launches_the_baseline_by_name(self):
-        text = skill_text("migrate")
-        self.assertIn('name: "sdd:baseline"', text)
-        self.assertNotIn("scriptPath", text)
-
-    def test_migrate_args_match_what_baseline_js_reads(self):
-        required, optional = workflow_arg_keys("baseline")
-        passed = skill_arg_keys("migrate")
-        self.assertLessEqual(required, passed, f"missing {required - passed}")
-        self.assertLessEqual(passed, required | optional, f"unread {passed - required - optional}")
-
-    def test_migrate_never_deletes_old_documents_or_pushes(self):
-        text = skill_text("migrate")
-        for forbidden in ("rm -r", "git rm", "git push"):
-            self.assertNotIn(forbidden, text)
-        self.assertIn("never pushes", text)
-
     def test_migrate_refuses_before_it_writes(self):
         # Refusals change nothing, so all of them come before the first step.
         text = skill_text("migrate")
-        first_step = text.index("### 1.")
         body = text[text.index("\n---\n", 4) :]  # past the frontmatter
-        for refusal in ("already migrated", "not a git repository", "uncommitted", "no 0.x documents"):
-            self.assertLess(body.index(refusal), body.index("### 1."), refusal)
-        # A project that never used the old layout is pointed to sdd:spec.
-        self.assertLess(body.index("sdd:spec"), body.index("### 1."))
+        first_step = body.index("### 1.")
+        for refusal in ("not a git repository", "already migrated", "no 0.x documents and no code",
+                        "finish or abandon it under 1.x first", "default branch", "uncommitted"):
+            self.assertLess(body.index(refusal), first_step, refusal)
+        # A project with neither old documents nor code is pointed to sdd:spec.
+        self.assertLess(body.index("sdd:spec"), first_step)
+        # A 1.x feature mid-build is refused, by phase (design §8.1).
+        refusal = " ".join(paragraph_with(body, "finish or abandon").split())
+        for phase in ("`building`", "`built`", "`fail`", "`blocked`"):
+            self.assertIn(phase, refusal)
 
-    def test_migrate_names_its_outputs_once_for_the_refusal_and_the_commit(self):
-        # A re-run must accept, and the commit must stage, whatever an earlier
+    def test_migrate_names_its_outputs_once_for_the_refusal_and_the_marker_commit(self):
+        # A re-run must accept, and the marker commit must stage, whatever an earlier
         # interrupted run wrote: both read the same one list.
         text = skill_text("migrate")
         phrase = "the migration's own outputs"
         definition = text.index(phrase)
         self.assertLess(definition, text.index("### 1."))
         self.assertIn("--untracked-files=all", text)
-        refusals = text[definition + len(phrase) : text.index("### 1.")]
-        self.assertIn(phrase, refusals, "refusal 3 refers to the list")
-        marker_step = migrate_steps()[-2][2]
-        self.assertIn(phrase, marker_step, "step 4 stages the list")
+        refusals = " ".join(text[definition + len(phrase) : text.index("### 1.")].split())
+        self.assertIn(phrase, refusals, "the clean-tree refusal refers to the list")
+        marker = paragraph_with(skill_text("backfill"), "chore(sdd): migrate to marker 6")
+        self.assertIn(phrase, " ".join(marker.split()), "the marker commit stages the list")
         # Step 1 checks the ignore rule even when the config already exists.
         config_step = " ".join(migrate_steps()[0][2].split())  # line breaks read as spaces
         self.assertIn("git check-ignore", config_step)
         self.assertIn("even when the file already existed", config_step)
 
+    def test_migrate_commits_the_config_before_the_backfill_base(self):
+        # Check 3 fails a change whose range edits `.sdd/config.toml`: the config,
+        # and a focused command for the backfill, are committed before its base.
+        config, _layout, derive = (" ".join(body.split()) for _, _, body in migrate_steps())
+        self.assertIn('git commit -m "chore(sdd): set up the migration"', config)
+        self.assertIn("before the backfill's base", config)
+        self.assertIn("focused_test_command", config)
+        self.assertIn("before any derived area", derive)
+
+    def test_migrate_lays_out_marker_five_features_keeping_their_ids(self):
+        layout = " ".join(migrate_steps()[1][2].split())
+        for phrase in ("Each `pass` feature becomes the area `<feature>`", "AC-<feature>-<n>",
+                       "so no test is edited", "`## Behaviour that changes`",
+                       "the operator confirming each",
+                       "`spec-draft` or `spec-approved` feature becomes a draft change",
+                       "From 0.x", "stays where it is"):
+            self.assertIn(phrase, layout)
+
+    def test_migrate_derives_the_backfill_and_takes_the_operators_approval(self):
+        # Design §8.2: the derived specification is the change `backfill`, with one
+        # chunk per area; the operator's approval is the migration's human gate.
+        derive = " ".join(migrate_steps()[2][2].split())
+        for phrase in ("docs/sdd/changes/backfill/change.md", "one chunk per area",
+                       "chore(backfill): plan", "the one place they read all of it",
+                       'sddcheck.py" contract-hash backfill', "## Expected failures",
+                       "Where code and documents disagree, ask", "sdd:backfill"):
+            self.assertIn(phrase, derive)
+
+    def test_migrate_writes_marker_last(self):
+        # The marker is what says "migrated": migrate's steps never write it (bar the
+        # case with nothing to backfill, worded without the path); sdd:backfill does,
+        # after the gate (design §8.4).
+        steps = migrate_steps()
+        self.assertEqual([n for n, _, _ in steps], [1, 2, 3], "steps are numbered 1..n")
+        for _, title, body in steps:
+            self.assertNotIn(".sdd-version", title + body, f"step {title!r} writes the marker")
+        self.assertIn("written last, by `sdd:backfill`", " ".join(skill_text("migrate").split()))
+
+    def test_migrate_and_backfill_never_delete_old_documents_or_push(self):
+        for name in ("migrate", "backfill"):
+            text = skill_text(name)
+            for forbidden in ("rm -r", "git rm", "git push"):
+                self.assertNotIn(forbidden, text, name)
+        self.assertIn("never pushes", skill_text("migrate"))
+        self.assertIn("never push", skill_text("backfill"))
+
     def test_migrate_feature_names_follow_the_token_rule(self):
         self.assertIn("[a-z0-9]+(-[a-z0-9]+)*", skill_text("migrate"))
 
-    def test_migrate_pins_the_baseline_commit_and_explains_every_error(self):
-        text = skill_text("migrate")
-        self.assertIn('git commit -m "docs(sdd): record sabotage baseline" -- docs/sdd/baseline.md', text)
-        for error in ("baseline-failed", "agent-died", "nothing-measured"):
-            self.assertIn(error, text)
+    def test_backfill_launches_the_workflow_by_name_with_what_it_reads(self):
+        text = skill_text("backfill")
+        self.assertIn('name: "sdd:backfill"', text)
+        self.assertNotIn("scriptPath", text)
+        self.assertIn(
+            "Read `${CLAUDE_PLUGIN_ROOT}/workflows/backfill.js` and pass its text as `script`",
+            " ".join(text.split()),
+        )
+        required, optional = workflow_arg_keys("backfill")
+        passed = skill_arg_keys("backfill")
+        self.assertLessEqual(required | {"areas"}, passed, f"missing {required - passed}")
+        self.assertLessEqual(passed, required | optional, f"unread {passed - required - optional}")
+        self.assertIn('focusedTestCommand: "<focused_test_command', text)
 
-    def test_saboteur_knows_a_job_may_name_whole_modules(self):
+    def test_backfill_refuses_before_it_launches(self):
+        text = skill_text("backfill")
+        launch = text.index("## Launching")
+        for refusal in ("Not the default branch", "working tree is clean",
+                        "Workflow tool is available", "test command passes",
+                        'sddcheck.py" unfinished backfill', 'sddcheck.py" status backfill'):
+            self.assertLess(text.index(refusal), launch, refusal)
+
+    def test_backfill_puts_disputes_and_gaps_to_the_operator(self):
+        # Design §8.3: disputes and gaps are the operator's; a code bug keeps its
+        # criterion and its test, marked as an expected failure, and is listed.
+        flat = " ".join(skill_text("backfill").split())
+        for phrase in ("is the code wrong, or the criterion?", "`unspecified`",
+                       "`## Left open on purpose`", "`## Expected failures`",
+                       "marked as an expected failure in the project's own test framework",
+                       "`## Defects`", "never settle a dispute or a gap on the operator's behalf"):
+            self.assertIn(phrase, flat)
+        resume = " ".join(paragraph_with(skill_text("backfill"), "## Resuming").split()) + " "
+        resume += " ".join(paragraph_with(skill_text("backfill"), "Set the note's").split())
+        for phrase in ('sddcheck.py" contract-hash backfill', "untick",
+                       "chore(backfill): amend plan", "docs(backfill): approve"):
+            self.assertIn(phrase, resume)
+
+    def test_backfill_writes_the_marker_only_after_the_gate_passes(self):
+        text = skill_text("backfill")
+        gate = text.index('sddcheck.py" gate backfill')
+        marker = text.index('git commit -m "chore(sdd): migrate to marker 6"')
+        self.assertLess(gate, marker)
+        self.assertIn("Only when the gate passes", paragraph_with(text, "chore(sdd): migrate to marker 6"))
+        # The report lists each expected failure (design §8.3).
+        self.assertLess(text.index("## Expected failures", text.index("## Report")), gate)
+
+    def test_backfill_warns_of_the_probe_cost(self):
+        # The gate probes every test file naming a derived criterion, one whole-suite
+        # run each; check 2 is not weakened, the operator is told.
+        flat = " ".join(skill_text("backfill").split())
+        self.assertIn("once per test file naming a derived criterion", flat)
+        self.assertIn("in the background", flat)
+
+    def test_status_reads_a_migration(self):
+        text = skill_text("status")
+        self.assertIn("migrating\\t<done>\\t<left>", text)
+        self.assertIn("sdd:backfill", text)
+
+    def test_saboteur_knows_a_backfill_job(self):
         text = (PLUGIN / "agents" / "saboteur.md").read_text()
-        self.assertIn("baseline", text)
+        self.assertIn("backfill", text)
+        self.assertIn("backfill", (PLUGIN / "agents" / "test-writer.md").read_text())
+
+    def test_the_baseline_is_gone(self):
+        # backfill.js replaces baseline.js (design §8.3, §9): nothing may name it.
+        self.assertFalse((PLUGIN / "workflows" / "baseline.js").exists())
+        # The changelog is history: its 1.0 entry rightly names what 1.0 shipped.
+        files = [p for p in PLUGIN.rglob("*") if p.is_file() and "__pycache__" not in p.parts
+                 and p.name != "CHANGELOG.md"]
+        for f in [*files, MARKETPLACE]:
+            text = f.read_bytes().decode("utf-8", errors="replace")
+            for word in ("baseline.js", "sdd:baseline", "sabotage-baseline"):
+                self.assertNotIn(word, text, f"{f.name} names {word!r}")
 
     def test_spec_skill_states_the_area_format(self):
         # Design §7.2: criteria live in area files of the one system specification.

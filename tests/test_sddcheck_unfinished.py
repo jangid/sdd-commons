@@ -69,6 +69,36 @@ class ClassifyTests(unittest.TestCase):
         for subject in ("docs(f): draft", "docs(f): cold check", "docs(f): approve"):
             self.assertIsNone(classify_subject("f", subject), subject)
 
+    def test_every_commit_subject_the_backfill_instructs_is_classified(self):
+        # The migration's change is named `backfill` literally. Every normal ending of a
+        # backfill run (the plan commit, the last close, an amend plan) must be a
+        # boundary, or `unfinished` would report a finished backfill as a dead run.
+        js = (PLUGIN / "workflows/backfill.js").read_text()
+        skills = "".join(
+            (PLUGIN / f"skills/{name}/SKILL.md").read_text() for name in ("migrate", "backfill")
+        )
+        found = {
+            # The change first, then any other placeholder (`${area.chunk}`, `C<n>`).
+            re.sub(r"\$\{[^}]*\}|C<n>", "C1", s.replace("${CHANGE}", "backfill")).strip()
+            for s in re.findall(
+                r"(?:chore|test|docs)\((?:\$\{CHANGE\}|backfill)\):[^`\"\n\\]*", js + skills
+            )
+        }
+        expected = {
+            "chore(backfill): plan": "boundary",
+            "chore(backfill): close C1": "boundary",
+            "chore(backfill): amend plan": "boundary",
+            "chore(backfill): merge C1 tests": "work",
+            # Made in the test writer's worktree; on the branch only through a merge.
+            "test(backfill):": None,
+            # The skills' own commits: the approval and the report.
+            "docs(backfill): approve": None,
+            "chore(backfill): gate": None,
+        }
+        self.assertEqual(found, set(expected))
+        for subject, kind in expected.items():
+            self.assertEqual(classify_subject("backfill", subject), kind, subject)
+
 
 class UnfinishedTests(unittest.TestCase):
     def setUp(self):

@@ -1,0 +1,378 @@
+// Tests for plugins/sdd/workflows/backfill.js: the migration's backfill of the
+// derived specification, one area at a time, against stubbed agents.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+
+import { runWorkflow } from './workflow_harness.mjs'
+
+const BACKFILL = fileURLToPath(new URL('../plugins/sdd/workflows/backfill.js', import.meta.url))
+const BUILD = fileURLToPath(new URL('../plugins/sdd/workflows/build.js', import.meta.url))
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+/** An area of the backfill plan, with overrides. Criterion texts are distinct tokens. */
+const AREA = (name, over = {}) => ({
+  name,
+  criteria: [
+    { id: `AC-${name}-1`, text: `${name.toUpperCase()}-ONE-TEXT` },
+    { id: `AC-${name}-2`, text: `${name.toUpperCase()}-TWO-TEXT` },
+  ],
+  paths: [`src/${name}.py`],
+  done: false,
+  ...over,
+})
+
+/** The run's args, with overrides. */
+const A = (over = {}) => ({
+  base: 'sha-base',
+  head: 'sha-head',
+  testCommand: 'make test',
+  pluginRoot: '/plugin',
+  areas: [AREA('pricing')],
+  ...over,
+})
+
+const WORKED = { branch: 'b', summary: 's', aborted: false, reason: '' }
+const CLEAN = { integrityViolations: [], conflict: false, conflictPaths: [] }
+const PASS = { ...CLEAN, testsPass: true, failures: [] }
+/** A merge whose test run fails on `test`, which names `criteria`. */
+const FAIL = (test = 't_bad', criteria = ['AC-pricing-1']) => ({
+  ...CLEAN,
+  testsPass: false,
+  failures: [{ test, message: `${test} FAILED-MESSAGE`, criteria }],
+})
+/** A saboteur report: a passing baseline and these edits. */
+const SAB = (...edits) => ({ baselinePassed: true, baselineOutput: '', edits })
+const E = (behaviour, caught, crashed = false) => ({ behaviour, caught, crashed })
+
+// What each agent answers unless a test overrides it; a function receives
+// (call count for that exact label, the label, the prompt).
+const DEFAULTS = {
+  tests: () => WORKED,
+  merge: () => PASS,
+  // A rewind reports the sha it was told to reset to, as a working one would.
+  rewind: (n, label, prompt) => ({ head: prompt.match(/git reset --hard (\S+)/)[1] }),
+  sabotage: () => SAB(E('B-CAUGHT', true)),
+  classify: () => ({ rulings: [] }),
+  'kill-test': () => WORKED,
+  'verify-kill': () => ({ baselinePassed: true, caught: true }),
+  close: (n, label) => ({ head: `sha-${label}-${n}` }),
+}
+
+/**
+ * An agent stub. `over` maps an exact label ('merge:pricing') or a prefix
+ * ('merge') to a result, or to a function of (call count, label, prompt); `null`
+ * is an agent that died. A merge result lacking `head` or `testsHead` gets
+ * `sha-<label>-<n>` and `sha-<label>-<n>-tests`.
+ */
+function stub(over) {
+  const counts = {}
+  return async (prompt, opts) => {
+    const label = opts.label
+    const prefix = label.split(':')[0]
+    const n = (counts[label] = (counts[label] ?? 0) + 1)
+    const v = label in over ? over[label] : prefix in over ? over[prefix] : DEFAULTS[prefix]
+    const result = typeof v === 'function' ? v(n, label, prompt) : v
+    if (prefix === 'merge' && result) {
+      return { head: `sha-${label}-${n}`, testsHead: `sha-${label}-${n}-tests`, ...result }
+    }
+    return result
+  }
+}
+
+const labels = (calls) => calls.map((c) => c.label)
+const prompt = (calls, label, nth = 0) => calls.filter((c) => c.label === label)[nth].prompt
+const backfill = (args, over = {}) => runWorkflow(BACKFILL, { args: A(args), agent: stub(over) })
+
+// ---------------------------------------------------------------------------
+// The brief's tests
+// ---------------------------------------------------------------------------
+
+test('one clean area runs tests, merge, sabotage and close, in that order', async () => {
+  const { result, calls } = await backfill({})
+  assert.deepEqual(labels(calls), ['tests:pricing', 'merge:pricing', 'sabotage:pricing', 'close:pricing'])
+  assert.equal(result.status, 'done')
+  assert.equal(result.blocked, null)
+  assert.equal(result.head, 'sha-close:pricing-1')
+  assert.deepEqual(result.areas, [{ name: 'pricing', disputes: [], closed: true }])
+  assert.deepEqual(result.sabotage, [
+    { id: 'C1-1', chunk: 'C1', behaviour: 'B-CAUGHT', outcome: 'caught', reason: '', question: '' },
+  ])
+  // The test writer works in a worktree; the merge and close commit on the branch.
+  const tests = calls.find((c) => c.label === 'tests:pricing')
+  assert.equal(tests.opts.agentType, 'sdd:test-writer')
+  assert.equal(tests.opts.isolation, 'worktree')
+  assert.equal(calls.find((c) => c.label === 'sabotage:pricing').opts.agentType, 'sdd:saboteur')
+  assert.equal(calls.find((c) => c.label === 'merge:pricing').opts.isolation, undefined)
+})
+
+test('a failing new test is a dispute: the area is rewound, not closed, and the next area runs', async () => {
+  const { result, calls } = await backfill(
+    { areas: [AREA('pricing'), AREA('auth')] },
+    { 'merge:pricing': FAIL('test_total', ['AC-pricing-1']) },
+  )
+  assert.deepEqual(labels(calls), [
+    'tests:pricing', 'merge:pricing', 'rewind:pricing',
+    'tests:auth', 'merge:auth', 'sabotage:auth', 'close:auth',
+  ])
+  // The rewind goes back to the tip before the area's merge.
+  assert.match(prompt(calls, 'rewind:pricing'), /git reset --hard sha-head\n/)
+  // The next area starts from that tip, so the disputed test is not on it.
+  assert.match(prompt(calls, 'tests:auth'), /git reset --hard sha-head\n/)
+  assert.equal(result.status, 'disputed')
+  assert.deepEqual(result.areas, [
+    {
+      name: 'pricing',
+      disputes: [{ id: 'AC-pricing-1', test: 'test_total', failure: 'test_total FAILED-MESSAGE' }],
+      closed: false,
+    },
+    { name: 'auth', disputes: [], closed: true },
+  ])
+  // Only the closed area's entries are recorded; the second area is chunk C2.
+  assert.deepEqual(result.sabotage.map((e) => [e.id, e.chunk]), [['C2-1', 'C2']])
+  assert.match(prompt(calls, 'close:auth'), /\*\*C2\*\*/)
+})
+
+test('the tests prompt allows an existing test only comment lines carrying a token', async () => {
+  const { calls } = await backfill({})
+  const p = prompt(calls, 'tests:pricing')
+  const flat = p.split(/\s+/).join(' ')
+  assert.match(flat, /an existing test may only gain comment lines carrying a token/i)
+  for (const marker of ['`#`', '`//`', '`--`', '`;`', '`%`']) assert.ok(p.includes(marker), marker)
+  assert.ok(flat.includes('separated by spaces or commas'))
+  assert.ok(flat.includes('nothing else on the line'))
+  // The commit subject check 3 licenses, the branch the merge reads, the criteria.
+  assert.ok(p.includes('test(backfill):'))
+  assert.ok(p.includes('git branch -f sdd/backfill/pricing/tests HEAD'))
+  assert.ok(p.includes('AC-pricing-1: PRICING-ONE-TEXT'))
+  assert.match(p, /^Before anything else, run exactly these three commands/)
+  assert.ok(p.includes('git update-ref refs/worktree/sdd-base sha-base'))
+})
+
+test('sabotage prompts name the area paths and use the focused command when given', async () => {
+  const area = AREA('pricing', { paths: ['src/price.py', 'src/tax.py'] })
+  const survivor = {
+    sabotage: SAB(E('B-SURVIVOR', false)),
+    classify: { rulings: [{ id: 'C1-1', ruling: 'test', reason: '', question: '' }] },
+  }
+  const focused = await backfill({ areas: [area], focusedTestCommand: 'pytest {files}' }, survivor)
+  for (const label of ['sabotage:pricing', 'verify-kill:pricing:C1-1']) {
+    const p = prompt(focused.calls, label)
+    assert.ok(p.includes('src/price.py') && p.includes('src/tax.py'), label)
+    assert.ok(p.includes('pytest {files}'), label)
+    // The whole suite is not paid per planted edit.
+    assert.ok(p.includes('do not run it'), label)
+  }
+  const whole = await backfill({ areas: [area] }, survivor)
+  for (const label of ['sabotage:pricing', 'verify-kill:pricing:C1-1']) {
+    const p = prompt(whole.calls, label)
+    assert.ok(p.includes('Test command: `make test`'), label)
+    assert.ok(!p.includes('{files}'), label)
+  }
+})
+
+test('an agent returning null blocks as agent-died, naming its label', async () => {
+  for (const label of ['tests:pricing', 'merge:pricing', 'sabotage:pricing', 'close:pricing']) {
+    const { result } = await backfill({}, { [label]: null })
+    assert.equal(result.status, 'blocked', label)
+    assert.equal(result.blocked.kind, 'agent-died', label)
+    assert.equal(result.blocked.where, label)
+    assert.deepEqual(result.areas, [{ name: 'pricing', disputes: [], closed: false }], label)
+  }
+})
+
+test('done areas are skipped', async () => {
+  const { result, calls } = await backfill({ areas: [AREA('pricing', { done: true }), AREA('auth')] })
+  assert.deepEqual(labels(calls), ['tests:auth', 'merge:auth', 'sabotage:auth', 'close:auth'])
+  assert.deepEqual(result.areas, [
+    { name: 'pricing', disputes: [], closed: true },
+    { name: 'auth', disputes: [], closed: true },
+  ])
+  // Chunk ids follow the plan's order, done areas included.
+  assert.deepEqual(result.sabotage.map((e) => e.chunk), ['C2'])
+})
+
+test('the classifier rules exactly as build.js does', async () => {
+  // A workflow script cannot import, so the classifier is written twice; its
+  // three answers and their wording must stay the same in both.
+  const rulings = (src) => {
+    const body = src.slice(src.indexOf('function classifyPrompt'))
+    const fn = body.slice(0, body.indexOf('\n}\n'))
+    // In the source the backticks are escaped inside a template literal.
+    return fn.match(/^- \\`(?:equivalent|unspecified|test)\\`:.*$/gm)
+  }
+  const enumOf = (src) => src.match(/ruling: \{type: 'string', enum: \[('equivalent'[^\]]*)\]\}/)[1]
+  const [mine, theirs] = await Promise.all([readFile(BACKFILL, 'utf8'), readFile(BUILD, 'utf8')])
+  assert.equal(rulings(mine).length, 3)
+  assert.deepEqual(rulings(mine), rulings(theirs))
+  assert.equal(enumOf(mine), enumOf(theirs))
+})
+
+// ---------------------------------------------------------------------------
+// Sabotage, kills and the ledger
+// ---------------------------------------------------------------------------
+
+test('survivors are classified: equivalent and unspecified recorded, test ruled ones killed', async () => {
+  const { result, calls } = await backfill({}, {
+    sabotage: SAB(E('B-CAUGHT', true), E('B-EQ', false), E('B-UNSPEC', false), E('B-KILL', false), E('B-CRASH', false, true)),
+    classify: {
+      rulings: [
+        { id: 'C1-2', ruling: 'equivalent', reason: 'R-EQ', question: '' },
+        { id: 'C1-3', ruling: 'unspecified', reason: '', question: 'Q-UNSPEC?' },
+        { id: 'C1-4', ruling: 'test', reason: '', question: '' },
+      ],
+    },
+  })
+  assert.deepEqual(labels(calls), [
+    'tests:pricing', 'merge:pricing', 'sabotage:pricing', 'classify:pricing',
+    'kill-test:pricing:C1-4', 'merge:pricing', 'verify-kill:pricing:C1-4', 'close:pricing',
+  ])
+  assert.deepEqual(
+    result.sabotage.map((e) => [e.id, e.outcome, e.reason, e.question]),
+    [
+      ['C1-1', 'caught', '', ''],
+      ['C1-2', 'equivalent', 'R-EQ', ''],
+      ['C1-3', 'unspecified', '', 'Q-UNSPEC?'],
+      ['C1-4', 'test-added', '', ''],
+    ],
+  )
+  assert.equal(result.status, 'done')
+  // The kill test starts from the tests sha the merge reported, blind to nothing
+  // but the behaviour; the second merge checks the kill-test branch from there.
+  assert.match(prompt(calls, 'kill-test:pricing:C1-4'), /git reset --hard sha-merge:pricing-1-tests\n/)
+  assert.ok(prompt(calls, 'kill-test:pricing:C1-4').includes('B-KILL'))
+  assert.ok(prompt(calls, 'merge:pricing', 1).includes('--start sha-merge:pricing-1-tests'))
+  // The ledger written at close holds every entry.
+  assert.ok(prompt(calls, 'close:pricing').includes('"Q-UNSPEC?"'))
+})
+
+test('a survivor no kill round catches is recorded survived; the area still closes', async () => {
+  const { result, calls } = await backfill({ maxAttempts: 2 }, {
+    sabotage: SAB(E('B-KILL', false)),
+    classify: { rulings: [{ id: 'C1-1', ruling: 'test', reason: '', question: '' }] },
+    'verify-kill': { baselinePassed: true, caught: false },
+  })
+  assert.equal(labels(calls).filter((l) => l.startsWith('kill-test')).length, 2)
+  assert.equal(result.sabotage[0].outcome, 'survived')
+  assert.match(result.sabotage[0].reason, /2 kill rounds/)
+  assert.equal(result.areas[0].closed, true)
+})
+
+test('a kill test that fails on the existing code is a dispute and rewinds the whole area', async () => {
+  const { result, calls } = await backfill({}, {
+    sabotage: SAB(E('B-KILL', false)),
+    classify: { rulings: [{ id: 'C1-1', ruling: 'test', reason: '', question: '' }] },
+    merge: (n) => (n === 2 ? FAIL('test_kill', ['AC-pricing-2']) : PASS),
+  })
+  assert.deepEqual(labels(calls).slice(-2), ['merge:pricing', 'rewind:pricing'])
+  assert.match(prompt(calls, 'rewind:pricing'), /git reset --hard sha-head\n/)
+  assert.equal(result.status, 'disputed')
+  assert.equal(result.head, 'sha-head')
+  assert.deepEqual(result.areas[0].disputes, [{ id: 'AC-pricing-2', test: 'test_kill', failure: 'test_kill FAILED-MESSAGE' }])
+  assert.deepEqual(result.sabotage, [])
+})
+
+test('a failing test naming several criteria, or none, gives one dispute per id', async () => {
+  const merge = { ...CLEAN, testsPass: false, failures: [
+    { test: 't1', message: 'm1', criteria: ['AC-pricing-1', 'AC-pricing-2'] },
+    { test: 't2', message: 'm2', criteria: [] },
+  ] }
+  const { result } = await backfill({}, { merge })
+  assert.deepEqual(result.areas[0].disputes, [
+    { id: 'AC-pricing-1', test: 't1', failure: 'm1' },
+    { id: 'AC-pricing-2', test: 't1', failure: 'm1' },
+    { id: '', test: 't2', failure: 'm2' },
+  ])
+})
+
+// ---------------------------------------------------------------------------
+// Blocks
+// ---------------------------------------------------------------------------
+
+test('an integrity finding blocks and rewinds the area', async () => {
+  const { result, calls } = await backfill({}, { merge: { ...PASS, integrityViolations: ['tests/test_x.py (existed...)'] } })
+  assert.equal(result.status, 'blocked')
+  assert.equal(result.blocked.kind, 'integrity')
+  assert.equal(result.blocked.where, 'merge:pricing')
+  assert.ok(labels(calls).includes('rewind:pricing'))
+  assert.equal(result.blocked.rewound, true)
+})
+
+test('a disputed area whose rewind fails blocks: the next area must not start on its tests', async () => {
+  const { result, calls } = await backfill(
+    { areas: [AREA('pricing'), AREA('auth')] },
+    { 'merge:pricing': FAIL(), rewind: { head: 'sha-elsewhere' } },
+  )
+  assert.equal(result.status, 'blocked')
+  assert.equal(result.blocked.where, 'rewind:pricing')
+  assert.ok(result.blocked.detail.includes('git reset --hard sha-head'))
+  assert.ok(!labels(calls).includes('tests:auth'))
+})
+
+test('an aborted test writer, a conflict and a failing baseline block as integrity', async () => {
+  const cases = [
+    [{ tests: { ...WORKED, aborted: true, reason: 'WHY' } }, 'tests:pricing'],
+    [{ merge: { ...PASS, conflict: true, conflictPaths: ['tests/x.py'] } }, 'merge:pricing'],
+    [{ sabotage: { baselinePassed: false, baselineOutput: 'OUT', edits: [] } }, 'sabotage:pricing'],
+    [{ sabotage: SAB() }, 'sabotage:pricing'],
+    [{ sabotage: SAB(E('B', false, true)) }, 'sabotage:pricing'],
+  ]
+  for (const [over, where] of cases) {
+    const { result } = await backfill({}, over)
+    assert.equal(result.status, 'blocked', where)
+    assert.deepEqual([result.blocked.kind, result.blocked.where], ['integrity', where])
+  }
+})
+
+test('the result reports the areas a block left untouched as not closed', async () => {
+  const { result } = await backfill({ areas: [AREA('pricing'), AREA('auth')] }, { 'tests:auth': null })
+  assert.deepEqual(result.areas.map((a) => a.closed), [true, false])
+  assert.deepEqual(result.sabotage.map((e) => e.chunk), ['C1'])
+})
+
+// ---------------------------------------------------------------------------
+// Arguments
+// ---------------------------------------------------------------------------
+
+test('arguments are checked before any agent runs', async () => {
+  const bad = [
+    { base: '' },
+    { head: undefined },
+    { testCommand: '' },
+    { pluginRoot: '' },
+    { areas: [] },
+    { areas: 'pricing' },
+    { areas: [AREA('Bad_Name')] },
+    { areas: [AREA('pricing'), AREA('pricing')] },
+    { areas: [AREA('pricing', { criteria: [] })] },
+    { areas: [AREA('pricing', { paths: 'src/p.py' })] },
+    { areas: [AREA('pricing', { done: 'no' })] },
+    { focusedTestCommand: 'pytest' },
+    { maxAttempts: 0 },
+  ]
+  for (const over of bad) {
+    let called = false
+    const agent = async () => {
+      called = true
+      return null
+    }
+    await assert.rejects(runWorkflow(BACKFILL, { args: A(over), agent }), /backfill:/, JSON.stringify(over))
+    assert.equal(called, false)
+  }
+})
+
+test('the commit subjects are the ones sddcheck classifies', async () => {
+  const over = {
+    sabotage: SAB(E('B-KILL', false)),
+    classify: { rulings: [{ id: 'C1-1', ruling: 'test', reason: '', question: '' }] },
+  }
+  const { calls } = await backfill({}, over)
+  assert.ok(prompt(calls, 'merge:pricing').includes('git merge --no-ff -m "chore(backfill): merge C1 tests" sdd/backfill/pricing/tests'))
+  assert.ok(prompt(calls, 'close:pricing').includes('`chore(backfill): close C1`'))
+  assert.ok(prompt(calls, 'close:pricing').includes('docs/sdd/changes/backfill/plan.md'))
+  assert.ok(prompt(calls, 'kill-test:pricing:C1-1').includes('test(backfill):'))
+})
