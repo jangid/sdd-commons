@@ -5,6 +5,65 @@ plugin's source root, so a consumer's install delivers it). All notable
 changes to the plugin are listed here. Versions follow semver as read from
 `plugins/sdd/.claude-plugin/plugin.json`.
 
+## 2.0.0 (breaking)
+
+SDD keeps one system specification under `docs/sdd/spec/`, describing the
+system as it stands, one file per area. A feature, alteration, removal or bug
+fix becomes a *change*: an edit to that specification on its own branch plus a
+short note. The build's contract is the difference the edit makes, computed
+from git; no criterion text is copied anywhere. A new `/sdd:run` drives several
+changes after one approval of a run plan. The last 1.x commit is tagged
+`v1.2.0`.
+
+**Breaking.** Layout marker `6`. Every `sddcheck.py` subcommand refuses a
+marker-5 project (`marker 5: run sdd:migrate`) until `/sdd:migrate` and
+`/sdd:backfill` have taken it to marker 6.
+
+| 1.x | 2.0 |
+|---|---|
+| feature, `docs/sdd/<feature>/` | change, `docs/sdd/changes/<change>/` |
+| `spec.md` (criteria `AC-<feature>-<n>`, `## Behaviour that changes`) | area files `docs/sdd/spec/<area>.md` (criteria `AC-<area>-<n>`) plus `change.md` (intent, non-goals, assumptions, defects, other tests that change; no criteria) |
+| `spec_sha256` of the spec | `contract_sha256` of the delta, the base's full sha and the note body |
+| `docs/sdd/features.md` | run plan `docs/sdd/runs/<run>/plan.md`, driven by `/sdd:run` |
+| `workflows/baseline.js`, the optional baseline of `migrate` | `workflows/backfill.js` and the `/sdd:backfill` skill: the migration names or writes a test for every derived criterion |
+| phases `no-spec`, `spec-draft`, `spec-approved`, `plan-stale`, `building`, `built`, `pass`, `fail`, `blocked` | `draft`, `approval-stale` (new), `approved`, `plan-stale`, `building`, `built`, `pass`, `fail`, `blocked`; a change with no note is not listed |
+| subcommands `spec-hash`, `ac-coverage` | `contract-hash`, `delta`, `amendment`, `coverage`, `verify-all` |
+| four skills | six: `spec`, `build`, `run`, `status`, `migrate`, `backfill` |
+
+- **Skills.** `spec` edits the specification and writes the note, approving on
+  the operator's yes by writing the contract hash; amending starts by setting
+  the note back to draft. `build` refuses a stale approval, extends the plan for
+  an amendment that only adds, and writes `## Unspecified behaviour` in the
+  report. `run` (new) plans, approves once, then drafts, cold-checks,
+  self-approves within the plan, builds and gates each change on stacked
+  branches, pausing under an ask rule. `status` adds runs, the specification's
+  totals and a `migrating` line. `migrate` lays out 1.x and 0.x, derives the
+  rest and takes the operator's approval as the change `backfill`; `backfill`
+  (new, split from `migrate` to keep both within 120 lines) tests it and writes
+  the marker.
+- **Gate.** Check 2 covers the whole specification with a static scan, finds
+  dangling tokens, and probes only files naming criteria the change added or
+  modified or a defect names; `verify-all` probes every naming file for CI.
+  Check 3 licenses changes to an existing test from the delta (a test naming a
+  modified or removed criterion, or one a defect names, or one listed under
+  `## Other tests that change`); refuses a merge with a parent not descending
+  from the base and an octopus merge, and judges merges three-way per test
+  path; refuses any change to `.sdd/config.toml` in the range once it existed at
+  the base; checks criterion ids against `next:`; gives the change `backfill`
+  alone a licence for comment lines naming criteria, and forbids it source
+  changes; and forbids a change that only adds left-open lines from changing
+  source or test files. Check 4 also fails on `unspecified` entries.
+- **Sabotage.** A survivor may be ruled `unspecified`: it changes something
+  observable that the specification neither requires nor releases. It carries
+  a question, is answered through `/sdd:spec` with a criterion or a
+  `## Left open on purpose` line, and is re-classified by the next build.
+- **Phase.** A passed change is judged at its report's head, and only while
+  its note is still approved with the same hash, so a change stacked on it
+  leaves it `pass`. `unfinished` reports a dead run's work on a fully ticked
+  plan too.
+- **Hook.** Both build roles are also kept out of `docs/sdd/spec/` and every
+  `change.md`.
+
 ## 1.2.0 — 2026-12-05
 
 - New optional `focused_test_command` in `.sdd/config.toml`, for projects whose
