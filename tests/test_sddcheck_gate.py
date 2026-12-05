@@ -949,8 +949,10 @@ class GateCliTests(GateBase):
         self.make()
         self.passing()
         self.assertEqual(self.gate().returncode, 0)
+        # Marker 5 with the 2.0 area files committed reads as a migration under way,
+        # in which only the change backfill may be gated.
         (self.repo / "docs/.sdd-version").write_text("5\n")
-        self.assert_marked_failed(self.gate(), "marker 5: run sdd:migrate")
+        self.assert_marked_failed(self.gate(), "migrating to marker 6: only the change backfill")
 
     def test_a_later_base_is_refused(self):
         self.passing()
@@ -1025,6 +1027,9 @@ def all_subcommands(base):
 
 class CommandTests(GateBase):
     def test_marker_five_is_refused_with_the_migrate_message(self):
+        # A 1.x project: no area file and no backfill note committed (either would
+        # make it a migration under way).
+        commit(self.repo, "chore: a 1.x project", {"docs/sdd/spec/p.md": None})
         marker = self.repo / "docs/.sdd-version"
         marker.write_text("5\n")
         with self.assertRaisesRegex(SddError, r"^marker 5: run sdd:migrate$"):
@@ -1092,7 +1097,7 @@ class MigrationTests(unittest.TestCase):
 
     REFUSED = (
         "sddcheck: migrating to marker 6: only the change backfill can be checked "
-        "until sdd:migrate writes the marker\n"
+        "until sdd:backfill writes the marker\n"
     )
 
     def setUp(self):
@@ -1173,12 +1178,73 @@ class MigrationTests(unittest.TestCase):
         commit(self.repo, "chore: no marker", {"docs/.sdd-version": None})
         self.assertEqual(self.cli("status").stdout.splitlines()[0], "migrating\t0\t1")
 
+    SOURCE = "a backfill may not change source: src/app.py"
+
+    def test_a_backfill_may_not_change_source(self):
+        # The backfill tests the code as it is: a source edit, by an implementer's
+        # commit or by hand, would make a disputed test pass without the operator.
+        self.backfilled()
+        clean = run_gate(self.repo, "backfill")
+        self.assertEqual((clean.status, clean.checks["integrity"]), ("pass", []))
+        for subject in ("feat(backfill): make the test pass", "chore: tweak by hand"):
+            with self.subTest(subject=subject):
+                start = git(self.repo, "rev-parse", "HEAD")
+                commit(self.repo, subject, {"src/app.py": "def app():\n    return 2\n"})
+                r = run_gate(self.repo, "backfill")
+                self.assertEqual(r.status, "fail")
+                self.assertIn(self.SOURCE, r.checks["integrity"])
+                git(self.repo, "reset", "-q", "--hard", start)
+
+    def test_backfill_source_paths_lists_each_changed_source_file(self):
+        # The gate applies it to the change named backfill only; any other change
+        # builds code.
+        self.assertEqual(
+            sddcheck.backfill_source_paths(self.repo, load_config(self.repo), self.base, "HEAD"),
+            [],
+        )
+        commit(self.repo, "feat(c): code", {"src/app.py": "def app():\n    return 2\n"})
+        self.assertEqual(
+            sddcheck.backfill_source_paths(self.repo, load_config(self.repo), self.base, "HEAD"),
+            [self.SOURCE],
+        )
+
+    def test_coverage_runs_after_layout_with_no_backfill(self):
+        # Nothing left to derive: no backfill note, only the laid-out areas. sdd:migrate
+        # runs `coverage` before writing the marker, so it must run in this state, and
+        # report dangling tokens too.
+        commit(self.repo, "chore: drop the note", {"docs/sdd/changes/backfill/change.md": None})
+        r = self.cli("coverage")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("AC-pricing-1 is named by no tracked test file", r.stdout)
+        commit(self.repo, "test: name both, and one more", {
+            "tests/test_pricing.py": "# AC-pricing-1, AC-pricing-2, AC-pricing-9\n",
+        })
+        r = self.cli("coverage")
+        self.assertEqual(
+            (r.returncode, r.stdout),
+            (1, "tests/test_pricing.py names AC-pricing-9, which the specification does not define (dangling)\n"),
+        )
+        self.assertEqual(self.cli("status").stdout.splitlines()[0], "migrating\t0\t0")
+
+    def test_an_untracked_backfill_note_is_not_a_migration(self):
+        # Only committed migration state counts: a stray, untracked note does not open
+        # an older project to the tool.
+        bare = make_repo(self.repo.parent / "bare")
+        (bare / "docs/.sdd-version").write_text("5\n")
+        commit(bare, "chore: marker 5", {})
+        write_change(bare, "backfill")
+        r = run_cli("--root", bare, "status")
+        self.assertEqual((r.returncode, r.stderr), (2, "sddcheck: marker 5: run sdd:migrate\n"))
+
     def test_without_the_backfill_or_with_a_newer_marker_nothing_is_migrating(self):
         (self.repo / "docs/.sdd-version").write_text("7\n")
         r = self.cli("status")
         self.assertEqual((r.returncode, r.stderr), (2, "sddcheck: marker 7: run sdd:migrate\n"))
         (self.repo / "docs/.sdd-version").write_text("5\n")
-        (self.repo / "docs/sdd/changes/backfill/change.md").unlink()
+        # Neither a committed backfill note nor a committed area file: not migrating.
+        commit(self.repo, "chore: undo the migration", {
+            "docs/sdd/changes/backfill/change.md": None, "docs/sdd/spec/pricing.md": None,
+        })
         r = self.cli("status")
         self.assertEqual((r.returncode, r.stderr), (2, "sddcheck: marker 5: run sdd:migrate\n"))
 

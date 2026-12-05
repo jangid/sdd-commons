@@ -43,12 +43,15 @@ Usage:
 refuses a project that is not its repository's root, or whose `docs/.sdd-version`
 is not `6` (`marker <n>: run sdd:migrate`; with no marker, `run sdd:spec to set the
 project up`, or `run sdd:migrate` when `docs/sdd/` exists), and needs a valid
-`.sdd/config.toml`. One exception: a project part-way through sdd:migrate (an older
-marker or none, and the note `docs/sdd/changes/backfill/change.md`) is read, since
+`.sdd/config.toml`. One exception: a project part-way through the migration (an
+older marker or none, and a committed backfill note `docs/sdd/changes/backfill/
+change.md` or area file under `docs/sdd/spec/`) is read, since
 the migration writes marker 6 only after `gate backfill` passes; a subcommand naming
 a change may then name only `backfill`, and `status` first prints
 `migrating\\t<areas done>\\t<areas left>` (the backfill plan's ticked and unticked
-chunks; before the plan, every area the backfill's delta adds to is left).
+chunks; before the plan, every area the backfill's delta adds to is left; before
+the backfill note, 0 and 0). For the change `backfill` the gate also fails on every
+source path it changed: the backfill tests the code as it stands.
 
 Exit codes (the same for every subcommand in this file):
     0  clean
@@ -1754,6 +1757,24 @@ def built_paths(root: Path, cfg: Config, base: str, head: str) -> list[str]:
     return found
 
 
+def backfill_source_paths(root: Path, cfg: Config, base: str, head: str) -> list[str]:
+    """Findings for the change named `backfill`: each path `base..head` touches that
+    matches a source glob and no test glob (`a backfill may not change source:
+    <path>`), in diff order; a rename yields both its paths.
+
+    The backfill tests the code as it stands (design §8.3): a source edit, by an
+    implementer's commit or by hand, could make a disputed test pass without the
+    operator's ruling. A path matching a test glob too is a test, judged by check 3.
+    """
+    sources = [_glob_regex(g) for g in cfg.source_globs]
+    found: list[str] = []
+    for _status, paths in _name_status(root, base, head):
+        for rel in paths:
+            if any(g.fullmatch(rel) for g in sources) and not is_test_path(cfg, rel):
+                found.append(f"a backfill may not change source: {rel}")
+    return found
+
+
 def _builds_nothing_on_disk(root: Path, change: str) -> bool:
     """`builds_nothing` for `change` as it stands, measured from its note's base."""
     note = load_change(root, change)
@@ -1874,13 +1895,18 @@ BACKFILL = "backfill"
 
 
 def migrating(root: Path) -> bool:
-    """True while sdd:migrate is taking the project to marker 6 (design §8.4).
+    """True while sdd:migrate and sdd:backfill are taking the project to marker 6.
 
-    The migration writes the marker only after `gate backfill` passes, so until then
-    the project has an older marker (a number below 6) or none, and the backfill's
-    note `docs/sdd/changes/backfill/change.md`. A newer marker is never migrating.
+    The marker is written only after `gate backfill` passes (or, with nothing to
+    backfill, after `coverage` and the test command are clean), so until then the
+    project has an older marker (a number below 6) or none, and committed migration
+    state: the backfill's note `docs/sdd/changes/backfill/change.md`, or an area file
+    under `docs/sdd/spec/` (which no older layout has: sdd:migrate refuses a 1.x
+    feature named `spec`). Only tracked files count, so a stray untracked note does
+    not open an older project to the tool. A newer marker is never migrating.
     """
-    if not (root / CHANGES_DIR / BACKFILL / "change.md").is_file():
+    state = _git(root, "ls-files", "--", f"{CHANGES_DIR}/{BACKFILL}/change.md", SPEC_DIR)
+    if state.returncode != 0 or not state.stdout.strip():
         return False
     path = root / MARKER_PATH
     if not path.is_file():
@@ -1894,12 +1920,15 @@ def migration_progress(root: Path) -> tuple[int, int]:
 
     The backfill's plan has one chunk per area, so these are its ticked and unticked
     chunks. Before the plan is written every area the backfill's delta adds a criterion
-    to is left. SddError when the note or the delta cannot be read.
+    to is left; with no backfill note yet (layout done, derive not approved) both are 0.
+    SddError when the note or the delta cannot be read.
     """
     plan = load_plan(root, BACKFILL)
     if plan is not None:
         done = sum(1 for _, ticked in plan.chunks if ticked)
         return done, len(plan.chunks) - done
+    if not (root / CHANGES_DIR / BACKFILL / "change.md").is_file():
+        return 0, 0
     note = load_change(root, BACKFILL)
     delta = compute_delta(root, _require_base(root, note))
     return 0, len({c.area for c in delta.added})
@@ -1921,7 +1950,7 @@ def _require_marker(root: Path, change: str | None = None) -> None:
         if change is not None and change != BACKFILL:
             raise SddError(
                 "migrating to marker 6: only the change backfill can be checked "
-                "until sdd:migrate writes the marker"
+                "until sdd:backfill writes the marker"
             )
         return
     path = root / MARKER_PATH
@@ -2047,7 +2076,8 @@ def run_gate(
     when the shell cannot find the command). The coverage check is `check_coverage`
     over the whole specification. The integrity check is `check_history` over
     `base..HEAD`, plus the approved-state findings (`_approved_state`), plus, for a
-    contract that builds nothing, every source or test path it changed (`built_paths`), plus one
+    contract that builds nothing, every source or test path it changed (`built_paths`), plus,
+    for the change named `backfill`, every source path it changed (`backfill_source_paths`), plus one
     finding per uncommitted path: the other checks read the working tree, so the tree
     must be exactly what HEAD holds for the history check to speak for it. The sabotage
     check is `check_sabotage`.
@@ -2075,6 +2105,9 @@ def run_gate(
     if builds_nothing(delta, note):
         # Exempt from chunks and sabotage, so it may carry no source or test change.
         integrity += built_paths(root, cfg, base_sha, head_sha)
+    if note.name == BACKFILL:
+        # The backfill tests existing code; it may not change it.
+        integrity += backfill_source_paths(root, cfg, base_sha, head_sha)
     integrity += [
         f"working tree has uncommitted changes: {p}" for p in _dirty_paths(root, change)
     ]
