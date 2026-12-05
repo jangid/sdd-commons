@@ -1246,6 +1246,12 @@ async function landFinding(t, round) {
   // A boundary commit ends the landing, so `sddcheck.py unfinished` can tell a
   // landed finding from a dead run's merges on a fully ticked plan.
   const landed = await dispatch(`land:${f.id}`, landPrompt(f), {phase: 'Review', schema: HEAD})
+  // The same head back means no commit was made: without the boundary the landing
+  // cannot be told from a dead run's merges, so treat it as a dead agent (the block
+  // still rewinds the finding's merges, since `landing` is set).
+  if (landed.head === tip) {
+    throw new Blocked('agent-died', `land:${f.id}`, `the land agent reported the head it was given (${tip}): no boundary commit was made`)
+  }
   tip = landed.head
   landing = null
 }

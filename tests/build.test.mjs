@@ -1933,3 +1933,18 @@ test('each landed review finding ends on a boundary commit', async () => {
   assert.equal(dead.result.blocked.where, 'land:R1-1')
   assert.equal(dead.result.blocked.rewound, true)
 })
+
+test('a land that reports the head it was given made no boundary commit: a block', async () => {
+  // The suite merge left the tip at sha-suite:1:R1-1-1; a land answering that same
+  // sha committed nothing, so `unfinished` could not tell the landing ended.
+  const { result } = await build(
+    { chunks: [C('C1')] },
+    { review: firstRound([F('CLAIM-1')]), land: () => ({ head: 'sha-suite:1:R1-1-1' }) },
+  )
+  assert.equal(result.status, 'blocked')
+  assert.equal(result.blocked.kind, 'agent-died')
+  assert.equal(result.blocked.where, 'land:R1-1')
+  assert.match(result.blocked.detail, /no boundary commit/)
+  // Like a dead land, the finding's unfinished merges are rewound.
+  assert.equal(result.blocked.rewound, true)
+})
