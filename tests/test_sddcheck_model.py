@@ -195,6 +195,14 @@ class AreaTests(unittest.TestCase):
             with self.assertRaises(SddError, msg=bad):
                 parse_area("pricing", AREA.replace("next: 4\n", bad))
 
+    def test_an_area_may_not_be_named_readme(self):
+        # docs/sdd/spec/readme.md and the index README.md are one file on a
+        # case-insensitive filesystem.
+        text = AREA.replace("pricing", "readme")
+        self.assertNotEqual(text, AREA)
+        with self.assertRaisesRegex(SddError, "readme"):
+            parse_area("readme", text)
+
     def test_area_frontmatter_must_name_its_file(self):
         with self.assertRaises(SddError):
             parse_area("pricing", AREA.replace("area: pricing", "area: auth"))

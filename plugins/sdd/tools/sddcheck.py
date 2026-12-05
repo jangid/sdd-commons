@@ -312,10 +312,14 @@ def parse_area(name: str, text: str) -> Area:
     indented list is part of the criterion), whitespace-normalised. Any other list
     item under `## Criteria` that is not nested in a criterion is SddError naming the
     file and line: a criterion written without the exact bold lead must not silently
-    drop out of coverage, the delta and the hash. SddError too when `next:` is missing
-    or not a number, when the frontmatter names another area, when a criterion's id is not a
-    token, belongs to another area, or repeats an earlier id.
+    drop out of coverage, the delta and the hash. SddError too when the area is named
+    `readme`, when `next:` is missing or not a number, when the frontmatter names
+    another area, when a criterion's id is not a token, belongs to another area, or
+    repeats an earlier id.
     """
+    if name == "readme":
+        # On a case-insensitive filesystem `readme.md` is the index `README.md`.
+        raise SddError("an area may not be named readme: it collides with the index README.md")
     meta = _frontmatter(text)
     if meta.get("area", name) != name:
         raise SddError(f"area file {name}.md says `area: {meta['area']}`")
