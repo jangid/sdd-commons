@@ -14,9 +14,13 @@ const BUILD = fileURLToPath(new URL('../plugins/sdd/workflows/build.js', import.
 // Fixtures
 // ---------------------------------------------------------------------------
 
+// The chunk each fixture area has in the backfill plan.
+const CHUNKS = { pricing: 'C1', auth: 'C2' }
+
 /** An area of the backfill plan, with overrides. Criterion texts are distinct tokens. */
 const AREA = (name, over = {}) => ({
   name,
+  chunk: CHUNKS[name] ?? 'C9',
   criteria: [
     { id: `AC-${name}-1`, text: `${name.toUpperCase()}-ONE-TEXT` },
     { id: `AC-${name}-2`, text: `${name.toUpperCase()}-TWO-TEXT` },
@@ -37,7 +41,7 @@ const A = (over = {}) => ({
 })
 
 const WORKED = { branch: 'b', summary: 's', aborted: false, reason: '' }
-const CLEAN = { integrityViolations: [], conflict: false, conflictPaths: [] }
+const CLEAN = { integrityViolations: [], conflict: false, conflictPaths: [], expectedFailures: [] }
 const PASS = { ...CLEAN, testsPass: true, failures: [] }
 /** A merge whose test run fails on `test`, which names `criteria`. */
 const FAIL = (test = 't_bad', criteria = ['AC-pricing-1']) => ({
@@ -192,7 +196,7 @@ test('done areas are skipped', async () => {
     { name: 'pricing', disputes: [], closed: true },
     { name: 'auth', disputes: [], closed: true },
   ])
-  // Chunk ids follow the plan's order, done areas included.
+  // Each area closes as the chunk it was given.
   assert.deepEqual(result.sabotage.map((e) => e.chunk), ['C2'])
 })
 
@@ -245,6 +249,7 @@ test('survivors are classified: equivalent and unspecified recorded, test ruled 
   // but the behaviour; the second merge checks the kill-test branch from there.
   assert.match(prompt(calls, 'kill-test:pricing:C1-4'), /git reset --hard sha-merge:pricing-1-tests\n/)
   assert.ok(prompt(calls, 'kill-test:pricing:C1-4').includes('B-KILL'))
+  assert.ok(prompt(calls, 'kill-test:pricing:C1-4').includes('mark no test as an expected failure'))
   assert.ok(prompt(calls, 'merge:pricing', 1).includes('--start sha-merge:pricing-1-tests'))
   // The ledger written at close holds every entry.
   assert.ok(prompt(calls, 'close:pricing').includes('"Q-UNSPEC?"'))
@@ -375,4 +380,92 @@ test('the commit subjects are the ones sddcheck classifies', async () => {
   assert.ok(prompt(calls, 'close:pricing').includes('`chore(backfill): close C1`'))
   assert.ok(prompt(calls, 'close:pricing').includes('docs/sdd/changes/backfill/plan.md'))
   assert.ok(prompt(calls, 'kill-test:pricing:C1-1').includes('test(backfill):'))
+})
+
+// ---------------------------------------------------------------------------
+// Chunk ids and expected failures (review fixes)
+// ---------------------------------------------------------------------------
+
+test('each area closes as the chunk id it was given, not by its position', async () => {
+  const { result, calls } = await backfill({ areas: [AREA('pricing', { chunk: 'C4' })] })
+  assert.match(prompt(calls, 'close:pricing'), /- \[ \] \*\*C4\*\*/)
+  assert.ok(prompt(calls, 'merge:pricing').includes('"chore(backfill): merge C4 tests"'))
+  assert.deepEqual(result.sabotage.map((e) => [e.id, e.chunk]), [['C4-1', 'C4']])
+})
+
+test('chunk ids and expected failures are checked before any agent runs', async () => {
+  const bad = [
+    { areas: [AREA('pricing', { chunk: undefined })] },
+    { areas: [AREA('pricing', { chunk: 'X1' })] },
+    { areas: [AREA('pricing', { chunk: 'C1' }), AREA('auth', { chunk: 'C1' })] },
+    { areas: [AREA('pricing', { expectedFailures: 'AC-pricing-1' })] },
+    { areas: [AREA('pricing', { expectedFailures: ['AC-auth-1'] })] },
+  ]
+  for (const over of bad) {
+    let called = false
+    const agent = async () => {
+      called = true
+      return null
+    }
+    await assert.rejects(runWorkflow(BACKFILL, { args: A(over), agent }), /backfill:/, JSON.stringify(over))
+    assert.equal(called, false)
+  }
+})
+
+test('the tests prompt allows expected failures only for the listed criteria', async () => {
+  const listed = await backfill({ areas: [AREA('pricing', { expectedFailures: ['AC-pricing-2'] })] })
+  const p = prompt(listed.calls, 'tests:pricing').split(/\s+/).join(' ')
+  assert.ok(p.includes('Only these criteria may be marked as expected failures: AC-pricing-2'), p)
+  assert.ok(p.includes("mark it as an expected failure in the project's own test framework"))
+  assert.ok(p.includes('Mark no other test as an expected failure, and skip or disable none'))
+  const none = await backfill({})
+  const q = prompt(none.calls, 'tests:pricing').split(/\s+/).join(' ')
+  assert.ok(q.includes('Mark no test as an expected failure, and skip or disable none'), q)
+  assert.ok(!q.includes('Only these criteria'))
+})
+
+test('the tests prompt keeps a failing test as written and never edits source', async () => {
+  const { calls } = await backfill({})
+  const p = prompt(calls, 'tests:pricing').split(/\s+/).join(' ')
+  assert.ok(p.includes('you keep exactly as written and name in your summary'), p)
+  assert.ok(p.includes('never something to make pass'))
+  assert.ok(p.includes('never edit source files'))
+})
+
+test('the merge reports every expected-failure or skip marker the area added', async () => {
+  const { calls } = await backfill({})
+  const p = prompt(calls, 'merge:pricing').split(/\s+/).join(' ')
+  assert.ok(p.includes('`expectedFailures`'), p)
+  assert.ok(p.includes('git diff sha-head..HEAD'))
+  assert.ok(p.includes('expected failure, skipped or otherwise disabled'))
+})
+
+test('a listed expected failure passes through', async () => {
+  const { result, calls } = await backfill(
+    { areas: [AREA('pricing', { expectedFailures: ['AC-pricing-1'] })] },
+    { merge: { ...PASS, expectedFailures: [{ test: 't_total', criteria: ['AC-pricing-1'] }] } },
+  )
+  assert.equal(result.status, 'done')
+  assert.ok(labels(calls).includes('close:pricing'))
+})
+
+test('an unlisted expected failure, or one naming no criterion, is a dispute', async () => {
+  const merge = { ...PASS, expectedFailures: [
+    { test: 't_ok', criteria: ['AC-pricing-1'] },
+    { test: 't_hidden', criteria: ['AC-pricing-1', 'AC-pricing-2'] },
+    { test: 't_bare', criteria: [] },
+  ] }
+  const { result, calls } = await backfill(
+    { areas: [AREA('pricing', { expectedFailures: ['AC-pricing-1'] }), AREA('auth')] },
+    { 'merge:pricing': merge },
+  )
+  assert.deepEqual(labels(calls).slice(0, 3), ['tests:pricing', 'merge:pricing', 'rewind:pricing'])
+  assert.ok(labels(calls).includes('close:auth'))
+  assert.equal(result.status, 'disputed')
+  const why = 'marked as an expected failure (or skipped) without the operator\'s ruling'
+  assert.deepEqual(result.areas[0].disputes, [
+    { id: 'AC-pricing-2', test: 't_hidden', failure: why },
+    { id: '', test: 't_bare', failure: why },
+  ])
+  assert.equal(result.areas[0].closed, false)
 })

@@ -1,7 +1,7 @@
 export const meta = {
   name: 'backfill',
   description: 'Backfill a migrated project\'s derived specification: per area, name the existing tests that pin each criterion, write tests for the rest, return disputes, and check the tests bite.',
-  whenToUse: 'Launched by the sdd:migrate skill once the derived specification is approved. Not for direct use.',
+  whenToUse: 'Launched by the sdd:backfill skill once the derived specification is approved and planned. Not for direct use.',
   phases: [
     {title: 'Backfill'},
     {title: 'Sabotage'},
@@ -16,7 +16,7 @@ export const meta = {
 // criterion, and its plan has one chunk per area. This script makes each
 // area's criteria tested, one area at a time, in plan order. Like build.js it
 // never runs a command itself: every fact about the repository is an agent's
-// report, and only `sddcheck.py gate backfill`, run by the sdd:migrate skill
+// report, and only `sddcheck.py gate backfill`, run by the sdd:backfill skill
 // afterwards, decides the result.
 //
 // Per area not yet done:
@@ -42,10 +42,13 @@ export const meta = {
 //   close:<area>     ticks the area's chunk in docs/sdd/changes/backfill/plan.md
 //                    and writes its sabotage ledger entries, in one commit.
 //
-// The test writer reads `## Expected failures` in the backfill note: there the
-// sdd:migrate skill records the disputes the operator ruled code defects, and
-// such a test is written, kept and marked as an expected failure in the
-// project's own test framework (§8.3, the one exception to A4).
+// Expected failures. The sdd:backfill skill records under `## Expected
+// failures` in the backfill note the disputes the operator ruled code defects,
+// and passes their ids as each area's `expectedFailures`: only such a test is
+// kept and marked as an expected failure in the project's own test framework
+// (§8.3, the one exception to A4). The merge reports every expected-failure or
+// skip marker the area's tests added, and a marker naming any other criterion,
+// or none, is a dispute: otherwise a test writer could hide one by marking it.
 //
 // Commit subjects: `chore(backfill): merge C<n> tests` (workflow work) and
 // `chore(backfill): close C<n>` (a boundary), which `sddcheck.py unfinished`
@@ -66,11 +69,13 @@ export const meta = {
 //                        the area's criteria. '' (default): they use testCommand
 //   pluginRoot           the installed plugin's directory (for sddcheck.py)
 //   maxAttempts          kill rounds per surviving edit (default 3)
-//   areas                every area of the backfill plan, in plan order (the
-//                        n-th is chunk C<n>), done ones included:
-//                        [{name, criteria: [{id, text}], paths: [string],
-//                          done: boolean}]; `done` (its chunk is ticked)
-//                        areas are skipped
+//   areas                every area of the backfill plan, in plan order, done
+//                        ones included: [{name, chunk, criteria: [{id, text}],
+//                        paths: [string], done: boolean, expectedFailures?:
+//                        [id]}]; `chunk` is its plan chunk id (`C<n>`), `done`
+//                        (its chunk is ticked) areas are skipped, and
+//                        `expectedFailures` (default []) the criteria of the
+//                        area listed under the note's `## Expected failures`
 //
 // Returns:
 //   {status: 'done' | 'disputed' | 'blocked',
@@ -108,6 +113,7 @@ if (!Array.isArray(input.areas) || input.areas.length === 0) {
   throw new Error('backfill: args.areas must list the plan\'s areas')
 }
 const seen = new Set()
+const chunks = new Set()
 for (const area of input.areas) {
   const what = `backfill: area ${JSON.stringify(area?.name)}`
   if (typeof area !== 'object' || area === null || typeof area.name !== 'string' || !NAME.test(area.name)) {
@@ -123,6 +129,18 @@ for (const area of input.areas) {
     throw new Error(`${what}: paths must be a list of strings`)
   }
   if (typeof area.done !== 'boolean') throw new Error(`${what}: done must be a boolean`)
+  // The plan's chunk id, given rather than counted, so an area removed from the
+  // plan leaves the others' ids alone.
+  if (typeof area.chunk !== 'string' || !/^C[0-9]+$/.test(area.chunk)) {
+    throw new Error(`${what}: chunk must be its plan chunk id, C<n>`)
+  }
+  if (chunks.has(area.chunk)) throw new Error(`${what}: chunk ${area.chunk} is listed twice`)
+  chunks.add(area.chunk)
+  const ids = new Set(area.criteria.map((c) => c.id))
+  const expected = area.expectedFailures ?? []
+  if (!Array.isArray(expected) || !expected.every((id) => ids.has(id))) {
+    throw new Error(`${what}: expectedFailures must list ids of the area's own criteria`)
+  }
 }
 
 // The change this workflow builds: check 3 grants the annotation licence to
@@ -134,8 +152,8 @@ const SPEC_DIR = 'docs/sdd/spec/'
 // The branch tip; replaced by every `head` a committing agent returns.
 let tip = input.head
 
-// Copies with their chunk ids, so the caller's args are never touched.
-const AREAS = input.areas.map((a, i) => ({...a, chunk: `C${i + 1}`, disputes: [], closed: a.done}))
+// Copies, so the caller's args are never touched.
+const AREAS = input.areas.map((a) => ({...a, expectedFailures: a.expectedFailures ?? [], disputes: [], closed: a.done}))
 
 // --- Schemas ----------------------------------------------------------------
 
@@ -172,12 +190,22 @@ const MERGE = {
     },
     conflict: {type: 'boolean'},
     conflictPaths: {type: 'array', items: {type: 'string'}},
+    // Every expected-failure or skip marker in the area's test changes, with the
+    // criterion ids the marked test names.
+    expectedFailures: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {test: {type: 'string'}, criteria: {type: 'array', items: {type: 'string'}}},
+        required: ['test', 'criteria'],
+      },
+    },
     // The tests branch sha at merge time: a kill test is reset to it, and the
     // next merge checks the branch from it.
     testsHead: {type: 'string'},
     head: {type: 'string'},
   },
-  required: ['integrityViolations', 'testsPass', 'failures', 'conflict', 'conflictPaths', 'testsHead', 'head'],
+  required: ['integrityViolations', 'testsPass', 'failures', 'conflict', 'conflictPaths', 'expectedFailures', 'testsHead', 'head'],
 }
 const HEAD = {
   type: 'object',
@@ -302,6 +330,14 @@ async function merge(area) {
       : [{test: input.testCommand, message: 'test command failed without naming a test', criteria: []}]
     throw new Disputed(failures)
   }
+  // A passing suite proves nothing about a test marked to fail or skipped: only
+  // the criteria the operator ruled code defects may be marked.
+  const allowed = new Set(area.expectedFailures)
+  const why = 'marked as an expected failure (or skipped) without the operator\'s ruling'
+  const hidden = result.expectedFailures
+    .map((m) => ({test: m.test, message: why, criteria: m.criteria.filter((id) => !allowed.has(id))}))
+    .filter((m, i) => m.criteria.length > 0 || result.expectedFailures[i].criteria.length === 0)
+  if (hidden.length > 0) throw new Disputed(hidden)
 }
 
 /** One dispute per criterion each failing test names ('' when it names none). */
@@ -531,6 +567,14 @@ function annotationRule(area) {
 No other word on the line, no block comment (\`/*\`), no comment after code, no preprocessor line, and no line of the file deleted or edited. Put the line just above the test it describes, never inside a string.`
 }
 
+/** Which tests may be marked as expected failures: only those the operator ruled. */
+function expectedNote(area) {
+  if (area.expectedFailures.length === 0) {
+    return 'Mark no test as an expected failure, and skip or disable none: a test that fails on the code is a dispute for the operator.'
+  }
+  return `Only these criteria may be marked as expected failures: ${area.expectedFailures.join(', ')}. The operator has ruled that the code violates each (see \`## Expected failures\` in ${notePath()}): write its test to pin the criterion all the same, and mark it as an expected failure in the project's own test framework (strict where the framework allows, so it fails once the code is fixed), with a reason naming the criterion's id. Mark no other test as an expected failure, and skip or disable none: any other marker is a dispute.`
+}
+
 function testsPrompt(area) {
   return `${resetTo(area.start)}
 ${backfillNote()}
@@ -543,7 +587,7 @@ Read the code and the existing tests to find what already pins each criterion, b
 
 - Where an existing test already pins a criterion, add the criterion's token to that test file on a comment line of its own. ${annotationRule(area)}
 - Where nothing pins a criterion, write a test that does, naming its token, in a new test file under \`test_globs\` in .sdd/config.toml.
-- If ${notePath()} lists a criterion of this area under \`## Expected failures\`, the operator has ruled that the code violates it: write its test to pin the criterion all the same, and mark that test as an expected failure in the project's own test framework (strict where the framework allows, so it fails once the code is fixed), with a reason naming the criterion's id.
+- ${expectedNote(area)}
 
 Run the tests you wrote. A test that fails because of a mistake in the test itself (an import, a fixture, a name) you fix. A test that fails because the code does not do what the criterion says you keep exactly as written and name in your summary: that is a dispute for the operator, never something to make pass. Never copy a criterion's text into a file, and never edit source files, docs/sdd/ or .sdd/.
 
@@ -578,6 +622,8 @@ function mergePrompt(area) {
     ${input.testCommand}
 
    \`testsPass\` is true only if it exits 0. List each failing test in \`failures\` with its failure message and, in \`criteria\`, the criterion ids (\`AC-<area>-<n>\`) the test names: in its name, its docstring, or the comment lines just above it (an empty list if none). If it fails with no identifiable failing test, report one failure whose \`test\` is \`${input.testCommand}\`, whose \`message\` is the last lines of its output, with empty \`criteria\`.
+
+4. Whether or not the tests passed, run \`git diff ${area.preMerge}..HEAD\` over the test files and list, in \`expectedFailures\`, every test it marks as an expected failure, skipped or otherwise disabled (an \`xfail\`, a \`skip\`, a \`todo\`, an ignore attribute, or the like), each as {test, criteria}: \`criteria\` the criterion ids the test names (empty if none). An empty list if there are none. You judge nothing: report them all.
 
 ${ownFilesNote()} Return \`head\`: the output of \`git rev-parse HEAD\` when you finish.`
 }
@@ -655,7 +701,7 @@ Add a test to the area \`${area.name}\` (chunk ${area.chunk}). Your tree is the 
 
 ${criteriaOf(area)}
 
-Write a test that pins the behaviour the specification requires here, naming the criterion it pins by its token, so that this change would fail it. Write the assertion from the criterion, not from what the code returns. Put it in a test file this backfill added, or a new one; ${annotationRule(area).replace(/^An existing/, 'an existing')}
+Write a test that pins the behaviour the specification requires here, naming the criterion it pins by its token, so that this change would fail it. Write the assertion from the criterion, not from what the code returns, and mark no test as an expected failure, skipped or disabled. Put it in a test file this backfill added, or a new one; ${annotationRule(area).replace(/^An existing/, 'an existing')}
 ${again}
 Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
 
