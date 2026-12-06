@@ -188,8 +188,9 @@ within what the plan named (its defects included: the plan's `Defects` column
 names, per change, the criteria it may fix as defects; a change listing other
 tests to change is always yours to approve), and builds and gates it as
 `/sdd:build` does. The gate checks only that a note marked `approved_by: run`
-lists no other tests; the label is inside the contract hash, so relabelling a
-note after approval reads as an edit to it. That a run's defects are ones its
+lists no other tests; the label is inside the contract hash, so after a note
+is relabelled the gate refuses the change until it is approved again (a change
+not yet passed reads `approval-stale`). That a run's defects are ones its
 plan named rests on the `sdd:run` skill, not the gate.
 
 It answers a question itself only when the document, the specification or the
@@ -217,7 +218,7 @@ branch. It writes `.sdd/config.toml` (offering `focused_test_command`, which a
 slow suite needs most here) in its own commit; turns each 1.x feature that
 passed its gate into an area keeping its criterion ids, so no test is edited,
 and each unbuilt one into a draft change, then deletes those 1.x feature
-directories and `docs/sdd/features.md` in the same commit, once every criterion
+directories, `docs/sdd/features.md` and `docs/sdd/baseline.md` in the same commit, once every criterion
 id is checked carried over (a passed feature's `spec.md` would otherwise be a
 second copy of the specification, drifting from it; the project's history, the
 commit the migration started from, keeps them); reads the code, tests and 0.x

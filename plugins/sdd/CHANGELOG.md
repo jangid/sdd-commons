@@ -37,8 +37,8 @@ and writes it itself.
    `focused_test_command` here if the suite is slow), lays out passed features
    as areas keeping their ids and unbuilt ones as draft changes, then deletes
    those `docs/sdd/<feature>/` directories and `docs/sdd/features.md` in the
-   same commit (the commit before it, and the project's history, keep them;
-   0.x documents stay), derives criteria for the rest and takes your approval
+   same commit, with `docs/sdd/baseline.md` (the commit before it, and the
+   project's history, keep them; 0.x documents stay), derives criteria for the rest and takes your approval
    of them as the change `backfill`.
 4. **Run `/sdd:backfill`**, settling each dispute and unspecified entry it puts
    to you, until `gate backfill` passes and it writes marker `6`. Merge that
@@ -90,8 +90,9 @@ and writes it itself.
   changes; and forbids a change that only adds or removes left-open lines from
   changing source or test files. Check 4 also fails on `unspecified` entries.
   A note `approved_by: run` may not list `## Other tests that change`; the
-  label is inside the contract hash, so relabelling it after approval reads
-  `approval-stale` and the gate refuses it until approved again.
+  label is inside the contract hash, so after relabelling the gate refuses the
+  change until it is approved again; a change not yet passed reads
+  `approval-stale`.
 - **Sabotage.** A survivor may be ruled `unspecified`: it changes something
   observable that the specification neither requires nor releases. It carries
   a question, is answered through `/sdd:spec` with a criterion or a

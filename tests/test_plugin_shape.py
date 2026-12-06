@@ -345,11 +345,13 @@ class SkillShapeTest(unittest.TestCase):
     def test_migrate_deletes_only_the_converted_1x_documents_and_never_pushes(self):
         # A passed feature's spec.md would keep the area's ids and drift from it: a
         # second copy of the specification. So the layout step deletes each converted
-        # 1.x feature directory and features.md, after checking the conversion, in
-        # the layout commit; 2.0's own directories and the 0.x documents are kept.
+        # 1.x feature directory, features.md and baseline.md, after checking the
+        # conversion, in the layout commit; 2.0's own directories and the 0.x
+        # documents are kept.
         layout = " ".join(migrate_steps()[1][2].split())
         for phrase in ("git rm -r -q -- docs/sdd/<feature>", "git rm -q -- docs/sdd/features.md",
-                       "every criterion id", "delete nothing",
+                       "git rm -q -- docs/sdd/baseline.md", "the baseline the backfill replaces",
+                       "every criterion id",
                        "Never delete `docs/sdd/spec/`, `docs/sdd/changes/` or `docs/sdd/runs/`",
                        "git history keeps them"):
             self.assertIn(phrase, layout)
@@ -362,7 +364,7 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("stay where they are", zero)
         self.assertNotIn("git rm", zero)
         migrate = skill_text("migrate")
-        self.assertEqual(migrate.count("git rm"), 2, "only the two layout deletions")
+        self.assertEqual(migrate.count("git rm"), 3, "only the three layout deletions")
         backfill = skill_text("backfill")
         for forbidden in ("rm -r", "git rm"):
             self.assertNotIn(forbidden, backfill)
@@ -374,11 +376,60 @@ class SkillShapeTest(unittest.TestCase):
         head = " ".join(migrate[: migrate.index("## Before changing anything")].split())
         self.assertNotIn("never deletes", head)
         self.assertIn("deletes only the 1.x feature documents step 2 converts", head)
-        self.assertIn("the deletion of each converted `docs/sdd/<feature>/` and of "
-                      "`docs/sdd/features.md`", head)
-        # A feature named after a 2.0 directory is refused before anything is written.
-        self.assertIn("A feature named `spec`, `changes` or `runs` sits on a 2.0 path: stop",
-                      " ".join(migrate.split()))
+        self.assertIn("the deletion of each converted `docs/sdd/<feature>/`, "
+                      "`docs/sdd/features.md` and `docs/sdd/baseline.md`", head)
+
+    def test_migrate_stops_on_an_id_unaccounted_for(self):
+        # Read literally, "delete nothing" fell through to the layout commit and the
+        # 1.x documents stayed for good: the skill stops before that commit instead.
+        layout = " ".join(migrate_steps()[1][2].split())
+        for phrase in ("or the operator confirms it retired",
+                       "a later feature's `## Behaviour that changes` entry dropped it",
+                       "An id unaccounted for: stop before the layout commit",
+                       "fix the conversion or ask",
+                       "delete and commit nothing until every id is accounted for"):
+            self.assertIn(phrase, layout)
+        self.assertLess(layout.index("stop before the layout commit"), layout.index("git rm -r"))
+
+    def test_migrate_resumes_an_interrupted_layout(self):
+        # After `git rm` and before the commit the directories are gone from disk: a
+        # re-run reads them from HEAD, removes them by their own names, and the commit
+        # names the deletions so none is left staged.
+        layout = " ".join(migrate_steps()[1][2].split())
+        for phrase in ("by each converted feature's original (not normalised) name",
+                       "naming the deleted paths too",
+                       "they block `sdd:backfill`'s clean tree",
+                       "read a feature whose documents are staged for deletion from `HEAD`",
+                       "git show HEAD:docs/sdd/<feature>/spec.md"):
+            self.assertIn(phrase, layout)
+        # The interrupted run's deletions are among the outputs the clean-tree
+        # refusal accepts.
+        head = " ".join(skill_text("migrate").split("## Before changing anything")[0].split())
+        self.assertIn("the deletion of each converted", head)
+
+    def test_migrate_reads_a_1x_feature_by_its_spec_frontmatter(self):
+        # After the layout commit only 2.0's directories remain under docs/sdd/; a
+        # resumed run must not take them for 1.x features. The test is the one
+        # sddcheck's `_has_migration_state` uses: `feature:` frontmatter is 1.x,
+        # `area:` is 2.0 (an area named `spec` is docs/sdd/spec/spec.md).
+        flat = " ".join(skill_text("migrate").split())
+        refusal = flat[flat.index("4. **No 1.x feature unfinished.**"):flat.index("5. **")]
+        self.assertIn("A 1.x feature is a `docs/sdd/<feature>/` whose `spec.md` has "
+                      "`feature:` frontmatter (2.0's area files have `area:`)", refusal)
+        self.assertNotIn("each `docs/sdd/<feature>/` is", refusal)
+        # A feature on a 2.0 path is one thing: stop until the operator renames it.
+        self.assertIn("One named `spec`, `changes` or `runs` (a 2.0 path): stop until the "
+                      "operator renames it under 1.x, in its own commit", refusal)
+        self.assertNotIn("ask the operator", refusal)
+        self.assertNotIn("was refused", flat)
+
+    def test_approval_stale_names_the_label_where_it_is_explained(self):
+        build = " ".join(skill_text("build").split())
+        self.assertIn("`approval-stale` (a criterion, left-open line, the note or its "
+                      "`approved_by` label changed after approval", build)
+        status = skill_text("status")
+        self.assertIn("| `approval-stale` | A criterion, a left-open line, the note or its "
+                      "`approved_by` label changed after approval |", status)
 
     def test_migrate_feature_names_follow_the_token_rule(self):
         self.assertIn("[a-z0-9]+(-[a-z0-9]+)*", skill_text("migrate"))

@@ -49,7 +49,7 @@ For each change, say its phase in plain words and the one next command:
 | Phase | What it means | Next |
 |---|---|---|
 | `draft` | The change is being written and is not approved | `sdd:spec` to finish it and get the operator's approval |
-| `approval-stale` | A criterion, a left-open line or the note changed after approval | `sdd:spec` to show the operator the edit and approve again |
+| `approval-stale` | A criterion, a left-open line, the note or its `approved_by` label changed after approval | `sdd:spec` to show the operator the edit and approve again |
 | `approved` | Approved, never planned | `sdd:build` plans it, then builds every chunk |
 | `plan-stale` | Approved again after `plan.md` was written | `sdd:build` extends the plan if the amendment only adds, else asks whether to re-plan |
 | `building` | Some chunks in `plan.md` are unticked | `sdd:build` resumes from the first unticked chunk |

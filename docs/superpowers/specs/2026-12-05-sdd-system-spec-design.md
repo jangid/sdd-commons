@@ -412,12 +412,14 @@ Migration runs on its own branch and writes the marker last.
   or abandon it under 1.x first.
 - `docs/sdd/features.md` becomes a run plan if any listed feature is unbuilt.
 - Once every criterion id of each converted feature is checked present in its
-  area file or draft note, each 1.x feature directory and
-  `docs/sdd/features.md` is deleted (`git rm`) in the same layout commit: a
-  passed feature's `spec.md` would otherwise be a second copy of the
-  specification, drifting from it. Git history keeps them. `docs/sdd/spec/`,
-  `changes/` and `runs/` are never deleted; a 1.x feature with one of those
-  names is refused before anything is written.
+  area file or draft note (or confirmed retired by the operator), each 1.x
+  feature directory, `docs/sdd/features.md` and `docs/sdd/baseline.md` are
+  deleted (`git rm`) in the same layout commit: a passed feature's `spec.md`
+  would otherwise be a second copy of the specification, drifting from it. Git
+  history keeps them. An id unaccounted for stops the migration before that
+  commit. `docs/sdd/spec/`, `changes/` and `runs/` are never deleted; a 1.x
+  feature with one of those names stops the migration until the operator
+  renames it under 1.x, in its own commit.
 
 From 0.x: the 1.x steps (config, 0.x documents left alone), then the same.
 From a project with code that never used sdd: write the config, then derive.

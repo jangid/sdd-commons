@@ -22,8 +22,9 @@ refusals come first and change nothing tracked; refuse unless each holds:
    relay it and point to `sdd:spec`, except when the message says `plan.md`
    cannot be read: then the advice is `sdd:status`'s, a re-plan (the operator
    removes `plan.md` in a `chore(<change>): re-plan` commit, then runs
-   `sdd:build` again). So too `draft`, and `approval-stale` (a
-   criterion, left-open line or the note changed after approval: approve again).
+   `sdd:build` again). So too `draft`, and `approval-stale` (a criterion,
+   left-open line, the note or its `approved_by` label changed after approval:
+   approve again).
    `pass`: say it is built and gated. `blocked` hides the rest: refuse unless the
    note says `status: approved` and its `contract_sha256` is what
    `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash <change>` prints.

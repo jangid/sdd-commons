@@ -189,13 +189,14 @@ class MigrationWalkTests(unittest.TestCase):
         self.assertEqual(base, layout)
 
     def test_a_marker_five_project_deletes_the_feature_documents_it_lays_out(self):
-        # 1.x left a passed feature (its test names its criterion), an unbuilt one and
-        # the feature map. Step 2 lays the first out as an area and the second as a
-        # draft change, then deletes all three in the layout commit.
+        # 1.x left a passed feature (its test names its criterion), an unbuilt one, the
+        # feature map and the optional baseline. Step 2 lays the first out as an area
+        # and the second as a draft change, then deletes all four in the layout commit.
         commit(self.repo, "chore: a 1.x project", {
             "docs/.sdd-version": "5\n",
             ".sdd/config.toml": _toml({**DEFAULT_CONFIG, "test_command": COLLECTING_COMMAND}),
             "docs/sdd/features.md": "# Features\n\n- gadget\n- widget\n",
+            "docs/sdd/baseline.md": "# Sabotage baseline\n\n3 of 4 edits caught.\n",
             "docs/sdd/gadget/spec.md": "---\nfeature: gadget\nstatus: approved\n---\n\n"
                                        "## Acceptance criteria\n\n- **AC-gadget-1** It hums.\n",
             "docs/sdd/gadget/plan.md": "- [x] **C1** — hum\n",
@@ -207,7 +208,7 @@ class MigrationWalkTests(unittest.TestCase):
         self.walk("widget", "- AC-widget-1: It spins.", write_config=False,
                   areas={"gadget": {1: "It hums."}},
                   retired={"docs/sdd/gadget": ["AC-gadget-1"], "docs/sdd/widget": ["AC-widget-1"],
-                           "docs/sdd/features.md": []})
+                           "docs/sdd/features.md": [], "docs/sdd/baseline.md": []})
 
     def test_a_marker_five_project_with_no_passed_feature(self):
         # 1.x left one unbuilt feature and its config; nothing passed, so no area.
