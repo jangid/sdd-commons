@@ -50,7 +50,7 @@ and writes it itself.
 |---|---|
 | feature, `docs/sdd/<feature>/` | change, `docs/sdd/changes/<change>/` |
 | `spec.md` (criteria `AC-<feature>-<n>`, `## Behaviour that changes`) | area files `docs/sdd/spec/<area>.md` (criteria `AC-<area>-<n>`) plus `change.md` (intent, non-goals, assumptions, defects, other tests that change; no criteria) |
-| `spec_sha256` of the spec | `contract_sha256` of the delta, the base's full sha and the note body |
+| `spec_sha256` of the spec | `contract_sha256` of the delta, the base's full sha, the note's `approved_by` and its body |
 | `docs/sdd/features.md` | run plan `docs/sdd/runs/<run>/plan.md`, driven by `/sdd:run` |
 | `workflows/baseline.js`, the optional baseline of `migrate` | `workflows/backfill.js` and the `/sdd:backfill` skill: the migration names or writes a test for every derived criterion |
 | phases `no-spec`, `spec-draft`, `spec-approved`, `plan-stale`, `building`, `built`, `pass`, `fail`, `blocked` | `draft`, `approval-stale` (new), `approved`, `plan-stale`, `building`, `built`, `pass`, `fail`, `blocked`; a change with no note is not listed |
@@ -86,6 +86,9 @@ and writes it itself.
   alone a licence for comment lines naming criteria, and forbids it source
   changes; and forbids a change that only adds or removes left-open lines from
   changing source or test files. Check 4 also fails on `unspecified` entries.
+  A note `approved_by: run` may not list `## Other tests that change`; the
+  label is inside the contract hash, so relabelling it after approval reads
+  `approval-stale` and the gate refuses it until approved again.
 - **Sabotage.** A survivor may be ruled `unspecified`: it changes something
   observable that the specification neither requires nor releases. It carries
   a question, is answered through `/sdd:spec` with a criterion or a

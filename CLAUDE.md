@@ -66,8 +66,10 @@ work with its own branch, note, plan, build and report (1.x's feature); the
    `sdd:backfill` tests them and writes marker 6 when `gate backfill` passes.
 
 The contract hash covers the canonical delta JSON, the full sha of the note's
-`base:`, and the note body. Any later edit to a criterion, a left-open line, the
-note or its base reads `approval-stale`; amending starts by setting the note back
+`base:`, its `approved_by` (`operator` or `run`; `contract-hash` refuses any other
+value, so the label is written before the hash), and the note body. Any later
+edit to a criterion, a left-open line, the note, its base or its label reads
+`approval-stale`; amending starts by setting the note back
 to `status: draft`. The build needs a clean tree and a non-default branch: a
 failed chunk is undone by a hard reset of the branch to before it.
 
@@ -204,9 +206,8 @@ later commits; a hand-run change may merge the default branch in when its tip
 descends from the change's base (then re-approve and extend the plan), but a
 tip that does not, or merged-in edits to an existing test or the config, fail
 the gate for good and need a rebase, moved `base:` and re-approval (exempting
-that merge is open), while changes in different areas need nothing; the gate
-trusts the `approved_by: run` label (outside the hash), and a run's defects
-staying within its plan rests on the skill; any `.sdd/config.toml` edit after
+that merge is open), while changes in different areas need nothing; a run's
+defects staying within its plan rests on the skill; any `.sdd/config.toml` edit after
 a change's base fails the gate (in a backfill only a branch rewrite can put it
 before the base); the run stops at its first pause; `verify-all` is not part
 of the gate; the batched probe accepts a file whose content anything in the

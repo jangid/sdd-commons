@@ -413,6 +413,33 @@ class ApprovedStateTests(GateBase):
         commit(self.repo, "chore(n): plan", {})
         self.assertEqual(self.integrity("n"), [])
 
+    def test_relabelling_a_run_approval_as_the_operator_is_refused(self):
+        # A run may not license other tests; relabelling its approval `operator`
+        # afterwards edits the contract (the label is in the hash), so the gate
+        # refuses it as it would any edit after approval.
+        self.passing()
+        write_change(self.repo, "o", defects=["AC-p-1 fails for 0"],
+                     other_tests=["tests/test_app.py"])
+        approve(self.repo, "o", by="run")
+        write_plan(self.repo, "o", chunks=1, ticked=1)
+        write_ledger(self.repo, "o", CAUGHT)
+        commit(self.repo, "chore(o): plan", {})
+        self.assertEqual(self.integrity("o"), [self.RUN_OTHER_TESTS])
+        _set_frontmatter(self.repo / "docs/sdd/changes/o/change.md", {"approved_by": "operator"})
+        commit(self.repo, "docs(o): relabel", {})
+        self.assertEqual(sddcheck.change_phase(self.repo, "o"), "approval-stale")
+        self.assertEqual(self.integrity("o"), [EDITED, PLAN_STALE])
+        self.assertNotEqual(run_cli("--root", self.repo, "gate", "o").returncode, 0)
+
+    def test_an_approved_note_without_a_known_label_says_so(self):
+        self.passing()
+        _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"approved_by": ""})
+        commit(self.repo, "docs(c): lose the label", {})
+        self.assertEqual(self.integrity(), [
+            "change.md is approved but its approved_by is not operator or run; "
+            "approve it again with sdd:spec",
+        ])
+
     def test_an_approved_note_without_a_hash_says_so(self):
         self.passing()
         _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"contract_sha256": ""})

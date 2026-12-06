@@ -340,6 +340,19 @@ class PhaseTests(unittest.TestCase):
         note.write_text(note.read_text() + "\n## Notes\n\nA late remark.\n")
         self.assertEqual(change_phase(self.repo, "c"), "approval-stale")
 
+    def test_relabelling_the_approver_after_approval_is_approval_stale(self):
+        approve(self.repo, "c", by="run")
+        note = self.repo / "docs/sdd/changes/c/change.md"
+        note.write_text(note.read_text().replace("approved_by: run\n", "approved_by: operator\n"))
+        self.assertEqual(change_phase(self.repo, "c"), "approval-stale")
+
+    def test_an_approved_note_without_a_known_label_is_approval_stale(self):
+        # Nothing could have hashed it, so the recorded hash cannot be current.
+        approve(self.repo, "c")
+        note = self.repo / "docs/sdd/changes/c/change.md"
+        note.write_text(note.read_text().replace("approved_by: operator\n", "approved_by: \n"))
+        self.assertEqual(change_phase(self.repo, "c"), "approval-stale")
+
     def test_blocked_outranks_every_other_phase(self):
         self.report.write_text("---\nchange: c\nstatus: blocked\n---\n")
         self.assertEqual(change_phase(self.repo, "c"), "blocked")  # even a draft

@@ -68,7 +68,7 @@ assumptions taken, any defects (an existing criterion the code violates, with
 the input that shows it) and any old tests that must change; it holds no
 criterion text. `/sdd:spec` shows you the change's delta (what it adds, modifies
 and removes) and approves only on your clear yes, recording a hash of the
-contract. Then, with a clean working tree:
+contract (the delta, the base, who approved and the note). Then, with a clean working tree:
 
 ```
 /sdd:build <change>
@@ -188,9 +188,9 @@ within what the plan named (its defects included: the plan's `Defects` column
 names, per change, the criteria it may fix as defects; a change listing other
 tests to change is always yours to approve), and builds and gates it as
 `/sdd:build` does. The gate checks only that a note marked `approved_by: run`
-lists no other tests, and it trusts that label, which is outside the contract
-hash; that a run's defects are ones its plan named rests on the `sdd:run`
-skill, not the gate.
+lists no other tests; the label is inside the contract hash, so relabelling a
+note after approval reads as an edit to it. That a run's defects are ones its
+plan named rests on the `sdd:run` skill, not the gate.
 
 It answers a question itself only when the document, the specification or the
 existing code settles it, and records every such answer under the change's
@@ -343,11 +343,9 @@ is what enforces the rule.
   branch, then moving `base:` in the note to the commit it was rebased onto and
   approving again; whether such a merge should be exempt is an open decision.
   Runs avoid all of this by stacking.
-- The gate's rule that a run may not approve a change listing other tests to
-  change trusts the label: it fails a note marked `approved_by: run` that lists
-  any, but `approved_by` is frontmatter outside the contract hash, as check 3
-  trusts the `test(` prefix. That a run's `## Defects` entries are ones its
-  plan named rests on the `sdd:run` skill, not the gate.
+- That a run's `## Defects` entries are ones its plan named rests on the
+  `sdd:run` skill, not the gate (the gate fails only a note marked
+  `approved_by: run` that lists other tests to change).
 - Any edit to `.sdd/config.toml` after a change's base fails the gate, adding
   `focused_test_command` included, and inside a backfill the base cannot move
   forward past the derived areas (they are its delta). Set the commands before

@@ -103,7 +103,8 @@ Each change starts only after the one before it has reached `pass`.
    run's approval of a change that lists any). Otherwise pause. When they
    hold, approve as
    `sdd:spec`'s "Approval" says, `base:` already written and unmoved (the hash
-   covers it): set `status: approved` and `approved_by: run`, write what
+   covers it): set `status: approved` and `approved_by: run` first (the hash
+   covers the label), then write what
    `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash <change>`
    prints as `contract_sha256: <hex>`, and commit the area files, index and
    note by name as `docs(<change>): approve`.

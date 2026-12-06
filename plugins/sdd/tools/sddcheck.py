@@ -11,8 +11,9 @@ Usage:
     sddcheck.py [--root DIR] delta CHANGE
         print the change's delta (its note's `base:` to the working tree) as JSON
     sddcheck.py [--root DIR] contract-hash CHANGE
-        print the sha256 of the change's contract (the delta, the base's full sha and
-        the note's body)
+        print the sha256 of the change's contract (the delta, the base's full sha, the
+        note's `approved_by` and its body); refused until `approved_by` is `operator`
+        or `run`
     sddcheck.py [--root DIR] amendment CHANGE
         print JSON {"additive", "added", "left_open_added"}: whether the contract at
         HEAD grew only by added criteria or left-open lines since the commit that
@@ -74,7 +75,8 @@ Exit codes (the same for every subcommand in this file):
 
 Phases of a change, in the order they are decided (first match wins):
     blocked (a report whose status is `blocked`), draft (the note is not approved),
-    approval-stale (the recorded contract_sha256 is not the contract's hash now),
+    approval-stale (the recorded contract_sha256 is not the contract's hash now,
+    or `approved_by` is not `operator` or `run`),
     approved (no plan), plan-stale (the plan's hash is not the note's), building,
     built, then the report's own status (pass | fail).
     Before all of these, a report reading `pass` whose `head:` is HEAD or an ancestor
@@ -432,7 +434,7 @@ class Change:
     approved_by: str
     defects: list[str]  # criterion ids named under ## Defects, first appearance order
     other_tests: list[str]  # paths under ## Other tests that change
-    body: str  # the note with its frontmatter removed (what the contract hash reads)
+    body: str  # the note with its frontmatter removed (the contract hash reads it)
 
 
 def _list_items(text: str, heading: str, where: Path) -> list[str]:
@@ -580,17 +582,27 @@ def delta_json(delta: Delta) -> str:
     return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
 
+# The only values `approved_by` may hold: who approved the contract. The label is
+# part of the contract hash, so it must be written before the hash is computed.
+APPROVERS = ("operator", "run")
+
+
 def contract_hash(root: Path, change: str) -> str:
     """The sha256 of the change's contract (design §7.3).
 
     The hashed text is the delta's JSON, a newline, the full sha the note's `base:`
-    resolves to, a newline, then the note's body. The delta runs from that base to the
-    working tree (`compute_delta`). The base is in the hash because every check
-    measures from it: moving it after approval would narrow what the gate inspects.
-    Spelling the same commit differently (a short sha) changes nothing. The rest of
-    the frontmatter is left out, so writing `status`, `approved_by` and the hash itself
-    at approval does not change the hash; any other edit to the note, to a criterion
-    or to a left-open line does. SddError when `base:` is missing or unknown.
+    resolves to, a newline, the note's `approved_by` (`operator` or `run`), a newline,
+    then the note's body. The delta runs from that base to the working tree
+    (`compute_delta`). The base is in the hash because every check measures from it:
+    moving it after approval would narrow what the gate inspects. Spelling the same
+    commit differently (a short sha) changes nothing. The label is in it because it
+    decides what the gate allows (a run may not license `## Other tests that change`):
+    relabelling after approval is an edit to the contract. The rest of the
+    frontmatter is left out, so writing `status` and the hash itself at approval does
+    not change the hash; any other edit to the note, to a criterion or to a
+    left-open line does. SddError when `base:` is missing or unknown, or when
+    `approved_by` is not `operator` or `run` (a draft not yet labelled has no
+    contract to hash: the skills write the label first).
     """
     note = load_change(root, change)
     base_sha = _require_base(root, note)
@@ -601,8 +613,17 @@ def _hash_contract(delta: Delta, note: Change, base_sha: str) -> str:
     """The contract hash of an already computed `delta`, `note` and resolved base sha.
 
     The gate computes the delta once and hashes it here rather than recomputing it.
+    SddError when the note's `approved_by` is not one of APPROVERS: only those two
+    exact spellings are hashed, so the label has one canonical form.
     """
-    canonical = delta_json(delta) + "\n" + base_sha + "\n" + note.body
+    if note.approved_by not in APPROVERS:
+        raise SddError(
+            f"change {note.name!r}: approved_by must be `operator` or `run` before the "
+            f"contract is hashed (it is {note.approved_by!r})"
+        )
+    canonical = (
+        delta_json(delta) + "\n" + base_sha + "\n" + note.approved_by + "\n" + note.body
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -807,10 +828,12 @@ def _passed_at_head(root: Path, change: str) -> bool:
         note = _parse_change(change, note_text, f"{change}/change.md at {head}")
         base_sha = _require_base(root, note)
         delta = compute_delta(root, base_sha, head_sha)
+        # The label is in the hash: one not `operator` or `run` cannot have been hashed.
+        hashed = _hash_contract(delta, note, base_sha)
     except SddError:
         return False
     plan = _parse_plan(plan_text)
-    if note.status != "approved" or note.contract_sha256 != _hash_contract(delta, note, base_sha):
+    if note.status != "approved" or note.contract_sha256 != hashed:
         return False
     if plan.contract_sha256 != note.contract_sha256:
         return False
@@ -841,8 +864,15 @@ def change_phase(root: Path, change: str) -> str:
     note = load_change(root, change)
     if note.status != "approved":
         return "draft"
+    if note.approved_by not in APPROVERS:
+        # No contract can have been hashed with this label, so the recorded hash is
+        # not current: approving again (which writes the label first) is the remedy.
+        # A `base:` that resolves to nothing is still an error, as it is below.
+        _require_base(root, note)
+        return "approval-stale"
     if note.contract_sha256 != contract_hash(root, change):
-        return "approval-stale"  # a criterion, left-open line or the note changed since
+        # A criterion, left-open line, the note or its label changed since.
+        return "approval-stale"
     plan = load_plan(root, change)
     if plan is None:
         return "approved"
@@ -2322,7 +2352,8 @@ def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
     `delta` is the change's delta from its `base:` (computed once by the gate). In
     order: the note is not approved; its recorded `contract_sha256` is not the
     contract's hash now (checked only for an approved note: a draft has no hash to
-    compare; an approved note with no hash at all says so); `approved_by: run` on a
+    compare; an approved note whose `approved_by` is not `operator` or `run`, which
+    has no hash, or with no hash at all says so); `approved_by: run` on a
     note listing other tests to change (a run may not grant that licence); the
     contract is empty (no delta and no defect: nothing to build); no plan.md (the
     remaining checks need one); the plan was written against another contract; the
@@ -2331,9 +2362,18 @@ def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
     approved, or a build that never finished.
     """
     found = []
-    current = _hash_contract(delta, change, _require_base(root, change))
+    base_sha = _require_base(root, change)
+    # A note whose label is not `operator` or `run` has no contract hash (the label is
+    # in it); None then, and the findings below say why instead.
+    labelled = change.approved_by in APPROVERS
+    current = _hash_contract(delta, change, base_sha) if labelled else None
     if change.status != "approved":
         found.append(f"change.md is not approved (status: {change.status or 'none'})")
+    elif not labelled:
+        found.append(
+            "change.md is approved but its approved_by is not operator or run; "
+            "approve it again with sdd:spec"
+        )
     elif not change.contract_sha256:
         found.append(
             "change.md is approved but has no recorded contract hash; "
@@ -2353,7 +2393,7 @@ def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
     plan = load_plan(root, change.name)
     if plan is None:
         return found + ["plan.md missing"]
-    if plan.contract_sha256 != current:
+    if current is not None and plan.contract_sha256 != current:
         found.append("plan.md contract_sha256 does not match the contract's current hash")
     # Zero chunks is nothing built, not "all ticked", unless the contract asked for
     # nothing to be built (only left-open lines changed).

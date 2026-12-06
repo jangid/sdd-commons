@@ -96,7 +96,8 @@ areas) and put each, with each dispute, to the operator one at a time:
 
 Set the note's `status: draft`, make the edits the answers call for (area files
 and `## Expected failures` only), show them, and on the operator's clear yes set
-`status: approved`, `approved_by: operator` and the new `contract_sha256:` from
+`status: approved` and `approved_by: operator` first (the hash covers the
+label), then the new `contract_sha256:` from
 `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash backfill`;
 commit as `docs(backfill): approve`. Then write that hash into `plan.md`,
 untick the chunk of every area an answer touched (its tests and ledger entries

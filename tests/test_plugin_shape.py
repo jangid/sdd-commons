@@ -102,6 +102,21 @@ class SkillShapeTest(unittest.TestCase):
             {"status", "delta", "contract-hash", "amendment", "unfinished", "gate"}, named
         )
 
+    def test_every_approval_writes_the_label_before_the_hash(self):
+        # The contract hash covers `approved_by` and `contract-hash` refuses a note
+        # without it, so each skill that approves sets the label, then hashes.
+        for skill, label in (("spec", "approved_by: operator"), ("run", "approved_by: run"),
+                             ("migrate", "approved_by: operator"),
+                             ("backfill", "approved_by: operator")):
+            with self.subTest(skill=skill):
+                para = " ".join(paragraph_with(skill_text(skill), f"`{label}`").split())
+                if "contract-hash" not in para:  # run's step 4 states the rule first
+                    para = " ".join(paragraph_with(
+                        skill_text(skill), f"`{label}` first").split())
+                self.assertIn("contract-hash", para)
+                self.assertLess(para.index(label), para.index("contract-hash"))
+                self.assertIn("covers the label", para)
+
     def test_build_args_match_what_build_js_reads(self):
         # Every key build.js requires is passed; every key passed is one build.js
         # reads. Optional keys (those with a default) may be omitted.

@@ -112,8 +112,9 @@ before any derived area), `## Intent`, `## Non-goals`, `## Assumptions`, and
 `None.` under `## Defects`, `## Other tests that change` and `## Expected
 failures`. Show the operator the whole derived specification: the one place
 they read all of it, and the human gate of the migration. Revise until a clear
-yes; then set `status: approved`, `approved_by: operator` and `contract_sha256:`
-to what `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash backfill`
+yes; then set `status: approved` and `approved_by: operator` first (the hash
+covers the label), then `contract_sha256:` to what
+`python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash backfill`
 prints, and `git commit -m "docs(backfill): approve" -- <the areas, the index,
 the note>`.
 

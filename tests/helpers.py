@@ -174,7 +174,9 @@ def _set_frontmatter(path: Path, updates: dict[str, str]) -> None:
 def approve(repo: Path, name: str, by: str = "operator") -> str:
     """Approve change `name` as sdd:spec does: status, approver, hash; commit; return the sha.
 
-    The hash leaves the frontmatter out, so writing it into the note does not change it.
+    The label is written first because the hash covers it (and refuses a note
+    without one); the rest of the frontmatter is outside the hash, so writing the
+    hash into the note does not change it.
     Everything uncommitted in the repository is committed with it.
     """
     from sddcheck import contract_hash  # importable: this module has set sys.path

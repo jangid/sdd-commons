@@ -24,7 +24,9 @@ class DeltaTests(unittest.TestCase):
         self.repo = make_repo(Path(tmp.name) / "r")
         write_area(self.repo, "p", {1: "a", 2: "b"})
         self.base = commit(self.repo, "docs: area p", {})
-        write_change(self.repo, "c", base=self.base)
+        # Labelled as sdd:spec labels it before hashing: contract-hash refuses a note
+        # whose `approved_by` is not `operator` or `run`.
+        write_change(self.repo, "c", base=self.base, approved_by="operator")
         self.area = self.repo / "docs/sdd/spec/p.md"
 
     def test_added_modified_removed(self):
@@ -78,17 +80,45 @@ class DeltaTests(unittest.TestCase):
         write_area(self.repo, "p", {1: "a", 2: "b"}, purpose="Entirely new purpose prose.")
         self.assertEqual(contract_hash(self.repo, "c"), before)
 
-    def test_hash_changes_with_the_note_body_not_its_frontmatter(self):
+    def test_hash_ignores_status_and_the_recorded_hash_but_not_the_body(self):
+        # `status` and `contract_sha256` are written at approval, after the hash is
+        # computed, so they stay outside it; the body is inside.
         note = self.repo / "docs/sdd/changes/c/change.md"
         before = contract_hash(self.repo, "c")
         text = note.read_text()
-        self.assertIn("approved_by: \n", text)  # so the edit below really edits
-        note.write_text(text.replace("approved_by: \n", "approved_by: run\n"))
+        self.assertIn("status: draft\n", text)  # so the edits below really edit
+        self.assertIn("contract_sha256: \n", text)
+        note.write_text(text.replace("status: draft\n", "status: approved\n")
+                        .replace("contract_sha256: \n", f"contract_sha256: {'0' * 64}\n"))
         self.assertEqual(contract_hash(self.repo, "c"), before)
         note.write_text(note.read_text() + "\n## Notes\n\nOne more line for the build.\n")
         self.assertNotEqual(contract_hash(self.repo, "c"), before)
 
-    def test_hash_is_sha256_of_delta_json_base_sha_and_body(self):
+    def test_hash_covers_approved_by(self):
+        # The label decides what the gate allows (a run may not license other tests),
+        # so relabelling after approval must read as an edit to the contract.
+        note = self.repo / "docs/sdd/changes/c/change.md"
+        by_operator = contract_hash(self.repo, "c")
+        note.write_text(note.read_text().replace("approved_by: operator\n", "approved_by: run\n"))
+        by_run = contract_hash(self.repo, "c")
+        self.assertNotEqual(by_run, by_operator)
+        note.write_text(note.read_text().replace("approved_by: run\n", "approved_by: operator\n"))
+        self.assertEqual(contract_hash(self.repo, "c"), by_operator)
+
+    def test_contract_hash_refuses_a_note_without_a_known_label(self):
+        # A missing, empty or misspelt label has no canonical value to hash: the
+        # skills write `approved_by` first, and the tool refuses until they have.
+        from sddcheck import SddError
+
+        note = self.repo / "docs/sdd/changes/c/change.md"
+        text = note.read_text()
+        for line in ("approved_by: \n", "approved_by: Operator\n", "approved_by: runner\n", ""):
+            with self.subTest(line=line):
+                note.write_text(text.replace("approved_by: operator\n", line))
+                with self.assertRaisesRegex(SddError, "approved_by"):
+                    contract_hash(self.repo, "c")
+
+    def test_hash_is_sha256_of_delta_json_base_sha_label_and_body(self):
         import hashlib
 
         from sddcheck import load_change
@@ -96,8 +126,8 @@ class DeltaTests(unittest.TestCase):
         write_area(self.repo, "p", {1: "a", 2: "b", 3: "c"})
         body = load_change(self.repo, "c").body
         expected = hashlib.sha256(
-            (delta_json(compute_delta(self.repo, self.base)) + "\n" + self.base + "\n" + body)
-            .encode()
+            (delta_json(compute_delta(self.repo, self.base)) + "\n" + self.base + "\n"
+             + "operator" + "\n" + body).encode()
         ).hexdigest()
         self.assertEqual(contract_hash(self.repo, "c"), expected)
 

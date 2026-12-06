@@ -117,7 +117,8 @@ When the edit is complete, run `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py
 delta <change>`, show the operator its output with the defects and other tests,
 and ask plainly whether they approve; anything short of a clear yes stays draft.
 On yes, with `base:` already written (the hash covers `base:`, so it must not
-move afterwards), set `status: approved` and `approved_by: operator`, run
+move afterwards), set `status: approved` and `approved_by: operator` (the hash
+covers the label too, and `contract-hash` refuses a note without it), then run
 `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash <change>`,
 write its output as `contract_sha256: <hex>`, and commit the area files, index
 and note by name as `docs(<change>): approve`: the first human gate, before

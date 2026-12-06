@@ -196,11 +196,15 @@ defects is refused; one that only adds a `## Left open on purpose` line is a
 valid change.
 
 `contract_sha256` is the SHA-256 of the canonical delta JSON, then the full
-sha of the note's `base:`, then the change note with its frontmatter removed.
-The base is in the hash because every check measures from it: moving it
-forward would otherwise narrow what the gate inspects without disturbing the
-approval. Approval writes it. Any later edit
-to a criterion or to the note makes the recorded hash wrong: `sdd:build` and
+sha of the note's `base:`, then the note's `approved_by` (`operator` or `run`;
+`contract-hash` refuses a note with any other value or none, so approval
+writes the label before it computes the hash), then the change note with its
+frontmatter removed, each separated by a newline. The base is in the hash
+because every check measures from it: moving it forward would otherwise narrow
+what the gate inspects without disturbing the approval. The label is in it
+because it decides what the gate allows: a run may not approve a change
+listing other tests to change. Approval writes it. Any later edit
+to a criterion, to the note or to its base or label makes the recorded hash wrong: `sdd:build` and
 the gate then refuse until the change is approved again, and a `plan.md`
 carrying the old hash is stale. This replaces 1.x's convention that the skill
 resets `status:` by hand.
@@ -516,6 +520,11 @@ asked and one that may be assumed; `/sdd:migrate` on `alpha-tradr`.
 - **§7.7**: a run self-approves a `## Defects` entry only for a criterion the
   run plan's `Defects` column named for that change, and the gate fails a note
   `approved_by: run` that lists other tests to change.
+- **§7.3**: `approved_by` is inside the contract hash (operator, 2026-12-06),
+  between the base's sha and the note's body; `contract-hash` refuses a note
+  whose label is not `operator` or `run`, and an approved note with any other
+  label reads `approval-stale`. Relabelling a run's approval `operator` after
+  approval no longer slips past the gate's rule on other tests.
 - **§5**: the operator raised the skill line cap from 120 to 150 on
   2026-12-06; the agents' 60-line cap is unchanged.
 - **§5, §7.5 check 2**: `verify-all` (every test file naming a criterion) and
