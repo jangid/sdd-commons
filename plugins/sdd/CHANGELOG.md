@@ -97,6 +97,11 @@ and writes it itself.
   observable that the specification neither requires nor releases. It carries
   a question, is answered through `/sdd:spec` with a criterion or a
   `## Left open on purpose` line, and is re-classified by the next build.
+- **Backfill.** The workflow runs the whole test command before its first
+  area, in the checkout its merges use, and blocks (`suite`) if it fails. After
+  a merge, a failing test in a file the area's merges did not change blocks the
+  run the same way; only the area's own failing tests are disputes. A suite
+  that a local file or a sandbox breaks no longer rolls back every area in turn.
 - **Phase.** A passed change is judged at its report's head, and only while
   its note is still approved with the same hash, so a change stacked on it
   leaves it `pass`. `unfinished` reports a dead run's work on a fully ticked

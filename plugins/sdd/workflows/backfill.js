@@ -19,6 +19,12 @@ export const meta = {
 // report, and only `sddcheck.py gate backfill`, run by the sdd:backfill skill
 // afterwards, decides the result.
 //
+// Before any area:
+//   suite:base       runs the whole test command on the branch as it stands, in
+//                    the checkout the merges use. A failure blocks the run
+//                    (kind `suite`): on a suite that is already red every area
+//                    would be rolled back as a dispute it did not cause.
+//
 // Per area not yet done:
 //   tests:<area>     a test writer, in a worktree reset to the branch tip, adds
 //                    each criterion's token to existing tests that already pin
@@ -28,10 +34,14 @@ export const meta = {
 //                    `sdd/backfill/<area>/tests`.
 //   merge:<area>     checks that branch with `sddcheck.py test-integrity`,
 //                    merges it and runs the whole test command. A failing test
-//                    is a dispute (the code is wrong or the criterion is, and
-//                    the script never guesses which): `rewind:<area>` resets
-//                    the branch to before the area's merge, the area stays
-//                    unclosed, and the run goes on with the next area.
+//                    in a file the area's merges changed is a dispute (the code
+//                    is wrong or the criterion is, and the script never guesses
+//                    which): `rewind:<area>` resets the branch to before the
+//                    area's merge, the area stays unclosed, and the run goes on
+//                    with the next area. A failing test in any other file is
+//                    not the area's to dispute (the suite passed before the
+//                    merge, so the new tests disturb it or the environment
+//                    changed): the run blocks, kind `suite`.
 //   sabotage:<area>  a saboteur plants edits in the area's `paths`, limited to
 //                    the behaviour its criteria describe; survivors go to
 //                    `classify:<area>` (`equivalent`, `unspecified`, `test`, as
@@ -80,7 +90,8 @@ export const meta = {
 // Returns:
 //   {status: 'done' | 'disputed' | 'blocked',
 //    head,                       the branch tip the run ended at
-//    blocked: null | {kind: 'agent-died' | 'integrity', where, detail, rewound},
+//    blocked: null | {kind: 'agent-died' | 'integrity' | 'suite', where, detail,
+//              rewound},
 //    areas: [{name, disputes: [{id, test, failure}], closed}],
 //                                one per area given, in order; `closed` means
 //                                its chunk is ticked when the run ends; a
@@ -170,7 +181,8 @@ const WORK = {
   required: ['branch', 'summary', 'aborted', 'reason'],
 }
 // The merge's report. Each failing test carries the criterion ids it names, so
-// a dispute says which criterion is in question.
+// a dispute says which criterion is in question, and the file it is in, so the
+// script can tell the area's own tests (`changedFiles`) from the rest.
 const MERGE = {
   type: 'object',
   properties: {
@@ -182,12 +194,17 @@ const MERGE = {
         type: 'object',
         properties: {
           test: {type: 'string'},
+          // The test file's path from the repository root; '' when the
+          // failure names no file.
+          file: {type: 'string'},
           message: {type: 'string'},
           criteria: {type: 'array', items: {type: 'string'}},
         },
-        required: ['test', 'message', 'criteria'],
+        required: ['test', 'file', 'message', 'criteria'],
       },
     },
+    // Every path the area's merges changed so far (`preMerge..HEAD`).
+    changedFiles: {type: 'array', items: {type: 'string'}},
     conflict: {type: 'boolean'},
     conflictPaths: {type: 'array', items: {type: 'string'}},
     // Every expected-failure or skip marker in the area's test changes, with the
@@ -205,7 +222,7 @@ const MERGE = {
     testsHead: {type: 'string'},
     head: {type: 'string'},
   },
-  required: ['integrityViolations', 'testsPass', 'failures', 'conflict', 'conflictPaths', 'expectedFailures', 'testsHead', 'head'],
+  required: ['integrityViolations', 'testsPass', 'failures', 'changedFiles', 'conflict', 'conflictPaths', 'expectedFailures', 'testsHead', 'head'],
 }
 const HEAD = {
   type: 'object',
@@ -249,6 +266,12 @@ const CLASSIFY = {
     },
   },
   required: ['rulings'],
+}
+// The whole test command on the branch before any area lands.
+const SUITE = {
+  type: 'object',
+  properties: {passed: {type: 'boolean'}, output: {type: 'string'}},
+  required: ['passed', 'output'],
 }
 const VERIFY = {
   type: 'object',
@@ -324,6 +347,16 @@ async function merge(area) {
     throw new Blocked('integrity', label, `conflict merging ${testsBranch(area)}: ${result.conflictPaths.join(', ')}`)
   }
   if (!result.testsPass) {
+    // The suite passed before this merge. A failing test in a file the area's
+    // merges did not change is therefore not a question about the area's
+    // criteria: the new tests disturb it, or the environment changed under the
+    // run. Rolling the area back and going on would repeat it for every area.
+    const own = new Set(result.changedFiles)
+    const foreign = result.failures.filter((f) => f.file !== '' && !own.has(f.file))
+    if (foreign.length > 0) {
+      const list = foreign.map((f) => `${f.file}: ${f.test}: ${f.message}`).join('\n')
+      throw new Blocked('suite', label, `after merging ${testsBranch(area)}, tests the area did not change fail:\n${list}`)
+    }
     // A failure that names no test (a collection error) is still a dispute.
     const failures = result.failures.length > 0
       ? result.failures
@@ -484,7 +517,17 @@ const summary = () => AREAS.map((a) => ({name: a.name, disputes: a.disputes, clo
 
 try {
   phase('Backfill')
-  for (const area of AREAS.filter((a) => !a.done)) {
+  const open = AREAS.filter((a) => !a.done)
+  if (open.length > 0) {
+    // The skill checks this too, but in its own session; here it runs where
+    // the merges do, so a sandbox or a local file that breaks the suite shows
+    // before any area is spent on it.
+    const suite = await dispatch('suite:base', suitePrompt(), {phase: 'Backfill', schema: SUITE})
+    if (!suite.passed) {
+      throw new Blocked('suite', 'suite:base', `the test command fails on the branch before any area is merged:\n${suite.output}`)
+    }
+  }
+  for (const area of open) {
     try {
       await land(area)
     } catch (err) {
@@ -600,6 +643,14 @@ Return \`branch\` (${testsBranch(area)}) and \`summary\`: the commit sha, each c
 ${abortNote()}`
 }
 
+function suitePrompt() {
+  return `You check that the test suite passes before the backfill of the sdd change \`${CHANGE}\` starts. You work in the session's checkout, on the branch, from the repository root; do not switch branches, push, commit or edit any file. Run the whole test command exactly as written, with no change to its environment:
+
+    ${input.testCommand}
+
+Return \`passed\`: true only if it exits 0. Return \`output\`: the empty string when it passed; otherwise each failing test with one line of its failure, then the last lines of the command's output, and, where the output shows it, what the failures have in common (a blocked network port, a local environment file, a missing dependency). You fix nothing and re-run nothing.`
+}
+
 function mergePrompt(area) {
   return `You merge the backfilled tests of the area \`${area.name}\` (chunk ${area.chunk}) of the sdd change \`${CHANGE}\` onto the branch. You work in the session's checkout, on the branch, from the repository root; do not switch branches or push, and never edit a test file.
 
@@ -621,7 +672,9 @@ function mergePrompt(area) {
 
     ${input.testCommand}
 
-   \`testsPass\` is true only if it exits 0. List each failing test in \`failures\` with its failure message and, in \`criteria\`, the criterion ids (\`AC-<area>-<n>\`) the test names: in its name, its docstring, or the comment lines just above it (an empty list if none). If it fails with no identifiable failing test, report one failure whose \`test\` is \`${input.testCommand}\`, whose \`message\` is the last lines of its output, with empty \`criteria\`.
+   \`testsPass\` is true only if it exits 0. List each failing test in \`failures\` with its failure message, in \`file\` the path of the test file it is in, from the repository root (the empty string only if the failure names no file), and, in \`criteria\`, the criterion ids (\`AC-<area>-<n>\`) the test names: in its name, its docstring, or the comment lines just above it (an empty list if none). If it fails with no identifiable failing test, report one failure whose \`test\` is \`${input.testCommand}\`, whose \`file\` is the empty string, whose \`message\` is the last lines of its output, with empty \`criteria\`.
+
+   Also report \`changedFiles\`: every path \`git diff --name-only ${area.preMerge}..HEAD\` prints (an empty list if you merged nothing).
 
 4. Whether or not the tests passed, run \`git diff ${area.preMerge}..HEAD\` over the test files and list, in \`expectedFailures\`, every test it marks as an expected failure, skipped or otherwise disabled (an \`xfail\`, a \`skip\`, a \`todo\`, an ignore attribute, or the like), each as {test, criteria}: \`criteria\` the criterion ids the test names (empty if none). An empty list if there are none. You judge nothing: report them all.
 

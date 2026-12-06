@@ -72,6 +72,11 @@ When a run returns `blocked`, relay kind, where, detail and whether it rewound.
 `agent-died`: launch again. `integrity`: inspect the paths with the operator; a
 wrong `Paths:` line is corrected in `plan.md` and committed as
 `chore(backfill): amend plan`.
+`suite`: the test command fails for a reason no area caused (before any merge,
+or in a test the merged area did not change): show the failing tests; the
+operator fixes the suite or its environment (a local file the tests read, a
+sandbox that blocks a port), never by a commit on this branch that changes
+source, a test or `.sdd/config.toml`; then launch again.
 
 When a run returns `done` or `disputed`, before any gate, read every open entry
 of `docs/sdd/changes/backfill/sabotage.json` (the result lists only this run's
