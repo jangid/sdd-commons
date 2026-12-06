@@ -89,7 +89,9 @@ areas) and put each, with each dispute, to the operator one at a time:
   `- <id>: <test> — <failure>`: its criterion stays, and the relaunched test
   writer keeps the test, marked as an expected failure in the project's own test
   framework. A later change fixes the code, with a `## Defects` entry naming
-  that criterion.
+  that criterion. The rewind keeps the area's branch `sdd/backfill/<area>/tests`:
+  the relaunched test writer starts from it and redoes only what the rulings
+  changed. Never delete it; to have an area written afresh, the operator does.
 - **`unspecified` entries**: the question, answered with a new criterion or a
   line under the area's `## Left open on purpose`. A new criterion takes the
   area's `next:` number, and `next:` then increases by one.

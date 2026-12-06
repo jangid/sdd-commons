@@ -408,6 +408,41 @@ test('the merge reports each failing test\'s file and the paths the area changed
   assert.ok(p.includes('`changedFiles`: every path `git diff --name-only sha-head..HEAD` prints'), p)
 })
 
+// A dispute keeps the area's tests branch, and the next run starts from it:
+// rewriting a whole area for one disputed criterion doubles the slowest step.
+
+test('the tests prompt starts from the tests branch an earlier run left, uncommitted', async () => {
+  const { calls } = await backfill({})
+  const p = prompt(calls, 'tests:pricing')
+  assert.ok(p.includes('    git rev-parse -q --verify refs/heads/sdd/backfill/pricing/tests\n'), p)
+  assert.ok(p.includes('    git merge-base HEAD sdd/backfill/pricing/tests\n'), p)
+  // Uncommitted, so the area still lands as one commit check 3 judges whole.
+  assert.ok(p.includes('    git cherry-pick -n <fork>..sdd/backfill/pricing/tests\n'), p)
+  assert.match(p, /Commit everything as one commit with a subject starting `test\(backfill\):`/)
+  // Only test commits are taken, and a failure falls back to a fresh start.
+  assert.ok(p.includes('Every subject the first prints must start `test(backfill):`'), p)
+  assert.ok(p.includes('`git reset --hard sha-head`, and start from nothing'), p)
+  // What the rulings changed is found from the area file's own history.
+  assert.ok(p.includes('git diff <fork>..HEAD -- docs/sdd/spec/pricing.md'), p)
+  assert.ok(p.includes('Do not rewrite a test for any other reason.'), p)
+})
+
+test('a dispute keeps the tests branch; a merge the integrity check refused deletes it', async () => {
+  const del = 'git branch -D sdd/backfill/pricing/tests'
+  const disputed = await backfill({}, { merge: FAIL() })
+  assert.ok(!prompt(disputed.calls, 'rewind:pricing').includes(del))
+  const refused = await backfill({}, { merge: { ...PASS, integrityViolations: ['tests/test_x.py (existed...)'] } })
+  assert.ok(prompt(refused.calls, 'rewind:pricing').includes(del))
+  const conflict = await backfill({}, { merge: { ...PASS, conflict: true, conflictPaths: ['tests/x.py'] } })
+  assert.ok(prompt(conflict.calls, 'rewind:pricing').includes(del))
+  // Any other block leaves the work for the next run: an unrelated failing
+  // test, or a saboteur that could not start.
+  const suite = await backfill({}, { merge: FAIL('t_old', [], 'tests/test_old.py') })
+  assert.ok(!prompt(suite.calls, 'rewind:pricing').includes(del))
+  const sab = await backfill({}, { sabotage: { baselinePassed: false, baselineOutput: 'OUT', edits: [] } })
+  assert.ok(!prompt(sab.calls, 'rewind:pricing').includes(del))
+})
+
 test('the result reports the areas a block left untouched as not closed', async () => {
   const { result } = await backfill({ areas: [AREA('pricing'), AREA('auth')] }, { 'tests:auth': null })
   assert.deepEqual(result.areas.map((a) => a.closed), [true, false])

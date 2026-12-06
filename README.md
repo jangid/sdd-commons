@@ -235,8 +235,11 @@ you (is the code wrong, or the criterion?), and sabotage runs over the area's
 source as in a build. It first runs the whole test command where the merges
 run, and stops if that fails; it stops too when a merged area's tests leave a
 test the area did not change failing, since neither is a question about a
-criterion (fix the suite or its environment, then run it again). A dispute you
-rule a code bug keeps its criterion and its
+criterion (fix the suite or its environment, then run it again). A disputed
+area is rolled back, but its tests stay on the branch
+`sdd/backfill/<area>/tests`; after your rulings the next run starts from them
+and redoes only what the rulings changed (delete that branch to have the area
+written afresh). A dispute you rule a code bug keeps its criterion and its
 test, marked as an expected failure and listed in the report, for a later change
 to fix. Only when `gate backfill` passes does it write `6` to
 `docs/.sdd-version`. (When you agree nothing is left to derive, `/sdd:migrate`

@@ -31,7 +31,10 @@ export const meta = {
 //                    it (comment lines only: the one licence check 3 grants the
 //                    change named `backfill`, §7.5) and writes tests for the
 //                    criteria nothing pins; commits `test(backfill):` on
-//                    `sdd/backfill/<area>/tests`.
+//                    `sdd/backfill/<area>/tests`. Where an earlier run left
+//                    that branch behind (a dispute rolled the area back), its
+//                    work is applied first and only what the operator's rulings
+//                    changed is redone, in one commit as before.
 //   merge:<area>     checks that branch with `sddcheck.py test-integrity`,
 //                    merges it and runs the whole test command. A failing test
 //                    in a file the area's merges changed is a dispute (the code
@@ -392,7 +395,10 @@ async function rewind(block = null) {
   const command = `git reset --hard ${area.preMerge}`
   let result = null
   try {
-    result = await agent(rewindPrompt(area), {label, phase: 'Backfill', schema: HEAD})
+    // An integrity finding or a conflict at the merge is about the tests
+    // branch itself; a dispute, or any other block, leaves it for the next run.
+    const discard = block !== null && block.kind === 'integrity' && block.where === `merge:${area.name}`
+    result = await agent(rewindPrompt(area, discard), {label, phase: 'Backfill', schema: HEAD})
   } catch {
     result = null
   }
@@ -626,6 +632,8 @@ Make every criterion of the area \`${area.name}\` (${SPEC_DIR}${area.name}.md, c
 
 ${criteriaOf(area)}
 
+${earlierWorkNote(area)}
+
 Read the code and the existing tests to find what already pins each criterion, but write every new assertion from the criterion's text above, never from what the code happens to return.
 
 - Where an existing test already pins a criterion, add the criterion's token to that test file on a comment line of its own. ${annotationRule(area)}
@@ -634,11 +642,11 @@ Read the code and the existing tests to find what already pins each criterion, b
 
 Run the tests you wrote. A test that fails because of a mistake in the test itself (an import, a fixture, a name) you fix. A test that fails because the code does not do what the criterion says you keep exactly as written and name in your summary: that is a dispute for the operator, never something to make pass. Never copy a criterion's text into a file, and never edit source files, docs/sdd/ or .sdd/.
 
-Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
+Commit everything as one commit with a subject starting \`test(${CHANGE}):\`, then publish with:
 
     git branch -f ${testsBranch(area)} HEAD
 
-Return \`branch\` (${testsBranch(area)}) and \`summary\`: the commit sha, each criterion with the test that pins it (an existing test you annotated, or a new one), and each test that fails on the code, with why.
+Return \`branch\` (${testsBranch(area)}) and \`summary\`: the commit sha, whether you started from earlier work, each criterion with the test that pins it (an existing test you annotated, or a new one), and each test that fails on the code, with why.
 
 ${abortNote()}`
 }
@@ -681,12 +689,50 @@ function mergePrompt(area) {
 ${ownFilesNote()} Return \`head\`: the output of \`git rev-parse HEAD\` when you finish.`
 }
 
-function rewindPrompt(area) {
+/**
+ * What a test writer does with the tests branch an earlier run left behind.
+ * A dispute rolls an area back but keeps that branch, so the next run redoes
+ * only what the operator's rulings changed instead of the whole area. The work
+ * comes back uncommitted and is committed once: check 3 judges each commit to an
+ * existing test on its own, and a second commit could not take a token line out.
+ */
+function earlierWorkNote(area) {
+  const branch = testsBranch(area)
+  const spec = `${SPEC_DIR}${area.name}.md`
+  return `Earlier work. A previous run may have written this area's tests and been rolled back because one of them failed on the code; the operator has since ruled on each. Before you write anything, check for that work:
+
+    git rev-parse -q --verify refs/heads/${branch}
+    git merge-base HEAD ${branch}
+
+If the first command prints nothing, or both print the same sha, there is none: start from nothing and skip the rest of this paragraph. Otherwise, with \`<fork>\` the sha the second printed, list what the branch holds and bring it back without committing it:
+
+    git log --format=%s <fork>..${branch}
+    git cherry-pick -n <fork>..${branch}
+
+Every subject the first prints must start \`test(${CHANGE}):\`. If one does not (the branch is left from a history since rewritten), or the second stops on a conflict or fails for any other reason, give the earlier work up: run \`git cherry-pick --abort\` (it may say there is nothing to abort), then \`git reset --hard ${area.start}\`, and start from nothing. If it applies, the earlier tests are your starting point. Keep them as they are, and change only what no longer holds:
+
+- \`git diff <fork>..HEAD -- ${spec}\` shows each criterion whose text changed since: rewrite its test from the text above. Take out the token, and a test written only for it, of any id no longer in the list above.
+- A criterion in the list above that no test names yet gets one, as below.
+- The rules below on expected failures and on existing tests apply to the earlier work too: add a marker now allowed, take out any marker or other change they do not allow.
+
+Do not rewrite a test for any other reason.`
+}
+
+function rewindPrompt(area, discardTests = false) {
+  // A tests branch the merge refused would be refused again if the next run
+  // started from it.
+  const discard = discardTests
+    ? `
+
+Then delete the area's tests branch, whose work the merge refused, so that the next run writes it afresh (it is not an error if the branch does not exist):
+
+    git branch -D ${testsBranch(area)}`
+    : ''
   return `The backfill of the area \`${area.name}\` (sdd change \`${CHANGE}\`) has stopped unfinished. You work in the session's checkout, on the branch; do not switch branches or push. Discard its merges by running exactly:
 
-    git reset --hard ${area.preMerge}
+    git reset --hard ${area.preMerge}${discard}
 
-Return \`head\`: the output of \`git rev-parse HEAD\` afterwards.`
+Return \`head\`: the output of \`git rev-parse HEAD\` after the reset.`
 }
 
 /** The test command a saboteur runs after each planted edit. */

@@ -102,6 +102,9 @@ and writes it itself.
   a merge, a failing test in a file the area's merges did not change blocks the
   run the same way; only the area's own failing tests are disputes. A suite
   that a local file or a sandbox breaks no longer rolls back every area in turn.
+  A disputed area's tests branch is kept, and the next run's test writer starts
+  from it, redoing only what the operator's rulings changed, instead of writing
+  the whole area again; a branch the merge's integrity check refused is deleted.
 - **Phase.** A passed change is judged at its report's head, and only while
   its note is still approved with the same hash, so a change stacked on it
   leaves it `pass`. `unfinished` reports a dead run's work on a fully ticked
