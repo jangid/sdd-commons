@@ -216,12 +216,16 @@ a project with code that has never used SDD runs `/sdd:migrate` once, on its own
 branch. It writes `.sdd/config.toml` (offering `focused_test_command`, which a
 slow suite needs most here) in its own commit; turns each 1.x feature that
 passed its gate into an area keeping its criterion ids, so no test is edited,
-and each unbuilt one into a draft change; reads the code, tests and old
+and each unbuilt one into a draft change, then deletes those 1.x feature
+directories and `docs/sdd/features.md` in the same commit, once every criterion
+id is checked carried over (a passed feature's `spec.md` would otherwise be a
+second copy of the specification, drifting from it; the project's history, the
+commit the migration started from, keeps them); reads the code, tests and 0.x
 documents to derive criteria for everything else; and shows you the whole
 derived specification. Your approval of it is the migration's human gate; it
 is recorded as the change `backfill`, one chunk per area. A 1.x feature still
 building, built, failed or blocked must be finished or abandoned under 1.x
-first. Old documents stay where they are.
+first. The 0.x documents stay where they are.
 
 `/sdd:backfill` then finishes it: per area a test writer adds the criterion's
 token as a comment line to existing tests that already pin it, and writes tests

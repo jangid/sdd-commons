@@ -410,15 +410,21 @@ Migration runs on its own branch and writes the marker last.
   notes for `sdd:spec` to place.
 - A feature that is `building`, `built`, `fail` or `blocked`: refuse; finish
   or abandon it under 1.x first.
-- 1.x feature directories stay where they are as history, never read.
-  `docs/sdd/features.md` becomes a run plan if any listed feature is unbuilt.
+- `docs/sdd/features.md` becomes a run plan if any listed feature is unbuilt.
+- Once every criterion id of each converted feature is checked present in its
+  area file or draft note, each 1.x feature directory and
+  `docs/sdd/features.md` is deleted (`git rm`) in the same layout commit: a
+  passed feature's `spec.md` would otherwise be a second copy of the
+  specification, drifting from it. Git history keeps them. `docs/sdd/spec/`,
+  `changes/` and `runs/` are never deleted; a 1.x feature with one of those
+  names is refused before anything is written.
 
-From 0.x: the 1.x steps (config, old documents left alone), then the same.
+From 0.x: the 1.x steps (config, 0.x documents left alone), then the same.
 From a project with code that never used sdd: write the config, then derive.
 
 **8.2 Derive.** For behaviour no migrated area covers (all of it, in a
-project that was never on 1.x): read the code, the tests and the old
-documents; propose areas; draft criteria per area. Where code and documents
+project that was never on 1.x): read the code, the tests and the 0.x
+documents (the 1.x ones are laid out by then); propose areas; draft criteria per area. Where code and documents
 disagree, ask. The operator approves the derived specification: the human
 gate of the migration. It is recorded as a change named `backfill` whose
 delta is every derived criterion and whose plan has one chunk per area.
@@ -525,6 +531,13 @@ asked and one that may be assumed; `/sdd:migrate` on `alpha-tradr`.
   whose label is not `operator` or `run`, and an approved note with any other
   label reads `approval-stale`. Relabelling a run's approval `operator` after
   approval no longer slips past the gate's rule on other tests.
+- **§8.1**: the layout deletes each 1.x feature directory it converts, and
+  `docs/sdd/features.md`, with `git rm` in the layout commit, after checking
+  every criterion id carried over (operator, 2026-12-06); the 0.x documents
+  still stay. The deletions sit at or before the backfill's base, so check 3
+  never sees them; when step 3's base is the layout commit's parent they are
+  in range but match no source or test glob unless a project's globs reach
+  `docs/`, which already fails on the laid-out area files.
 - **§5**: the operator raised the skill line cap from 120 to 150 on
   2026-12-06; the agents' 60-line cap is unchanged.
 - **§5, §7.5 check 2**: `verify-all` (every test file naming a criterion) and

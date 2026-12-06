@@ -1,5 +1,6 @@
 """Tests for gate check 4 (the sabotage ledger), the gate, `amendment`, `verify-all`,
 `status` and the refusals every subcommand makes."""
+import dataclasses
 import json
 import subprocess
 import tempfile
@@ -1402,6 +1403,62 @@ class MigrationTests(unittest.TestCase):
             (1, "tests/test_pricing.py names AC-pricing-9, which the specification does not define (dangling)\n"),
         )
         self.assertEqual(self.cli("status").stdout.splitlines()[0], "migrating\t0\t0")
+
+    def with_a_1x_feature(self):
+        """The repository afresh, a passed 1.x feature `gadget` committed before the
+        backfill's base, and its directory deleted by the layout commit after it.
+
+        This is step 3's base when the operator first agreed nothing was uncovered and
+        `coverage` then found a criterion no test names: the parent of the layout
+        commit, so the layout commit, and the deletion with it, is inside the range.
+        """
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.repo = make_repo(Path(t.name) / "r")
+        (self.repo / "docs/.sdd-version").write_text("5\n")
+        commit(self.repo, "chore: a 1.x feature", {
+            "docs/sdd/gadget/spec.md": "---\nfeature: gadget\nstatus: approved\n---\n\n"
+                                       "- **AC-gadget-1** It hums.\n",
+            "docs/sdd/gadget/report.md": "---\nfeature: gadget\nstatus: pass\n---\n",
+            "docs/sdd/features.md": "# Features\n\n- gadget\n",
+        })
+        set_test_command(self.repo, COLLECTING_COMMAND)
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        write_area(self.repo, "pricing", {1: "Totals add up.", 2: "Tax is rounded."})
+        commit(self.repo, "chore(sdd): lay out the specification", {
+            "docs/sdd/spec/README.md": "# Specification\n\n- pricing\n",
+            "docs/sdd/gadget/spec.md": None, "docs/sdd/gadget/report.md": None,
+            "docs/sdd/features.md": None,
+        })
+        write_change(self.repo, "backfill", base=self.base)
+        approve(self.repo, "backfill")
+
+    def test_the_layout_deletions_are_neither_source_nor_test_changes(self):
+        # With the usual globs the deleted 1.x documents match neither, so check 3 and
+        # the backfill's source rule pass them over, and the gate passes.
+        self.with_a_1x_feature()
+        self.assertEqual(self.cli("status").stdout.splitlines()[0], "migrating\t0\t1")
+        self.backfilled()
+        r = run_gate(self.repo, "backfill")
+        self.assertEqual((r.status, r.checks["integrity"]), ("pass", []))
+        diff = git(self.repo, "diff", "--name-status", self.base, "HEAD")
+        self.assertIn("D\tdocs/sdd/gadget/spec.md", diff.splitlines())
+
+    def test_globs_reaching_docs_count_the_deletions(self):
+        # A project whose globs match `docs/` sees each deleted document as a changed
+        # source or test file, exactly as it sees the area files the migration adds:
+        # such globs fail any backfill whose range holds the layout commit.
+        self.with_a_1x_feature()
+        self.backfilled()
+        cfg = load_config(self.repo)
+        as_source = dataclasses.replace(cfg, source_globs=[*cfg.source_globs, "docs/**"])
+        found = sddcheck.backfill_source_paths(self.repo, as_source, self.base, "HEAD")
+        self.assertIn("a backfill may not change source: docs/sdd/gadget/spec.md", found)
+        self.assertIn("a backfill may not change source: docs/sdd/spec/pricing.md", found)
+        as_test = dataclasses.replace(cfg, test_globs=[*cfg.test_globs, "docs/sdd/**/*.md"])
+        change = sddcheck.load_change(self.repo, "backfill")
+        history = sddcheck.check_history(self.repo, as_test, change, self.base, "HEAD")
+        self.assertTrue(any("docs/sdd/gadget/spec.md" in f for f in history), history)
 
     def test_an_untracked_backfill_note_is_not_a_migration(self):
         # Only committed migration state counts: a stray, untracked note does not open

@@ -264,7 +264,7 @@ class SkillShapeTest(unittest.TestCase):
                        "so no test is edited", "`## Behaviour that changes`",
                        "the operator confirming each",
                        "`spec-draft` or `spec-approved` feature becomes a draft change",
-                       "From 0.x", "stays where it is"):
+                       "From 0.x", "stay where they are"):
             self.assertIn(phrase, layout)
 
     def test_migrate_derives_the_backfill_and_takes_the_operators_approval(self):
@@ -342,13 +342,43 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("The gate fails a backfill whose range changes any source file", flat)
         self.assertNotIn("design §", text)
 
-    def test_migrate_and_backfill_never_delete_old_documents_or_push(self):
+    def test_migrate_deletes_only_the_converted_1x_documents_and_never_pushes(self):
+        # A passed feature's spec.md would keep the area's ids and drift from it: a
+        # second copy of the specification. So the layout step deletes each converted
+        # 1.x feature directory and features.md, after checking the conversion, in
+        # the layout commit; 2.0's own directories and the 0.x documents are kept.
+        layout = " ".join(migrate_steps()[1][2].split())
+        for phrase in ("git rm -r -q -- docs/sdd/<feature>", "git rm -q -- docs/sdd/features.md",
+                       "every criterion id", "delete nothing",
+                       "Never delete `docs/sdd/spec/`, `docs/sdd/changes/` or `docs/sdd/runs/`",
+                       "git history keeps them"):
+            self.assertIn(phrase, layout)
+        # The check comes before the deletion, and the deletion before the commit.
+        order = [layout.index(p) for p in ("every criterion id", "git rm -r -q",
+                                           'git commit -m "chore(sdd): lay out the specification"')]
+        self.assertEqual(order, sorted(order))
+        # The 0.x documents stay; nothing else in either skill deletes.
+        zero = " ".join(paragraph_with(migrate_steps()[1][2], "docs/handoff/").split())
+        self.assertIn("stay where they are", zero)
+        self.assertNotIn("git rm", zero)
+        migrate = skill_text("migrate")
+        self.assertEqual(migrate.count("git rm"), 2, "only the two layout deletions")
+        backfill = skill_text("backfill")
+        for forbidden in ("rm -r", "git rm"):
+            self.assertNotIn(forbidden, backfill)
         for name in ("migrate", "backfill"):
-            text = skill_text(name)
-            for forbidden in ("rm -r", "git rm", "git push"):
-                self.assertNotIn(forbidden, text, name)
-        self.assertIn("never pushes", skill_text("migrate"))
-        self.assertIn("never push", skill_text("backfill"))
+            self.assertNotIn("git push", skill_text(name), name)
+        self.assertIn("never pushes", migrate)
+        self.assertIn("never push", backfill)
+        # The promise at the top and the own-outputs list say the same.
+        head = " ".join(migrate[: migrate.index("## Before changing anything")].split())
+        self.assertNotIn("never deletes", head)
+        self.assertIn("deletes only the 1.x feature documents step 2 converts", head)
+        self.assertIn("the deletion of each converted `docs/sdd/<feature>/` and of "
+                      "`docs/sdd/features.md`", head)
+        # A feature named after a 2.0 directory is refused before anything is written.
+        self.assertIn("A feature named `spec`, `changes` or `runs` sits on a 2.0 path: stop",
+                      " ".join(migrate.split()))
 
     def test_migrate_feature_names_follow_the_token_rule(self):
         self.assertIn("[a-z0-9]+(-[a-z0-9]+)*", skill_text("migrate"))

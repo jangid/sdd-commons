@@ -61,7 +61,9 @@ work with its own branch, note, plan, build and report (1.x's feature); the
    run` only within what the plan named, builds and gates it as `sdd:build`. It
    stops the whole run at its first pause and resumes from disk.
 4. `sdd:status` reads each change's phase, each run's position and the
-   specification's totals from disk. `sdd:migrate` lays out a 1.x or 0.x project,
+   specification's totals from disk. `sdd:migrate` lays out a 1.x or 0.x project
+(deleting each 1.x feature directory and `features.md` once converted; git
+history keeps them; 0.x documents stay),
    derives criteria for the rest and records them as the change `backfill`;
    `sdd:backfill` tests them and writes marker 6 when `gate backfill` passes.
 

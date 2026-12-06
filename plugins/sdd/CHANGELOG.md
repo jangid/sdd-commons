@@ -35,8 +35,11 @@ and writes it itself.
 2. **Upgrade** the plugin to 2.0.0 and restart the session.
 3. **Run `/sdd:migrate`** on its own branch. It commits the config first (offer
    `focused_test_command` here if the suite is slow), lays out passed features
-   as areas keeping their ids, derives criteria for the rest and takes your
-   approval of them as the change `backfill`.
+   as areas keeping their ids and unbuilt ones as draft changes, then deletes
+   those `docs/sdd/<feature>/` directories and `docs/sdd/features.md` in the
+   same commit (the commit before it, and the project's history, keep them;
+   0.x documents stay), derives criteria for the rest and takes your approval
+   of them as the change `backfill`.
 4. **Run `/sdd:backfill`**, settling each dispute and unspecified entry it puts
    to you, until `gate backfill` passes and it writes marker `6`. Merge that
    branch before starting changes.

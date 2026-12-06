@@ -4,7 +4,8 @@ The tool recognises a migration under way only from tracked files (`migrating`),
 skill that calls `sddcheck.py` before the right file is committed is refused from
 inside the migration (`no marker: run sdd:migrate`, `marker 5: run sdd:migrate`). Each
 walk follows the skills' steps as written: step 1's configuration commit, step 2's
-layout commit (which always holds the specification's index), step 3's derived area,
+layout commit (which always holds the specification's index, and deletes the 1.x
+feature documents it converted), step 3's derived area,
 note, `contract-hash` and plan, then the backfill's checks, gate and marker. No
 `sddcheck.py` call along the way may exit 2.
 """
@@ -91,8 +92,17 @@ class MigrationWalkTests(unittest.TestCase):
         self.assertEqual(r.returncode, expect, f"{args}: {r.stdout}{r.stderr}")
         return r
 
-    def walk(self, draft: str, notes: str, write_config: bool) -> None:
-        """sdd:migrate steps 1 to 3, then sdd:backfill to the marker."""
+    def walk(self, draft: str, notes: str, write_config: bool,
+             areas: dict[str, dict[int, str]] | None = None,
+             retired: dict[str, list[str]] | None = None) -> None:
+        """sdd:migrate steps 1 to 3, then sdd:backfill to the marker.
+
+        `areas` are the passed 1.x features step 2 lays out as areas, ids kept.
+        `retired` maps each 1.x path step 2 deletes (a feature directory, or
+        `docs/sdd/features.md`) to the criterion ids it held: as the skill
+        instructs, each id is checked present in what step 2 wrote before the path is
+        removed with `git rm` in the layout commit.
+        """
         repo = self.repo
         git(repo, "switch", "-q", "-c", "sdd-migrate")
         # Step 1: the configuration (kept when it exists), committed before any base.
@@ -102,15 +112,41 @@ class MigrationWalkTests(unittest.TestCase):
             git(repo, "commit", "-q", "-m", "chore(sdd): set up the migration", "--", ".sdd/config.toml")
         # Step 2: the layout. No passed feature means no area, but the index is written
         # and committed all the same: it is what tells the tool a migration has begun.
-        _write(repo, "docs/sdd/spec/README.md", "# Specification\n\nOne line per area.\n")
-        _write(repo, f"docs/sdd/changes/{draft}/change.md", DRAFT_NOTE.format(name=draft, notes=notes))
+        index = "# Specification\n\nOne line per area.\n"
         laid = ["docs/sdd/spec/README.md", f"docs/sdd/changes/{draft}/change.md"]
+        for area, criteria in (areas or {}).items():
+            write_area(repo, area, criteria)
+            index += f"\n- {area}: laid out from the 1.x feature\n"
+            laid.append(f"docs/sdd/spec/{area}.md")
+        _write(repo, "docs/sdd/spec/README.md", index)
+        _write(repo, f"docs/sdd/changes/{draft}/change.md", DRAFT_NOTE.format(name=draft, notes=notes))
         git(repo, "add", *laid)
-        git(repo, "commit", "-q", "-m", "chore(sdd): lay out the specification", "--", *laid)
+        # The check before deleting: every id the old document held is in what was
+        # written (an area file, or the draft note's `## Notes`).
+        written = "".join((repo / rel).read_text() for rel in laid)
+        for rel, ids in (retired or {}).items():
+            for cid in ids:
+                self.assertIn(cid, written, f"{cid} of {rel} was not carried over")
+            if (repo / rel).is_dir():
+                git(repo, "rm", "-r", "-q", "--", rel)
+            else:
+                git(repo, "rm", "-q", "--", rel)
+        gone = list(retired or {})
+        git(repo, "commit", "-q", "-m", "chore(sdd): lay out the specification", "--", *laid, *gone)
+        # The layout commit removed them, and git history keeps them.
+        layout = git(repo, "rev-parse", "HEAD")
+        for rel in gone:
+            self.assertEqual(git(repo, "ls-files", "--", rel), "", rel)
+            self.assertFalse((repo / rel).exists(), rel)
+            self.assertNotEqual(git(repo, "ls-tree", "-r", "--name-only", "HEAD~1", "--", rel), "")
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        # The tool reads the migration with the 1.x documents gone.
+        self.assertEqual(self.cli("status").stdout.splitlines()[0], "migrating\t0\t0")
         # Step 3: derive; the note's base is step 2's commit, before any derived area.
         base = git(repo, "rev-parse", "HEAD")
         write_area(repo, "app", {1: "app() returns 1."})
-        _write(repo, "docs/sdd/spec/README.md", "# Specification\n\n- app: the app\n")
+        _write(repo, "docs/sdd/spec/README.md",
+               (repo / "docs/sdd/spec/README.md").read_text() + "\n- app: the app\n")
         note = repo / "docs/sdd/changes/backfill/change.md"
         _write(repo, "docs/sdd/changes/backfill/change.md", (
             f"---\nchange: backfill\nstatus: approved\nbase: {base}\n"
@@ -149,6 +185,29 @@ class MigrationWalkTests(unittest.TestCase):
         commit(repo, "chore(backfill): gate", {})
         commit(repo, "chore(sdd): migrate to marker 6", {"docs/.sdd-version": "6\n"})
         self.assertIn("backfill\tpass", self.cli("status").stdout.splitlines())
+        # The deletions sit at the backfill's base, outside the range check 3 judges.
+        self.assertEqual(base, layout)
+
+    def test_a_marker_five_project_deletes_the_feature_documents_it_lays_out(self):
+        # 1.x left a passed feature (its test names its criterion), an unbuilt one and
+        # the feature map. Step 2 lays the first out as an area and the second as a
+        # draft change, then deletes all three in the layout commit.
+        commit(self.repo, "chore: a 1.x project", {
+            "docs/.sdd-version": "5\n",
+            ".sdd/config.toml": _toml({**DEFAULT_CONFIG, "test_command": COLLECTING_COMMAND}),
+            "docs/sdd/features.md": "# Features\n\n- gadget\n- widget\n",
+            "docs/sdd/gadget/spec.md": "---\nfeature: gadget\nstatus: approved\n---\n\n"
+                                       "## Acceptance criteria\n\n- **AC-gadget-1** It hums.\n",
+            "docs/sdd/gadget/plan.md": "- [x] **C1** — hum\n",
+            "docs/sdd/gadget/report.md": "---\nfeature: gadget\nstatus: pass\n---\n",
+            "docs/sdd/widget/spec.md": "---\nfeature: widget\nstatus: draft\n---\n\n"
+                                       "## Acceptance criteria\n\n- **AC-widget-1** It spins.\n",
+            "tests/test_gadget.py": "# AC-gadget-1\ndef test_hums():\n    assert True\n",
+        })
+        self.walk("widget", "- AC-widget-1: It spins.", write_config=False,
+                  areas={"gadget": {1: "It hums."}},
+                  retired={"docs/sdd/gadget": ["AC-gadget-1"], "docs/sdd/widget": ["AC-widget-1"],
+                           "docs/sdd/features.md": []})
 
     def test_a_marker_five_project_with_no_passed_feature(self):
         # 1.x left one unbuilt feature and its config; nothing passed, so no area.
@@ -158,7 +217,8 @@ class MigrationWalkTests(unittest.TestCase):
             "docs/sdd/widget/spec.md": "---\nfeature: widget\nstatus: draft\n---\n\n"
                                        "## Acceptance criteria\n\n- **AC-widget-1** It spins.\n",
         })
-        self.walk("widget", "- AC-widget-1: It spins.", write_config=False)
+        self.walk("widget", "- AC-widget-1: It spins.", write_config=False,
+                  retired={"docs/sdd/widget": ["AC-widget-1"]})
 
     def test_a_project_with_no_marker_and_0x_documents(self):
         commit(self.repo, "chore: a 0.x project", {
@@ -166,6 +226,9 @@ class MigrationWalkTests(unittest.TestCase):
             "docs/ws/w1/kickoff.md": "# Kickoff\n\nBuild the widget.\n",
         })
         self.walk("w1", "- Build the widget (the kickoff's intent).", write_config=True)
+        # The 0.x documents are not part of the deletion: they stay as they were.
+        self.assertEqual(git(self.repo, "ls-files", "docs/requirements", "docs/ws"),
+                         "docs/requirements/r.md\ndocs/ws/w1/kickoff.md")
 
     def test_the_skill_commits_the_index_before_any_sddcheck_call(self):
         # The walk above is only as good as its match with the skill: the layout step
@@ -175,6 +238,17 @@ class MigrationWalkTests(unittest.TestCase):
         self.assertIn("even with no area", layout)
         self.assertIn("tracked", layout)
         self.assertLess(text.index("lay out the specification"), text.index("contract-hash"))
+
+    def test_the_skill_deletes_what_the_marker_five_walk_deletes(self):
+        # The marker-5 walk removes the converted feature directories and features.md
+        # in the layout commit, after checking every id carried over: so must the skill.
+        layout = " ".join(MIGRATE.read_text().split("### 2.", 1)[1].split("### 3.", 1)[0].split())
+        phrases = ("every criterion id", "git rm -r -q -- docs/sdd/<feature>",
+                   "git rm -q -- docs/sdd/features.md", "chore(sdd): lay out the specification")
+        for phrase in phrases:
+            self.assertIn(phrase, layout)
+        order = [layout.index(p) for p in phrases]
+        self.assertEqual(order, sorted(order))
 
 
 class MigratedDraftTests(unittest.TestCase):

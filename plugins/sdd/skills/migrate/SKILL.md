@@ -1,12 +1,13 @@
 ---
 name: migrate
-description: Starts a project's move to marker 6, the one system specification — writes the config, lays out what 1.x or 0.x left (passed features become areas keeping their criterion ids, unbuilt ones draft changes), derives criteria for the code nothing covers and takes the operator's approval of them as the change `backfill` with one chunk per area, then hands over to sdd:backfill, which tests them and writes the marker. Use when docs/.sdd-version holds a number below 6, when a project with code has never used sdd, or when another sdd skill points here. Do not use on a project already at marker 6, on one with no code that has never used sdd (sdd:spec sets it up), to resume a migration whose backfill plan is committed (use sdd:backfill), or to write or approve an ordinary change (use sdd:spec).
+description: Starts a project's move to marker 6, the one system specification — writes the config, lays out what 1.x or 0.x left (passed features become areas keeping their criterion ids, unbuilt ones draft changes, and the 1.x feature documents are then deleted), derives criteria for the code nothing covers and takes the operator's approval of them as the change `backfill` with one chunk per area, then hands over to sdd:backfill, which tests them and writes the marker. Use when docs/.sdd-version holds a number below 6, when a project with code has never used sdd, or when another sdd skill points here. Do not use on a project already at marker 6, on one with no code that has never used sdd (sdd:spec sets it up), to resume a migration whose backfill plan is committed (use sdd:backfill), or to write or approve an ordinary change (use sdd:spec).
 ---
 
 # Migrating to marker 6
 
-This never pushes, never deletes or rewrites an old document, and never edits
-code or tests (only the sdd:backfill workflow changes tests). It works on its
+This never pushes, never rewrites an old document, deletes only the 1.x feature
+documents step 2 converts (git history keeps them), and never edits code or
+tests (only the sdd:backfill workflow changes tests). It works on its
 own branch and commits each step; the marker is written last: by
 `sdd:backfill` once `gate backfill` passes, or by step 3 when nothing is left to
 backfill and the suite and coverage are clean. It resumes from disk: a step
@@ -16,7 +17,8 @@ whose commit is in `git log` is done, and once
 `.sdd/config.toml` and step 1's `.gitignore` edits (the `!.sdd/config.toml`
 rule, and a rule `.sdd/` turned into `.sdd/*`); `docs/sdd/spec/`;
 `docs/sdd/changes/<change>/` for each draft change and for `backfill`;
-`docs/sdd/runs/<run>/plan.md`; and `docs/.sdd-version`.
+`docs/sdd/runs/<run>/plan.md`; the deletion of each converted `docs/sdd/<feature>/`
+and of `docs/sdd/features.md`; and `docs/.sdd-version`.
 
 ## Before changing anything
 
@@ -65,15 +67,14 @@ rewriting the branch.
 
 ### 2. Lay out what 1.x and 0.x left
 
-Every 1.x and 0.x document stays where it is, as history, never read again:
-from 1.x, each `docs/sdd/<feature>/` (`spec.md`, `plan.md`,
-`report.md`, `sabotage.json`) and `docs/sdd/features.md`; from 0.x,
-`docs/requirements/`, `docs/spec/`, `docs/research/`, `docs/ws/`,
-`docs/handoff/`, `docs/plan.md`, `docs/plan-history/` and `docs/verification.md`.
-An area file is frontmatter `area:` and `next:` (above every id in it),
-`## Purpose`, `## Criteria` (items `**AC-<area>-<n>** ...`) and optionally
-`## Left open on purpose`; each gets a line in `docs/sdd/spec/README.md`, the
-index.
+The 0.x documents stay where they are, as history: `docs/requirements/`,
+`docs/spec/`, `docs/research/`, `docs/ws/`, `docs/handoff/`, `docs/plan.md`,
+`docs/plan-history/` and `docs/verification.md`. The 1.x ones go (below): a
+passed feature's `spec.md` would drift from its area, a second copy of the
+specification. An area file is frontmatter `area:` and `next:` (above every id
+in it), `## Purpose`, `## Criteria` (items `**AC-<area>-<n>** ...`) and
+optionally `## Left open on purpose`; each gets a line in
+`docs/sdd/spec/README.md`, the index.
 
 Always write the index, even with no area to list (a heading alone will do),
 and commit it in this step. The tool recognises a migration only from tracked
@@ -97,15 +98,24 @@ with `run sdd:migrate`.
 - A name is lower-cased, each run outside `[a-z0-9]` made one hyphen, outer
   hyphens dropped, and must match `[a-z0-9]+(-[a-z0-9]+)*`; on a clash, ask.
 
-Commit them, the index included: `git commit -m "chore(sdd): lay out the specification" -- <those paths>`.
+Then check the conversion: every criterion id in each converted feature's
+`spec.md` is in its area file (a passed feature) or under its draft note's
+`## Notes` (an unbuilt one), and a `features.md` naming an unbuilt feature has
+its run plan. Any id missing: show the operator and delete nothing. Otherwise
+run `git rm -r -q -- docs/sdd/<feature>` for each converted feature and
+`git rm -q -- docs/sdd/features.md` if it exists; git history keeps them. Never
+delete `docs/sdd/spec/`, `docs/sdd/changes/` or `docs/sdd/runs/`: they are
+2.0's, and a feature with one of those names was refused before anything was
+written. Commit it all, the index and the deletions included: `git commit -m
+"chore(sdd): lay out the specification" -- <those paths>`.
 
 ### 3. Derive the rest; the operator approves it
 
 For behaviour no laid-out area covers (all of it, in a project never on 1.x):
-read the code, the tests and the old documents; propose areas; draft criteria
-per area, each observable from outside the code with a concrete input and its
-expected result, and what is deliberately unpinned under `## Left open on
-purpose`. Where code and documents disagree, ask. Write the areas and their
+read the code, the tests and the 0.x documents (the 1.x ones are laid out);
+propose areas; draft criteria per area, each observable from outside the code
+with a concrete input and its expected result, and what is deliberately
+unpinned under `## Left open on purpose`. Where code and documents disagree, ask. Write the areas and their
 index lines, then `docs/sdd/changes/backfill/change.md`: `change: backfill`,
 `status: draft`, `base:` the output of `git rev-parse HEAD` (step 2's commit,
 before any derived area), `## Intent`, `## Non-goals`, `## Assumptions`, and

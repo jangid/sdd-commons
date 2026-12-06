@@ -127,7 +127,10 @@ that decides how long the gate takes on a slow suite. It passes when
 `sddcheck.py status` prints a `migrating` line from the first commit that
 tracks the index `docs/sdd/spec/README.md`, an area file or the backfill note
 (normally `chore(sdd): lay out the specification`) until `gate backfill` passes, and `docs/.sdd-version` reads `6` only
-after; every 1.x document is unchanged
+after; the layout commit deletes every 1.x feature directory and
+`docs/sdd/features.md` (`git show --stat` of it names each as deleted, and
+every criterion id of each old `spec.md` is in an area file or a draft note),
+no other commit touches them, and every 0.x document is unchanged
 (`git diff --stat <start>..HEAD` names none of them); each passed feature's
 criteria keep their ids as an area; `git diff --stat <start>..HEAD` names no
 source file; `/sdd:build backfill` is refused; and running `/sdd:migrate` again
