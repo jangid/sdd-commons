@@ -13,15 +13,32 @@ const BUILD = fileURLToPath(new URL('../plugins/sdd/workflows/build.js', import.
 // Fixtures
 // ---------------------------------------------------------------------------
 
+/**
+ * A contract with one criterion of each kind, a left-open line and a defect.
+ * Each text is a distinct token so a test can tell which reached a prompt.
+ */
+const CONTRACT = {
+  added: [{ id: 'AC-f-1', text: 'ADDED-TEXT' }],
+  modified: [{ id: 'AC-f-2', before: 'BEFORE-TEXT', after: 'AFTER-TEXT' }],
+  removed: [{ id: 'AC-f-3', text: 'REMOVED-TEXT' }],
+  leftOpenAdded: [{ area: 'f', line: 'LEFT-OPEN-LINE' }],
+  leftOpenRemoved: [{ area: 'f', line: 'CLOSED-LINE' }],
+  defects: [{ id: 'AC-f-4', detail: 'DEFECT-DETAIL' }],
+}
+/** An empty contract, for overriding one kind at a time. */
+const NONE = { added: [], modified: [], removed: [], leftOpenAdded: [], leftOpenRemoved: [], defects: [] }
+
 /** The run's args, with overrides. */
 const A = (over = {}) => ({
-  feature: 'f',
+  change: 'f',
   base: 'sha-base',
   head: 'sha-head',
   testCommand: 'make test',
   mutationCommand: '',
+  ledger: [],
   pluginRoot: '/plugin',
   chunks: null,
+  contract: CONTRACT,
   ...over,
 })
 
@@ -37,7 +54,7 @@ const C = (id, over = {}) => ({
   ...over,
 })
 
-const CLEAN = { integrityViolations: [], conflict: false, conflictPaths: [], conflictBranch: '' }
+const CLEAN = { integrityViolations: [], conflict: false, conflictPaths: [], conflictBranch: '', sourceChanged: true }
 const PASS = { ...CLEAN, testsPass: true, failures: [] }
 const FAIL = { ...CLEAN, testsPass: false, failures: [{ test: 't1', message: 'SECRET-TRACE' }] }
 /** A merge that hit a conflict merging `branch` ('impl' | 'tests') and aborted it. */
@@ -61,6 +78,12 @@ const firstRound = (findings) => (n, label) => ({ findings: label === 'review:1'
 // rewind returns a distinct fake sha so tip threading is visible.
 const DEFAULTS = {
   plan: () => ({ chunks: [C('C1')], head: 'sha-plan' }),
+  'plan-amend': () => ({ chunks: [C('C2')], head: 'sha-plan-amend' }),
+  'record-amend': () => ({ head: 'sha-record-amend' }),
+  reclassify: () => ({ rulings: [] }),
+  branches: (n, label) => ({ tests: `sha-${label}-tests`, impl: `sha-${label}-impl` }),
+  'record-ledger': () => ({ head: 'sha-record-ledger' }),
+  land: (n, label) => ({ head: `sha-${label}-${n}` }),
   impl: () => WORKED,
   tests: () => WORKED,
   'fix-code': () => WORKED,
@@ -383,8 +406,8 @@ test('merge runs both integrity checks from the chunk start before merging', asy
     const p = prompt(calls, `merge:${id}`)
     for (const role of ['implementer', 'test-writer']) {
       const branch = role === 'implementer' ? 'impl' : 'tests'
-      // --feature and --base let the check apply the gate's own-tests rules per branch.
-      const cmd = `python3 "/plugin/tools/sddcheck.py" test-integrity --role ${role} --start sha-head --head sdd/f/${id}/${branch} --feature f --base sha-base`
+      // --change lets the check apply the gate's own-tests rules per branch, from the note's base.
+      const cmd = `python3 "/plugin/tools/sddcheck.py" test-integrity --change f --role ${role} --start sha-head --head sdd/f/${id}/${branch}`
       assert.ok(p.includes(cmd), `merge:${id} runs ${cmd}`)
       assert.ok(p.indexOf(cmd) < p.indexOf('git merge --no-ff'), 'checks run before the merge')
     }
@@ -552,7 +575,7 @@ test('the conflict prompt names the implementer exception, which its agent file 
   )
   assert.ok(prompt(calls, 'fix-code:C1').includes('conflicts with the tip'))
   const agentFile = await readFile(fileURLToPath(new URL('../plugins/sdd/agents/implementer.md', import.meta.url)), 'utf8')
-  assert.match(agentFile, /never .*merge into the feature branch/is)
+  assert.match(agentFile, /never .*merge into the change branch/is)
   assert.match(agentFile, /conflicts with the tip/)
   assert.ok(!/Never\s+push, merge, or switch branches/.test(agentFile), 'the blanket no-merge rule is gone')
 })
@@ -681,7 +704,7 @@ test('caught edits are recorded and nothing else is dispatched', async () => {
 test('survivor judged equivalent is recorded with its reason', async () => {
   const { result, calls } = await build(
     { chunks: [C('C1')] },
-    { sabotage: SAB(E('B1', false)), classify: { rulings: [{ id: 'C1-1', equivalent: true, reason: 'R-WHY' }] } },
+    { sabotage: SAB(E('B1', false)), classify: { rulings: [{ id: 'C1-1', ruling: 'equivalent', reason: 'R-WHY', question: '' }] } },
   )
   assert.equal(result.status, 'built')
   assert.deepEqual(result.sabotage, [{ id: 'C1-1', chunk: 'C1', behaviour: 'B1', outcome: 'equivalent', reason: 'R-WHY' }])
@@ -694,7 +717,7 @@ test('an equivalent ruling without a reason, or no ruling at all, leaves the sur
     { chunks: [C('C1')] },
     {
       sabotage: SAB(E('B1', false), E('B2', false)),
-      classify: { rulings: [{ id: 'C1-1', equivalent: true, reason: '  ' }] },
+      classify: { rulings: [{ id: 'C1-1', ruling: 'equivalent', reason: '  ', question: '' }] },
     },
   )
   assert.ok(labels(calls).includes('kill-test:C1:C1-1'), 'a blank reason is not a ruling the gate accepts')
@@ -836,7 +859,7 @@ test('sabotage runs before close, and close carries the ledger', async () => {
   assert.ok(index(calls, 'sabotage:C1') < index(calls, 'close:C1'))
   const p = prompt(calls, 'close:C1')
   assert.ok(p.includes('"C1-1"') && p.includes('"C1-2"'))
-  assert.ok(p.includes('docs/sdd/f/sabotage.json'))
+  assert.ok(p.includes('docs/sdd/changes/f/sabotage.json'))
   // Earlier entries for this chunk (from an unfinished earlier run) are replaced, others kept.
   assert.match(p, /remove every entry[^\n]*"chunk"[^\n]*"C1"/)
   assert.match(p, /keep all other entries/)
@@ -987,7 +1010,8 @@ test('confirmed finding is fixed and a second round runs', async () => {
   assert.ok(labels(calls).includes('review:2'))
   assert.equal(result.review.rounds, 2)
   assert.deepEqual(result.review.confirmed.map((f) => f.id), ['R1-1'])
-  assert.equal(result.head, 'sha-suite:1:R1-1-1')
+  // The finding's landing ends on its boundary commit.
+  assert.equal(result.head, 'sha-land:R1-1-1')
 })
 
 test('the review agents run with their roles, targets and branches', async () => {
@@ -999,7 +1023,7 @@ test('the review agents run with their roles, targets and branches', async () =>
   const rv = get('review:1')
   assert.equal(rv.opts.agentType, 'sdd:reviewer')
   assert.equal(rv.opts.isolation, undefined)
-  assert.ok(rv.prompt.includes('sha-base') && rv.prompt.includes('sha-close:C1-1') && rv.prompt.includes('docs/sdd/f/spec.md'))
+  assert.ok(rv.prompt.includes('sha-base') && rv.prompt.includes('sha-close:C1-1') && rv.prompt.includes('docs/sdd/changes/f/change.md'))
 
   const ft = get('finding-test:R1-1')
   assert.equal(ft.opts.agentType, 'sdd:test-writer')
@@ -1154,7 +1178,8 @@ test('a block in a later finding rewinds only past that finding', async () => {
     { review: { findings: [F('CLAIM-1'), F('CLAIM-2')] }, 'suite:1:R1-2': FAIL },
   )
   assert.equal(result.blocked.where, 'review')
-  assert.ok(prompt(calls, 'rewind:R1-2').includes('git reset --hard sha-suite:1:R1-1-1'))
+  // Back to R1-1's boundary commit, which ended its landing.
+  assert.ok(prompt(calls, 'rewind:R1-2').includes('git reset --hard sha-land:R1-1-1'))
 })
 
 test('a suite integrity finding blocks with its label', async () => {
@@ -1205,13 +1230,13 @@ test('no isolated agent lacks the reset preamble', async () => {
   }
 })
 
-test('every test-integrity check carries the feature and base, whichever merge runs it', async () => {
+test('every test-integrity check carries the change, whichever merge runs it', async () => {
   const { calls } = await everything()
   const checks = calls.flatMap((c) => c.prompt.match(/sddcheck\.py" test-integrity [^\n]*/g) ?? [])
   // Chunk merges after the first build, a code and test repair, a kill test, and the
   // finding suite: two checks each.
   assert.ok(checks.length >= 8, `found ${checks.length}`)
-  for (const cmd of checks) assert.ok(cmd.endsWith('--feature f --base sha-base'), cmd)
+  for (const cmd of checks) assert.ok(cmd.includes('test-integrity --change f --role '), cmd)
   assert.ok(checks.some((cmd) => cmd.includes('--head sdd/f/review/R1-1/tests')), 'the finding suite too')
 })
 
@@ -1360,10 +1385,10 @@ test('kill tests of one chunk are written one after another, each from the refre
   assert.ok(index(calls, 'verify-kill:C1:C1-1') < index(calls, 'kill-test:C1:C1-2'))
 })
 
-test('the finding runner judges a missing name against the plan and the spec', async () => {
+test('the finding runner judges a missing name against the plan and the specification', async () => {
   const { calls } = await build({ chunks: [C('C1')] }, { review: firstRound([F('CLAIM-1')]) })
   const p = prompt(calls, 'finding-run:R1-1')
-  assert.ok(p.includes('docs/sdd/f/spec.md') && p.includes('docs/sdd/f/plan.md'))
+  assert.ok(p.includes('docs/sdd/spec/') && p.includes('docs/sdd/changes/f/plan.md'))
   assert.match(p, /Interface:/)
   assert.match(p, /invented/)
 })
@@ -1397,7 +1422,529 @@ test('survivors on a block other than kill exhaustion say why they are open', as
   assert.match(classify.result.sabotage[0].reason, /^not attempted/)
 })
 
-test('the header lists suite among the agents that commit on the feature branch', async () => {
+test('the header lists suite among the agents that commit on the change branch', async () => {
   const source = await readFile(BUILD, 'utf8')
   assert.ok(source.includes('(plan, merge, suite, replan, close, rewind)'))
+})
+
+// ---------------------------------------------------------------------------
+// The change's contract (2.0, Task 7)
+// ---------------------------------------------------------------------------
+
+test('the planner, implementer and test writer are given the contract', async () => {
+  const { calls } = await build({ chunks: null })
+  for (const label of ['plan', 'impl:C1', 'tests:C1']) {
+    const p = prompt(calls, label)
+    assert.ok(p.includes('AC-f-1') && p.includes('ADDED-TEXT'), `${label} has the added criterion`)
+  }
+  const t = prompt(calls, 'tests:C1')
+  assert.ok(t.includes('AC-f-2') && t.includes('BEFORE-TEXT') && t.includes('AFTER-TEXT'), 'the modified criterion, before and after')
+  assert.ok(t.includes('AC-f-3'), 'the removed criterion')
+  assert.match(t, /change or delete the existing tests that name a modified or removed criterion/i)
+  // The planner writes the contract hash, not 1.x's spec hash.
+  const plan = prompt(calls, 'plan')
+  assert.ok(plan.includes('contract_sha256: <the output of: python3 "/plugin/tools/sddcheck.py" contract-hash f>'))
+  assert.ok(plan.includes('change: f') && !plan.includes('spec_sha256') && !plan.includes('feature:'))
+  for (const c of calls) assert.ok(!c.prompt.includes('spec.md'), `${c.label} names no spec.md`)
+})
+
+test('every prompt that judges against the specification is given the contract', async () => {
+  const { calls } = await build(
+    { chunks: [C('C1')] },
+    { 'merge:C1': (n) => (n === 1 ? FAIL : PASS), sabotage: SAB(E('B1', false)), classify: { rulings: [] } },
+  )
+  for (const label of ['arbiter:C1', 'classify:C1', 'review:1']) {
+    const p = prompt(calls, label)
+    assert.ok(p.includes('ADDED-TEXT') && p.includes('AFTER-TEXT') && p.includes('DEFECT-DETAIL'), label)
+    assert.ok(p.includes('docs/sdd/spec/'), `${label} names the specification`)
+  }
+})
+
+test('the change name, not a feature, names subjects, branches and paths', async () => {
+  const { calls } = await build({ change: 'price-cut', chunks: null, contract: { ...NONE, added: [{ id: 'AC-pricing-1', text: 'T' }] } })
+  assert.ok(prompt(calls, 'plan').includes('chore(price-cut): plan'))
+  assert.ok(prompt(calls, 'plan').includes('docs/sdd/changes/price-cut/plan.md'))
+  assert.ok(prompt(calls, 'impl:C1').includes('`feat(price-cut):`'))
+  assert.ok(prompt(calls, 'impl:C1').includes('git branch -f sdd/price-cut/C1/impl HEAD'))
+  assert.ok(prompt(calls, 'tests:C1').includes('`test(price-cut):`'))
+  assert.ok(prompt(calls, 'merge:C1').includes('chore(price-cut): merge C1 tests'))
+  assert.ok(prompt(calls, 'close:C1').includes('docs/sdd/changes/price-cut/sabotage.json'))
+  assert.ok(prompt(calls, 'impl:C1').includes('docs/sdd/changes/price-cut/change.md'))
+})
+
+test('a defect is given to both sides as a failing test to write and a fix to make', async () => {
+  const { calls } = await build({ chunks: [C('C1', { acs: ['AC-f-4'] })], contract: { ...NONE, defects: [{ id: 'AC-f-4', detail: 'DEFECT-DETAIL' }] } })
+  const t = prompt(calls, 'tests:C1')
+  assert.ok(t.includes('AC-f-4') && t.includes('DEFECT-DETAIL'))
+  assert.match(t, /write a test that reproduces it[^\n]*fails on the code as it stands/i)
+  const i = prompt(calls, 'impl:C1')
+  assert.ok(i.includes('AC-f-4') && i.includes('DEFECT-DETAIL'))
+  assert.match(i, /fix the code so the criterion holds for the defect's input/i)
+  // A contract with only a defect lists no criterion to add.
+  assert.ok(!/Added criteria/.test(t))
+})
+
+test('the classifier may answer unspecified, which is recorded and does not block', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1')] },
+    {
+      sabotage: SAB(E('B1', false), E('B2', false)),
+      classify: { rulings: [{ id: 'C1-1', ruling: 'unspecified', reason: 'R', question: 'Q' }, { id: 'C1-2', ruling: 'test', reason: '', question: '' }] },
+    },
+  )
+  assert.equal(result.status, 'built')
+  assert.deepEqual(result.sabotage[0], { id: 'C1-1', chunk: 'C1', behaviour: 'B1', outcome: 'unspecified', reason: 'R', question: 'Q' })
+  assert.equal(result.sabotage[1].outcome, 'test-added')
+  assert.ok(!labels(calls).includes('kill-test:C1:C1-1'), 'no kill test for an unspecified edit')
+  assert.ok(labels(calls).includes('kill-test:C1:C1-2'), 'a test ruling still gets one')
+  assert.deepEqual(result.survivors, [], 'unspecified is not a survivor')
+  // It reaches sabotage.json through the close commit, with its question.
+  const close = prompt(calls, 'close:C1')
+  assert.ok(close.includes('"unspecified"') && close.includes('"question": "Q"'))
+  // The classifier is told what each of the three rulings means.
+  const p = prompt(calls, 'classify:C1')
+  for (const word of ['`equivalent`', '`unspecified`', '`test`']) assert.ok(p.includes(word), word)
+  assert.match(p, /neither requires nor releases/)
+})
+
+test('an unspecified ruling without a question is still unspecified, with a question built from its behaviour', async () => {
+  // The classifier has said the specification does not decide the behaviour: a
+  // kill test would invent a requirement, whatever the question field holds.
+  const { result, calls } = await build(
+    { chunks: [C('C1')] },
+    { sabotage: SAB(E('B1', false)), classify: { rulings: [{ id: 'C1-1', ruling: 'unspecified', reason: '', question: ' ' }] } },
+  )
+  assert.ok(!labels(calls).some((l) => l.startsWith('kill-test:')))
+  assert.equal(result.sabotage[0].outcome, 'unspecified')
+  assert.ok(result.sabotage[0].question.includes('B1'), result.sabotage[0].question)
+  assert.match(result.sabotage[0].question, /specification/)
+})
+
+test('the classifier and the saboteur are told not to quote a criterion', async () => {
+  const { calls } = await build({ chunks: [C('C1')] }, { sabotage: SAB(E('B1', false)) })
+  for (const label of ['classify:C1', 'sabotage:C1']) {
+    assert.ok(prompt(calls, label).includes("Describe behaviour in your own words; do not quote a criterion's text"), label)
+  }
+})
+
+test('the reviewer is given this run\'s unspecified entries, as advisory only', async () => {
+  const { calls } = await build(
+    { chunks: [C('C1')] },
+    { sabotage: SAB(E('B-OPEN', false)), classify: { rulings: [{ id: 'C1-1', ruling: 'unspecified', reason: '', question: 'Q-OPEN' }] } },
+  )
+  const p = prompt(calls, 'review:1')
+  assert.ok(p.includes('C1-1') && p.includes('B-OPEN') && p.includes('Q-OPEN'))
+  assert.match(p, /does not decide[^\n]*advisory, never a behaviour finding/)
+  // With none, nothing about them is said.
+  const none = await build({ chunks: [C('C1')] })
+  assert.ok(!prompt(none.calls, 'review:1').includes('advisory, never a behaviour finding'))
+})
+
+test('the classifier is shown the left-open lines of the areas', async () => {
+  const { calls } = await build({ chunks: [C('C1')] }, { sabotage: SAB(E('B1', false)) })
+  const p = prompt(calls, 'classify:C1')
+  assert.ok(p.includes('Left open on purpose'))
+  assert.ok(p.includes('LEFT-OPEN-LINE'), 'and the lines this change adds')
+})
+
+test('a chunk with no source diff is sabotaged through its Paths', async () => {
+  const chunk = C('C1', { acs: ['AC-f-2'], paths: ['src/price.py', 'tests/test_price.py'] })
+  const { result, calls } = await build(
+    { chunks: [chunk] },
+    { merge: { ...PASS, sourceChanged: false }, sabotage: SAB(E('B1', false)) },
+  )
+  assert.equal(result.status, 'built')
+  const p = prompt(calls, 'sabotage:C1')
+  assert.ok(p.includes('src/price.py'), 'the Paths line is named')
+  assert.ok(p.includes('AC-f-2') && p.includes('AFTER-TEXT'), 'and the criteria the plants are restricted to')
+  assert.match(p, /changed no source file/)
+  assert.ok(!p.includes('git diff --name-only sha-head..'), 'the empty chunk diff is not the place to plant')
+  assert.ok(prompt(calls, 'verify-kill:C1:C1-1').includes('src/price.py'))
+  // Its ledger entries are recorded as usual.
+  assert.deepEqual(result.sabotage.map((e) => [e.id, e.outcome]), [['C1-1', 'test-added']])
+  assert.ok(prompt(calls, 'close:C1').includes('"C1-1"'))
+  // With a source diff the chunk diff is used, as in 1.x.
+  const normal = await build({ chunks: [chunk] })
+  assert.ok(prompt(normal.calls, 'sabotage:C1').includes('git diff --name-only sha-head..sha-merge:C1-1'))
+  assert.ok(!/changed no source file/.test(prompt(normal.calls, 'sabotage:C1')))
+})
+
+test('the planner names, for every chunk, the source files that carry its criteria', async () => {
+  const { calls } = await build({ chunks: null })
+  assert.match(prompt(calls, 'plan'), /every chunk's `Paths:` names the source files that carry its criteria's behaviour, whether or not the chunk edits them/i)
+})
+
+test('a tests-only chunk whose Paths name no source file blocks as a planning error', async () => {
+  const chunk = C('C1', { acs: ['AC-f-2'], paths: ['tests/test_price.py'] })
+  const { result, calls } = await build({ chunks: [chunk] }, { merge: { ...PASS, sourceChanged: false }, sabotage: SAB() })
+  assert.equal(result.status, 'blocked')
+  assert.equal(result.blocked.kind, 'plan')
+  assert.equal(result.blocked.where, 'sabotage:C1')
+  assert.match(result.blocked.detail, /the plan named no source file for C1/)
+  assert.ok(result.blocked.detail.includes('tests/test_price.py'), 'the Paths line it gave is quoted')
+  assert.ok(!labels(calls).includes('close:C1'))
+  // A chunk with a source diff whose saboteur planted nothing is still integrity.
+  const plain = await build({ chunks: [C('C1')] }, { sabotage: SAB() })
+  assert.equal(plain.result.blocked.kind, 'integrity')
+})
+
+test('the merge reports whether the chunk changed a source file', async () => {
+  const { calls } = await build({ chunks: [C('C1')] })
+  const p = prompt(calls, 'merge:C1')
+  assert.ok(p.includes('git diff --name-only sha-head..HEAD'))
+  assert.match(p, /`sourceChanged`/)
+})
+
+test('a contract with nothing in it is refused', async () => {
+  await assert.rejects(() => build({ chunks: [C('C1')], contract: NONE }), /contract/)
+  await assert.rejects(() => build({ chunks: [C('C1')], contract: undefined }), /args\.contract is required/)
+  // Any one kind on its own is enough.
+  for (const kind of ['added', 'modified', 'removed', 'defects']) {
+    const { result } = await build({ chunks: [C('C1')], contract: { ...NONE, [kind]: CONTRACT[kind] } })
+    assert.equal(result.status, 'built', kind)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Nothing to build: a contract of left-open lines only (design §7.6)
+// ---------------------------------------------------------------------------
+
+test('a left-open-only contract gets an empty plan and nothing else', async () => {
+  for (const kind of ['leftOpenAdded', 'leftOpenRemoved']) {
+    const contract = { ...NONE, [kind]: CONTRACT[kind] }
+    const { result, calls } = await build({ chunks: null, contract }, { plan: { chunks: [], head: 'sha-empty-plan' } })
+    assert.deepEqual(labels(calls), ['plan'], kind)
+    assert.equal(result.status, 'built')
+    assert.equal(result.blocked, null)
+    assert.equal(result.head, 'sha-empty-plan')
+    assert.deepEqual(result.chunks, [])
+    assert.deepEqual(result.sabotage, [])
+    assert.match(result.note, /nothing to build/)
+    const p = prompt(calls, 'plan')
+    assert.match(p, /no chunk lines/)
+    assert.ok(p.includes('contract_sha256:') && p.includes('chore(f): plan'))
+    assert.ok(p.includes(CONTRACT[kind][0].line), 'the planner sees the line')
+  }
+})
+
+test('a resumed left-open-only change runs nothing at all', async () => {
+  const { result, calls } = await build({ chunks: [], contract: { ...NONE, leftOpenAdded: CONTRACT.leftOpenAdded } })
+  assert.deepEqual(calls, [])
+  assert.equal(result.status, 'built')
+  assert.match(result.note, /nothing to build/)
+})
+
+test('a planner that gives chunks to a left-open-only contract blocks', async () => {
+  const { result } = await build({ chunks: null, contract: { ...NONE, leftOpenAdded: CONTRACT.leftOpenAdded } })
+  assert.equal(result.status, 'blocked')
+  assert.equal(result.blocked.kind, 'integrity')
+  assert.match(result.blocked.detail, /changes no criterion/)
+})
+
+test('a normal build carries an empty note, and removed left-open lines reach the prompts', async () => {
+  const { result, calls } = await build({ chunks: null }, { sabotage: SAB(E('B1', false)) })
+  assert.equal(result.note, '')
+  for (const label of ['plan', 'tests:C1', 'classify:C1']) {
+    assert.ok(prompt(calls, label).includes('CLOSED-LINE'), label)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Additive amendment and re-classification (design §7.6, Task 8)
+// ---------------------------------------------------------------------------
+
+/** A ledger entry recorded by an earlier run. */
+const L = (id, outcome, over = {}) => ({ id, chunk: id.split('-')[0], behaviour: `B-${id}`, outcome, reason: '', ...over })
+/** An open entry: `unspecified`, with the question an earlier run recorded. */
+const U = (id) => L(id, 'unspecified', { reason: 'R-OLD', question: `Q-OLD-${id}` })
+/** The contract after an amendment that added AC-f-5 to a change that added AC-f-1. */
+const AMENDED = { ...NONE, added: [{ id: 'AC-f-1', text: 'ADDED-TEXT' }, { id: 'AC-f-5', text: 'AMEND-TEXT' }] }
+/** `args.amend` adding AC-f-5. */
+const AMEND = (added = [{ id: 'AC-f-5', text: 'AMEND-TEXT' }]) => ({ added })
+/** A test ruling on `id`, restating the edit as `behaviour`. */
+const TEST = (id, behaviour = `B-RESTATED-${id}`) => ({ id, ruling: 'test', reason: `R-NEW-${id}`, question: '', behaviour })
+const RULE = (id, ruling, over = {}) => ({ id, ruling, reason: `R-NEW-${id}`, question: '', behaviour: '', ...over })
+/** A finished one-chunk change, amended to add AC-f-5, over `ledger`. */
+const amended = (ledger = [L('C1-1', 'caught')], over = {}, args = {}) =>
+  build({ chunks: [C('C1', { done: true })], contract: AMENDED, amend: AMEND(), ledger, ...args }, over)
+
+test('an amendment appends chunks and keeps finished ones', async () => {
+  const { result, calls } = await amended([L('C1-1', 'caught')], {
+    // A planner that returns its chunk as done still has it built.
+    'plan-amend': { chunks: [C('C2', { acs: ['AC-f-5'], done: true })], head: 'sha-amend' },
+  })
+  assert.equal(result.status, 'built')
+  assert.equal(labels(calls)[0], 'plan-amend')
+  const p = prompt(calls, 'plan-amend')
+  assert.ok(p.includes('AC-f-5') && p.includes('AMEND-TEXT'), 'the added criterion is named with its text')
+  assert.match(p, /append/i)
+  assert.ok(p.includes('**C2**'), 'numbered after the last chunk')
+  assert.ok(p.includes('names, by id, the added criteria it covers'), 'no criterion text in plan.md')
+  assert.ok(p.includes('contract_sha256') && p.includes('sddcheck.py" contract-hash f'), 'the new hash goes into plan.md')
+  assert.ok(p.includes('`chore(f): amend plan`'), 'the subject sddcheck recognises as a boundary')
+  assert.ok(!p.includes('sabotage.json'), 'the amend commit leaves the ledger alone')
+  assert.equal(calls.find((c) => c.label === 'plan-amend').opts.isolation, undefined, 'it commits on the change branch')
+  // The finished chunk is kept; the appended one is built from the amend commit.
+  assert.ok(!labels(calls).includes('impl:C1') && !labels(calls).includes('tests:C1'))
+  for (const label of ['impl:C2', 'tests:C2', 'merge:C2', 'sabotage:C2', 'close:C2', 'review:1']) assert.ok(labels(calls).includes(label), label)
+  assert.ok(prompt(calls, 'impl:C2').includes('git reset --hard sha-amend'))
+  assert.deepEqual(result.chunks, [{ id: 'C2', attempts: 0 }])
+  // The ledger is kept, and the appended chunk's entries follow it.
+  assert.deepEqual(result.sabotage.map((e) => [e.id, e.outcome]), [['C1-1', 'caught'], ['C2-1', 'caught']])
+  // Nothing was open, so nothing is re-classified or recorded.
+  assert.ok(!labels(calls).some((l) => l.startsWith('reclassify:') || l === 'record-ledger'))
+})
+
+test('an amendment numbers appended chunks after the highest, and on from C1 when there were none', async () => {
+  const gap = await build({ chunks: [C('C1', { done: true }), C('C3', { done: true })], contract: AMENDED, amend: AMEND() }, { 'plan-amend': { chunks: [C('C4')], head: 'h' } })
+  assert.ok(prompt(gap.calls, 'plan-amend').includes('**C4**'))
+  // A change that built nothing (left-open lines only), now given a criterion.
+  const none = await build({ chunks: [], contract: AMENDED, amend: AMEND() }, { 'plan-amend': { chunks: [C('C1')], head: 'h' } })
+  assert.ok(prompt(none.calls, 'plan-amend').includes('**C1**'))
+  assert.ok(labels(none.calls).includes('close:C1'))
+})
+
+test('a planner that appends no chunk for an added criterion blocks as a planning error', async () => {
+  const ledger = [U('C1-1')]
+  const { result, calls } = await amended(ledger, { 'plan-amend': { chunks: [], head: 'h' } })
+  assert.equal(result.status, 'blocked')
+  assert.equal(result.blocked.kind, 'plan')
+  assert.equal(result.blocked.where, 'plan-amend')
+  assert.ok(!labels(calls).includes('review:1') && !labels(calls).includes('reclassify:C1'))
+  // The amend commit already holds the new hash, so a re-run would plan nothing
+  // for the criterion: the block takes the commit back off.
+  assert.equal(result.blocked.rewound, true)
+  assert.ok(prompt(calls, 'rewind:amend').includes('git reset --hard sha-head'))
+  assert.deepEqual(result.sabotage, ledger, 'the ledger is reported as it stands')
+  // Reusing an existing chunk's id is the same planning error.
+  const clash = await amended(ledger, { 'plan-amend': { chunks: [C('C1')], head: 'h' } })
+  assert.equal(clash.result.blocked.kind, 'plan')
+  assert.match(clash.result.blocked.detail, /reused the ids of existing chunks: C1/)
+})
+
+test('a criterion requiring the edited behaviour: the appended chunk builds it, then the entry is killed on the new code', async () => {
+  // The reviewer's case: the operator answers the entry's question with the result
+  // the edit produced. C2 builds it; only then is C1-1 re-classified, and the kill
+  // test pins the restated departure, so no repair touches the finished chunk.
+  const { result, calls } = await amended([U('C1-1'), L('C1-2', 'caught')], {
+    'plan-amend': { chunks: [C('C2', { acs: ['AC-f-5'] })], head: 'sha-amend' },
+    reclassify: { rulings: [TEST('C1-1')] },
+  })
+  assert.equal(result.status, 'built')
+  const order = ['plan-amend', 'impl:C2', 'close:C2', 'reclassify:C1', 'branches:C1', 'kill-test:C1:C1-1', 'merge:C1', 'verify-kill:C1:C1-1', 'record-ledger', 'refs', 'review:1']
+  assert.deepEqual(labels(calls).filter((l) => order.includes(l)), order)
+  assert.ok(!labels(calls).some((l) => l.startsWith('fix-code:') || l.startsWith('arbiter:')))
+  // The restated behaviour replaces the old one for the kill test and its check.
+  for (const label of ['kill-test:C1:C1-1', 'verify-kill:C1:C1-1']) {
+    assert.ok(prompt(calls, label).includes('B-RESTATED-C1-1') && !prompt(calls, label).includes('B-C1-1'), label)
+  }
+  const p = prompt(calls, 'reclassify:C1')
+  assert.ok(p.includes('C1-1: B-C1-1') && !p.includes('C1-2'), 'only the open entry is put to it')
+  assert.ok(p.includes('AMEND-TEXT'))
+  assert.match(p, /earlier run[^\n]*`unspecified`/)
+  assert.match(p, /code as it now stands/)
+  assert.match(p, /`behaviour`/)
+  const entry = result.sabotage.find((e) => e.id === 'C1-1')
+  assert.deepEqual(entry, { id: 'C1-1', chunk: 'C1', behaviour: 'B-RESTATED-C1-1', outcome: 'test-added', reason: 'R-NEW-C1-1' })
+  // The finished chunk's shas come from its branches; the kill test starts from its
+  // tests branch, and the merge checks the implementation branch from itself.
+  assert.ok(prompt(calls, 'kill-test:C1:C1-1').includes('git reset --hard sha-branches:C1-tests'))
+  assert.ok(prompt(calls, 'merge:C1').includes('--role implementer --start sha-branches:C1-impl --head sdd/f/C1/impl'))
+  assert.ok(prompt(calls, 'merge:C1').includes('--role test-writer --start sha-branches:C1-tests --head sdd/f/C1/tests'))
+  assert.match(prompt(calls, 'verify-kill:C1:C1-1'), /finished by an earlier run/)
+  // The record commit carries the changed entry only, in sabotage.json alone.
+  const rec = prompt(calls, 'record-ledger')
+  assert.ok(rec.includes('"id": "C1-1"') && !rec.includes('"id": "C1-2"'))
+  assert.ok(rec.includes('`chore(f): reclassify sabotage entries`'))
+  assert.match(rec, /do not touch[^\n]*plan\.md/i)
+  assert.equal(result.head, 'sha-record-ledger')
+  assert.deepEqual(result.chunks.map((c) => c.id), ['C2', 'C1'])
+})
+
+test('re-classification rulings: equivalent, unspecified, none, an unusable test or equivalent', async () => {
+  const ledger = [U('C1-1'), U('C1-2'), U('C1-3'), U('C1-4'), U('C1-5')]
+  const { result, calls } = await amended(ledger, {
+    reclassify: {
+      rulings: [
+        RULE('C1-1', 'equivalent', { reason: 'released by LEFT-OPEN-LINE' }),
+        RULE('C1-2', 'unspecified', { question: 'Q-NEW' }),
+        // C1-3 gets no ruling and C1-5 an equivalent with no reason: both stay
+        // exactly as they were. C1-4 is a test with no restated behaviour: it stays
+        // open, and its reason says so, for the operator.
+        TEST('C1-4', ' '),
+        RULE('C1-5', 'equivalent', { reason: ' ' }),
+      ],
+    },
+  })
+  assert.equal(result.status, 'built')
+  const byId = Object.fromEntries(result.sabotage.map((e) => [e.id, e]))
+  // Leaving `unspecified` drops the question; the reason is the new ruling's.
+  assert.deepEqual(byId['C1-1'], { id: 'C1-1', chunk: 'C1', behaviour: 'B-C1-1', outcome: 'equivalent', reason: 'released by LEFT-OPEN-LINE' })
+  assert.deepEqual(byId['C1-2'], { ...U('C1-2'), reason: 'R-NEW-C1-2', question: 'Q-NEW' })
+  for (const id of ['C1-3', 'C1-5']) assert.deepEqual(byId[id], U(id), id)
+  const { reason, ...rest } = byId['C1-4']
+  assert.deepEqual(rest, (({ reason: _, ...u }) => u)(U('C1-4')))
+  assert.match(reason, /ruled a test was needed and gave no behaviour to plant/)
+  assert.ok(!labels(calls).some((l) => l.startsWith('kill-test:')))
+  const rec = prompt(calls, 'record-ledger')
+  for (const id of ['C1-1', 'C1-2', 'C1-4']) assert.ok(rec.includes(`"id": "${id}"`), id)
+  for (const id of ['C1-3', 'C1-5']) assert.ok(!rec.includes(`"id": "${id}"`), id)
+  // The reviewer still hears of what stays open.
+  assert.ok(prompt(calls, 'review:1').includes('Q-NEW'))
+})
+
+test('a re-classified entry no kill round catches stays survived', async () => {
+  const { result } = await amended([U('C1-1')], {
+    reclassify: { rulings: [TEST('C1-1')] },
+    'verify-kill': { baselinePassed: true, caught: false },
+  })
+  assert.equal(result.status, 'built')
+  const e = result.sabotage.find((x) => x.id === 'C1-1')
+  assert.equal(e.outcome, 'survived')
+  assert.equal(e.question, undefined)
+  assert.match(e.reason, /no test caught it in 3 kill rounds/)
+  assert.deepEqual(result.survivors.map((x) => x.id), ['C1-1'])
+})
+
+test('a resumed run with a current hash still re-classifies the ledger\'s open entries', async () => {
+  // A run that died after the appended chunks closed but before the entries were
+  // recorded: the next run sees nothing added, and re-classifies all the same.
+  const { result, calls } = await build(
+    { chunks: [C('C1', { done: true }), C('C2', { done: true })], contract: AMENDED, ledger: [U('C1-1'), L('C2-1', 'caught')] },
+    { reclassify: { rulings: [RULE('C1-1', 'equivalent', { reason: 'R' })] } },
+  )
+  assert.deepEqual(labels(calls), ['reclassify:C1', 'record-ledger', 'refs', 'review:1'])
+  assert.deepEqual(result.sabotage.map((e) => [e.id, e.outcome]), [['C1-1', 'equivalent'], ['C2-1', 'caught']])
+  // With the contract unchanged it stays open, and nothing is recorded.
+  const same = await build({ chunks: [C('C1', { done: true })], ledger: [U('C1-1')] }, { reclassify: { rulings: [RULE('C1-1', 'unspecified', { question: 'Q-OLD-C1-1', reason: 'R-OLD' })] } })
+  assert.deepEqual(labels(same.calls), ['reclassify:C1', 'refs', 'review:1'])
+  assert.deepEqual(same.result.sabotage, [U('C1-1')])
+})
+
+test('a first run that records unspecified entries does not re-classify its own', async () => {
+  const { calls } = await build(
+    { chunks: [C('C1')] },
+    { sabotage: SAB(E('B1', false)), classify: { rulings: [{ id: 'C1-1', ruling: 'unspecified', reason: '', question: 'Q' }] } },
+  )
+  assert.ok(!labels(calls).some((l) => l.startsWith('reclassify:') || l === 'record-ledger'))
+})
+
+test('a finished chunk whose branch is gone blocks for a full re-plan', async () => {
+  for (const [branches, missing] of [[{ tests: '', impl: 'i' }, 'sdd/f/C1/tests'], [{ tests: 't', impl: '' }, 'sdd/f/C1/impl']]) {
+    const { result, calls } = await amended([U('C1-1')], { reclassify: { rulings: [TEST('C1-1')] }, branches })
+    assert.equal(result.status, 'blocked')
+    assert.equal(result.blocked.kind, 'plan')
+    assert.equal(result.blocked.where, 'branches:C1')
+    assert.ok(result.blocked.detail.includes(missing), missing)
+    assert.match(result.blocked.detail, /full re-plan/)
+    assert.ok(!labels(calls).some((l) => l.startsWith('kill-test:')))
+    // Nothing was merged yet, so nothing is rewound.
+    assert.equal(result.blocked.rewound, false)
+    assert.ok(!labels(calls).some((l) => l.startsWith('rewind:')))
+  }
+})
+
+test('a block during re-classification rewinds its kill merges and reports the ledger as it was', async () => {
+  const ledger = [U('C1-1')]
+  const { result, calls } = await amended(ledger, {
+    reclassify: { rulings: [TEST('C1-1')] },
+    'verify-kill': { baselinePassed: false, caught: false },
+  })
+  assert.equal(result.status, 'blocked')
+  assert.equal(result.blocked.kind, 'integrity')
+  assert.equal(result.blocked.rewound, true)
+  assert.ok(prompt(calls, 'rewind:reclassify').includes('git reset --hard sha-close:C2-1'), 'back to before the first kill merge')
+  assert.ok(!labels(calls).includes('record-ledger'))
+  assert.deepEqual(result.sabotage.filter((e) => e.chunk === 'C1'), ledger, 'nothing was recorded')
+})
+
+test('a plan ruling on a finished chunk blocks instead of redoing it', async () => {
+  const { result, calls } = await amended([U('C1-1')], {
+    reclassify: { rulings: [TEST('C1-1')] },
+    'merge:C1': FAIL,
+    arbiter: ruling('plan'),
+  })
+  assert.equal(result.status, 'blocked')
+  assert.equal(result.blocked.kind, 'plan')
+  assert.ok(!labels(calls).some((l) => l.startsWith('replan:')))
+  assert.ok(labels(calls).includes('rewind:reclassify'))
+})
+
+test('an amendment that adds only left-open lines plans nothing', async () => {
+  const contract = { ...NONE, added: [{ id: 'AC-f-1', text: 'ADDED-TEXT' }], leftOpenAdded: CONTRACT.leftOpenAdded }
+  const { result, calls } = await build(
+    { chunks: [C('C1', { done: true })], contract, amend: AMEND([]), ledger: [U('C1-1')] },
+    { reclassify: { rulings: [RULE('C1-1', 'equivalent', { reason: 'LEFT-OPEN-LINE' })] } },
+  )
+  assert.equal(result.status, 'built')
+  // No planner: the plan only takes the new hash; then the entry is re-classified.
+  assert.deepEqual(labels(calls), ['record-amend', 'reclassify:C1', 'record-ledger', 'refs', 'review:1'])
+  const p = prompt(calls, 'record-amend')
+  assert.ok(p.includes('sddcheck.py" contract-hash f') && p.includes('`chore(f): amend plan`'))
+  assert.match(p, /append no chunk/i)
+  // True also for an amendment that only edited the note's prose (amend.added empty).
+  assert.match(p, /changed without adding a criterion/)
+  assert.ok(!/only adds lines under/.test(p), 'it does not claim only left-open lines were added')
+  assert.ok(!p.includes('sabotage.json'))
+  assert.equal(result.head, 'sha-record-ledger')
+  assert.deepEqual(result.sabotage, [{ id: 'C1-1', chunk: 'C1', behaviour: 'B-C1-1', outcome: 'equivalent', reason: 'LEFT-OPEN-LINE' }])
+  assert.deepEqual(result.chunks, [])
+})
+
+test('a nothing-to-build change amended with another left-open line only takes the new hash', async () => {
+  const contract = { ...NONE, leftOpenAdded: CONTRACT.leftOpenAdded }
+  const { result, calls } = await build({ chunks: [], contract, amend: AMEND([]) })
+  assert.deepEqual(labels(calls), ['record-amend'])
+  assert.equal(result.status, 'built')
+  assert.match(result.note, /nothing to build/)
+})
+
+test('an amendment needs the existing plan, and well-formed amend and ledger', async () => {
+  await assert.rejects(() => build({ chunks: null, amend: AMEND() }), /args\.chunks/)
+  await assert.rejects(() => build({ chunks: [], amend: { added: 'x' } }), /args\.amend/)
+  await assert.rejects(() => build({ chunks: [], amend: { added: [{ id: 'AC-f-5' }] } }), /args\.amend/)
+  await assert.rejects(() => build({ chunks: [], ledger: 'x' }), /args\.ledger/)
+  // Required on every run: a first run passes [], so an omitted one is a bug that
+  // would silently skip re-classification.
+  await assert.rejects(() => build({ chunks: [], ledger: undefined }), /args\.ledger/)
+  await assert.rejects(() => build({ chunks: [], ledger: null }), /args\.ledger/)
+  // An open entry for a chunk the plan lacks (or has not finished) blocks before
+  // anything is dispatched.
+  for (const chunks of [[C('C1', { done: true })], [C('C9')], null]) {
+    const { result, calls } = await build({ chunks, ledger: [U('C9-1')] })
+    assert.equal(result.blocked.kind, 'integrity')
+    assert.match(result.blocked.detail, /C9/)
+    assert.deepEqual(calls, [])
+  }
+})
+
+test('each landed review finding ends on a boundary commit', async () => {
+  const { result, calls } = await build({ chunks: [C('C1')] }, { review: firstRound([F('CLAIM-1')]) })
+  assert.equal(result.status, 'built')
+  const order = ['suite:1:R1-1', 'land:R1-1', 'review:2']
+  assert.deepEqual(labels(calls).filter((l) => order.includes(l)), order)
+  const p = prompt(calls, 'land:R1-1')
+  assert.ok(p.includes('git commit --allow-empty -m "chore(f): land review finding R1-1"'))
+  assert.equal(calls.find((c) => c.label === 'land:R1-1').opts.isolation, undefined)
+  assert.equal(result.head, 'sha-land:R1-1-1')
+  // A land that dies leaves the finding's merges unfinished: the run rewinds them.
+  const dead = await build({ chunks: [C('C1')] }, { review: firstRound([F('CLAIM-1')]), land: null })
+  assert.equal(dead.result.blocked.kind, 'agent-died')
+  assert.equal(dead.result.blocked.where, 'land:R1-1')
+  assert.equal(dead.result.blocked.rewound, true)
+})
+
+test('a land that reports the head it was given made no boundary commit: a block', async () => {
+  // The suite merge left the tip at sha-suite:1:R1-1-1; a land answering that same
+  // sha committed nothing, so `unfinished` could not tell the landing ended.
+  const { result } = await build(
+    { chunks: [C('C1')] },
+    { review: firstRound([F('CLAIM-1')]), land: () => ({ head: 'sha-suite:1:R1-1-1' }) },
+  )
+  assert.equal(result.status, 'blocked')
+  assert.equal(result.blocked.kind, 'agent-died')
+  assert.equal(result.blocked.where, 'land:R1-1')
+  assert.match(result.blocked.detail, /no boundary commit/)
+  // Like a dead land, the finding's unfinished merges are rewound.
+  assert.equal(result.blocked.rewound, true)
 })

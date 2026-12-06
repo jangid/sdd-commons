@@ -1,4 +1,4 @@
-"""Pricing helpers. All amounts are integers in pence, so no rounding questions arise."""
+"""Pricing helpers. All amounts are integers in pence."""
 
 
 def subtotal(prices):

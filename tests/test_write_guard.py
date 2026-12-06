@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.helpers import commit, git, make_repo
+from tests.helpers import DEFAULT_CONFIG, commit, git, make_repo
 
 HOOKS_DIR = Path(__file__).resolve().parent.parent / "plugins" / "sdd" / "hooks"
 if str(HOOKS_DIR) not in sys.path:
@@ -163,6 +163,48 @@ class WriteGuardTest(unittest.TestCase):
             verdict, reason = decide(payload(repo, "sdd:implementer", rel))
             self.assertEqual(verdict, "deny", rel)
             self.assertEqual(reason, f"implementer may not change SDD state: {rel}")
+
+    def test_both_roles_denied_the_specification_and_change_note(self):
+        repo = make_repo(self.tmp)
+        for role in ("sdd:implementer", "sdd:test-writer"):
+            for rel in ("docs/sdd/spec/pricing.md", "docs/sdd/changes/c/change.md"):
+                verdict, reason = decide(payload(repo, role, rel))
+                self.assertEqual(verdict, "deny", (role, rel))
+                self.assertIn("sdd:spec", reason)
+                self.assertIn(rel, reason)
+
+    def test_specification_rule_precedes_a_test_glob_covering_docs(self):
+        """A test glob over docs/ must not let the test writer edit the specification."""
+        repo = make_repo(
+            self.tmp,
+            config={**DEFAULT_CONFIG, "test_globs": ["tests/**", "docs/**"]},
+        )
+        for rel in ("docs/sdd/spec/pricing.md", "docs/sdd/changes/c/change.md"):
+            self.assertEqual(decide(payload(repo, "sdd:test-writer", rel))[0], "deny", rel)
+        # Unlisted docs still follow the test globs: the new rule is narrow.
+        self.assertEqual(decide(payload(repo, "sdd:test-writer", "docs/notes.md"))[0], "allow")
+
+    def test_other_change_files_keep_their_1x_verdicts(self):
+        repo = make_repo(self.tmp)
+        rel = "docs/sdd/changes/c/plan.md"
+        self.assertEqual(
+            decide(payload(repo, "sdd:implementer", rel)),
+            ("deny", f"implementer may not change SDD state: {rel}"),
+        )
+        self.assertEqual(
+            decide(payload(repo, "sdd:test-writer", rel)),
+            ("deny", "test-writer may write only under: tests/**"),
+        )
+        # A deeper file named change.md is not a change note.
+        deep = "docs/sdd/changes/c/sub/change.md"
+        self.assertNotIn("sdd:spec", decide(payload(repo, "sdd:test-writer", deep))[1])
+
+    def test_specification_paths_allowed_without_a_role_or_config(self):
+        repo = make_repo(self.tmp)
+        self.assertEqual(decide(payload(repo, None, "docs/sdd/spec/pricing.md"))[0], "allow")
+        self.assertEqual(decide(payload(repo, "sdd:reviewer", "docs/sdd/changes/c/change.md"))[0], "allow")
+        bare = make_repo(self.tmp2, config=None)
+        self.assertEqual(decide(payload(bare, "sdd:implementer", "docs/sdd/spec/p.md"))[0], "allow")
 
     def test_symlinked_cwd_prefix_mismatch(self):
         """cwd reached through a symlink while file_path is the real path (macOS /private)."""

@@ -1,7 +1,6 @@
 """Shared test helpers: build throwaway repositories in the on-disk formats."""
 from __future__ import annotations
 
-import hashlib
 import json
 import subprocess
 import sys
@@ -69,7 +68,8 @@ def _write(repo: Path, rel: str, text: str) -> Path:
 
 
 def make_repo(tmp: Path, config: dict | None = DEFAULT_CONFIG) -> Path:
-    """Create a git repo in `tmp` with one commit: src/app.py, tests/test_app.py, config."""
+    """Create a git repo in `tmp` with one commit: src/app.py, tests/test_app.py, config
+    and the layout marker `docs/.sdd-version` (6)."""
     tmp.mkdir(parents=True, exist_ok=True)
     git(tmp, "init", "-q", "-b", "main")
     # Local identity, no signing, no hooks: the developer's global git config is irrelevant.
@@ -80,6 +80,7 @@ def make_repo(tmp: Path, config: dict | None = DEFAULT_CONFIG) -> Path:
     git(tmp, "config", "core.hooksPath", "/dev/null")
     _write(tmp, "src/app.py", "def app():\n    return 1\n")
     _write(tmp, "tests/test_app.py", "def test_app():\n    assert True\n")
+    _write(tmp, "docs/.sdd-version", "6\n")
     if config is not None:
         _write(tmp, ".sdd/config.toml", _toml(config))
     git(tmp, "add", "-A")
@@ -87,31 +88,136 @@ def make_repo(tmp: Path, config: dict | None = DEFAULT_CONFIG) -> Path:
     return tmp
 
 
-def write_spec(
-    repo: Path, feature: str, acs: int = 2, status: str = "approved", changes: str = "None."
+def write_area(
+    repo: Path,
+    name: str,
+    criteria: dict[int, str],
+    next: int | None = None,  # the frontmatter key's own name, shadowing the builtin here
+    left_open: tuple[str, ...] | list[str] = (),
+    purpose: str = "What this area is for.",
 ) -> Path:
-    """Write docs/sdd/<feature>/spec.md with `acs` criteria and a changes section."""
-    items = "\n".join(
-        f"- **AC-{feature}-{n}** Behaviour {n} holds." for n in range(1, acs + 1)
+    """Write docs/sdd/spec/<name>.md: criteria `{n: text}`, `next` and left-open lines.
+
+    `next=None` writes one more than the highest criterion number (1 when there are
+    none). A text holding newlines is written as continuation lines indented two
+    spaces, which is how a long criterion wraps. Nothing is committed.
+    """
+    if next is None:
+        next = max(criteria, default=0) + 1
+    items = []
+    for n, text in criteria.items():
+        first, *rest = text.split("\n")
+        items.append("\n".join([f"- **AC-{name}-{n}** {first}", *(f"  {r}" for r in rest)]))
+    body = (
+        f"---\narea: {name}\nnext: {next}\n---\n\n# {name}\n\n"
+        f"## Purpose\n\n{purpose}\n\n## Criteria\n\n" + "\n".join(items) + "\n"
+    )
+    if left_open:
+        body += "\n## Left open on purpose\n\n" + "".join(f"- {ln}\n" for ln in left_open)
+    return _write(repo, f"docs/sdd/spec/{name}.md", body)
+
+
+# write_change's section keywords -> the headings of change.md, in the order written.
+CHANGE_SECTIONS = {
+    "intent": "Intent",
+    "non_goals": "Non-goals",
+    "assumptions": "Assumptions",
+    "defects": "Defects",
+    "other_tests": "Other tests that change",
+}
+
+
+def write_change(repo: Path, name: str, **fields) -> Path:
+    """Write docs/sdd/changes/<name>/change.md; nothing is committed.
+
+    Frontmatter keywords: `status` (default `draft`), `base` (default HEAD),
+    `contract_sha256` and `approved_by` (default empty). Section keywords are the keys
+    of `CHANGE_SECTIONS`: a list becomes list items (an empty one `None.`), a string is
+    written as given, and an omitted section reads `None.` (`intent` defaults to one
+    line of prose). `notes` (a string) is appended as a `## Notes` section.
+    """
+    meta = {
+        "change": name,
+        "status": fields.pop("status", "draft"),
+        "base": fields.pop("base", None) or git(repo, "rev-parse", "HEAD"),
+        "contract_sha256": fields.pop("contract_sha256", ""),
+        "approved_by": fields.pop("approved_by", ""),
+    }
+    notes = fields.pop("notes", None)
+    sections = {"intent": f"Make {name} happen.", **fields}
+    unknown = set(sections) - set(CHANGE_SECTIONS)
+    if unknown:
+        raise TypeError(f"write_change: unknown keywords {sorted(unknown)}")
+    text = "---\n" + "".join(f"{k}: {v}\n" for k, v in meta.items()) + "---\n\n"
+    text += f"# {name}\n"
+    for key, heading in CHANGE_SECTIONS.items():
+        value = sections.get(key, "None.")
+        if isinstance(value, (list, tuple)):
+            value = "\n".join(f"- {item}" for item in value) if value else "None."
+        text += f"\n## {heading}\n\n{value}\n"
+    if notes is not None:
+        text += f"\n## Notes\n\n{notes}\n"
+    return _write(repo, f"docs/sdd/changes/{name}/change.md", text)
+
+
+def _set_frontmatter(path: Path, updates: dict[str, str]) -> None:
+    """Rewrite existing `key: value` lines of `path`'s frontmatter."""
+    lines = path.read_text().split("\n")
+    end = lines.index("---", 1)
+    for i in range(1, end):
+        key = lines[i].partition(":")[0].strip()
+        if key in updates:
+            lines[i] = f"{key}: {updates[key]}"
+    path.write_text("\n".join(lines))
+
+
+def approve(repo: Path, name: str, by: str = "operator") -> str:
+    """Approve change `name` as sdd:spec does: status, approver, hash; commit; return the sha.
+
+    The label is written first because the hash covers it (and refuses a note
+    without one); the rest of the frontmatter is outside the hash, so writing the
+    hash into the note does not change it.
+    Everything uncommitted in the repository is committed with it.
+    """
+    from sddcheck import contract_hash  # importable: this module has set sys.path
+
+    path = repo / f"docs/sdd/changes/{name}/change.md"
+    _set_frontmatter(path, {"status": "approved", "approved_by": by})
+    _set_frontmatter(path, {"contract_sha256": contract_hash(repo, name)})
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", f"docs({name}): approve the change")
+    return git(repo, "rev-parse", "HEAD")
+
+
+def write_run(repo: Path, name: str, changes: list[str], status: str = "approved") -> Path:
+    """Write docs/sdd/runs/<name>/plan.md listing `changes` in build order; base is HEAD."""
+    rows = "".join(
+        f"| {c} | scope of {c} | request.md | {changes[i - 1] if i else 'none'} |\n"
+        for i, c in enumerate(changes)
     )
     text = (
-        f"---\nfeature: {feature}\nstatus: {status}\n---\n\n"
-        f"# {feature}\n\n## Acceptance criteria\n\n{items}\n\n"
-        f"## Behaviour that changes\n\n{changes}\n"
+        f"---\nrun: {name}\nstatus: {status}\nbase: {git(repo, 'rev-parse', 'HEAD')}\n---\n\n"
+        f"# {name}\n\nSource: request.md\n\n"
+        "| Change | Scope | Source | Depends on |\n|---|---|---|---|\n" + rows
     )
-    return _write(repo, f"docs/sdd/{feature}/spec.md", text)
+    return _write(repo, f"docs/sdd/runs/{name}/plan.md", text)
 
 
 def write_plan(
-    repo: Path, feature: str, chunks: int = 2, ticked: int = 0, spec_sha: str | None = None
+    repo: Path, change: str, chunks: int = 2, ticked: int = 0, contract_sha: str | None = None
 ) -> Path:
-    """Write docs/sdd/<feature>/plan.md; the first `ticked` chunks are checked off.
+    """Write docs/sdd/changes/<change>/plan.md; the first `ticked` chunks are checked off.
 
-    `spec_sha=None` hashes the spec on disk (so the spec must exist); base is HEAD.
+    `contract_sha=None` copies the `contract_sha256:` recorded in the change's note (so
+    the note must exist); base is HEAD.
     """
-    if spec_sha is None:
-        spec = repo / f"docs/sdd/{feature}/spec.md"
-        spec_sha = hashlib.sha256(spec.read_bytes()).hexdigest()
+    if contract_sha is None:
+        note = (repo / f"docs/sdd/changes/{change}/change.md").read_text()
+        contract_sha = next(
+            ln.partition(":")[2].strip()
+            for ln in note.splitlines()
+            if ln.startswith("contract_sha256:")
+        )
     base = git(repo, "rev-parse", "HEAD")
     body = []
     for n in range(1, chunks + 1):
@@ -119,17 +225,17 @@ def write_plan(
         dep = "none" if n == 1 else f"C{n - 1}"
         body.append(
             f"- [{mark}] **C{n}** — Chunk {n}\n"
-            f"  AC: AC-{feature}-{n}\n"
+            f"  AC: AC-{change}-{n}\n"
             f"  Interface: none\n"
             f"  Paths: src/c{n}.py, tests/test_c{n}.py\n"
             f"  Depends on: {dep}"
         )
     text = (
-        f"---\nfeature: {feature}\nspec_sha256: {spec_sha}\nbase: {base}\n---\n\n"
+        f"---\nchange: {change}\ncontract_sha256: {contract_sha}\nbase: {base}\n---\n\n"
         + "\n".join(body)
         + "\n"
     )
-    return _write(repo, f"docs/sdd/{feature}/plan.md", text)
+    return _write(repo, f"docs/sdd/changes/{change}/plan.md", text)
 
 
 def commit(repo: Path, subject: str, files: dict[str, str | None]) -> str:
@@ -144,8 +250,8 @@ def commit(repo: Path, subject: str, files: dict[str, str | None]) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
-def write_ledger(repo: Path, feature: str, entries: list[tuple[str, str, str]]) -> Path:
-    """Write docs/sdd/<feature>/sabotage.json from `(id, outcome, reason)` triples."""
+def write_ledger(repo: Path, change: str, entries: list[tuple[str, str, str]]) -> Path:
+    """Write docs/sdd/changes/<change>/sabotage.json from `(id, outcome, reason)` triples."""
     ledger = {
         "entries": [
             {
@@ -158,7 +264,7 @@ def write_ledger(repo: Path, feature: str, entries: list[tuple[str, str, str]]) 
             for entry_id, outcome, reason in entries
         ]
     }
-    return _write(repo, f"docs/sdd/{feature}/sabotage.json", json.dumps(ledger, indent=2))
+    return _write(repo, f"docs/sdd/changes/{change}/sabotage.json", json.dumps(ledger, indent=2))
 
 
 def set_test_command(repo: Path, command: str) -> str:

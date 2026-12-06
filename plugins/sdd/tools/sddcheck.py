@@ -2,35 +2,94 @@
 """sddcheck: the SDD plugin's mechanical checker (standard library only, Python 3.11+).
 
 Usage:
-    sddcheck.py [--root DIR] status [FEATURE]   one `<feature>\\t<phase>` line per feature
-    sddcheck.py [--root DIR] spec-hash FEATURE  print the sha256 of the feature's spec.md
-    sddcheck.py [--root DIR] ac-coverage FEATURE  print each criterion id no test names (exit 1 if any)
-    sddcheck.py [--root DIR] test-integrity --role ROLE --start SHA --head REF
-                                              [--feature FEATURE] [--base SHA]
-                                              print each path ROLE may not change (exit 1 if any)
-    sddcheck.py [--root DIR] sabotage FEATURE   print each open sabotage-ledger id (exit 1 if any)
-    sddcheck.py [--root DIR] gate FEATURE --base SHA
-                                              run all four checks, write report.md, print a summary
-                                              (exit 0 only when every check passes)
-    sddcheck.py [--root DIR] unfinished FEATURE --base SHA
-                                              print chunk work a dead run left after the last
-                                              plan/close commit, and the reset (exit 1 if any)
+    sddcheck.py [--root DIR] status [CHANGE]
+        one `<change>\\t<phase>` line per change (`<change>\\terror: <message>` for one
+        that cannot be read), then one `run\\t<run>\\t<position or done>` line per run
+        (the first change of the run not yet at `pass`; `awaiting approval` while the
+        plan is not approved), then
+        `spec\\t<areas>\\t<criteria>`; with CHANGE, only that change's line
+    sddcheck.py [--root DIR] delta CHANGE
+        print the change's delta (its note's `base:` to the working tree) as JSON
+    sddcheck.py [--root DIR] contract-hash CHANGE
+        print the sha256 of the change's contract (the delta, the base's full sha, the
+        note's `approved_by` and its body); refused until `approved_by` is `operator`
+        or `run`
+    sddcheck.py [--root DIR] amendment CHANGE
+        print JSON {"additive", "added", "left_open_added"}: whether the contract at
+        HEAD grew only by added criteria or left-open lines since the commit that
+        wrote the plan's contract_sha256
+    sddcheck.py [--root DIR] coverage
+        print each criterion no test names and each test token the spec lacks
+        (exit 1 if any)
+    sddcheck.py [--root DIR] test-integrity --change CHANGE --role ROLE --start SHA --head REF
+        print each path ROLE (implementer | test-writer) changed on its branch that
+        it may not (exit 1 if any)
+    sddcheck.py [--root DIR] sabotage CHANGE
+        print each open sabotage-ledger entry (exit 1 if any)
+    sddcheck.py [--root DIR] gate CHANGE [--base SHA]
+        run all four checks, write report.md, print a summary (exit 0 only when the
+        report reads `pass`; any error marks an existing report `fail`). The base is
+        the note's `base:`; a `--base` must name that same commit (any other base
+        changes what the checks judge). Its collection probe overwrites the test
+        files naming a criterion the change touched one at a time, one run each; for
+        the change `backfill` (every test file naming a derived criterion: its
+        delta) it is batched, as in verify-all
+    sddcheck.py [--root DIR] unfinished CHANGE [--base SHA]
+        print chunk work a dead run left after the last boundary commit (plan, close,
+        amend plan, reclassify sabotage entries, land review finding, re-plan), also
+        on a fully ticked plan, and the reset (exit 1 if any). The base defaults to
+        the note's `base:`; a `--base` must be that commit or an ancestor of it (an
+        earlier one only searches further back)
+    sddcheck.py [--root DIR] verify-all
+        coverage plus the collection probe over every test file naming a criterion,
+        for a scheduled or CI run (exit 1 on any finding); the gate does not run it.
+        The probe is batched: every file is overwritten at once, each with a line
+        carrying a token of its own, and a failing run whose output holds a file's
+        token proves that file read; rounds repeat over the unproven files until one
+        proves none, and those left are then probed one at a time. How many runs
+        depends on the runner: one when it reports every unparseable file with its
+        offending line, one per file plus one when it reports none or stops at the
+        first; never more than that
     sddcheck.py --help
 
 `--root` is the repository root (default: the current directory). Every subcommand
-needs a valid `.sdd/config.toml` there.
+refuses a project that is not its repository's root, or whose `docs/.sdd-version`
+is not `6` (`marker <n>: run sdd:migrate`; with no marker, `run sdd:spec to set the
+project up`, or `run sdd:migrate` when `docs/sdd/` exists), and needs a valid
+`.sdd/config.toml`. One exception: a project part-way through the migration (an
+older marker or none, and a tracked backfill note `docs/sdd/changes/backfill/
+change.md`, specification index `docs/sdd/spec/README.md`, or area file under
+`docs/sdd/spec/` with `area:` frontmatter; a 1.x feature named `spec` is none of
+these) is read, since
+the migration writes marker 6 only after `gate backfill` passes; a subcommand naming
+a change may then name only `backfill`, and `status` first prints
+`migrating\\t<areas done>\\t<areas left>` (the backfill plan's ticked and unticked
+chunks; before the plan, every area the backfill's delta adds to is left; before
+the backfill note, 0 and 0). For the change `backfill` the gate also fails on every
+source path it changed: the backfill tests the code as it stands.
 
 Exit codes (the same for every subcommand in this file):
     0  clean
     1  findings (a check ran and reported problems)
     2  usage or configuration error
 
-Phases, in the order they are decided (first match wins):
-    no-spec, blocked (a report whose status is `blocked`), spec-draft, spec-approved,
-    plan-stale, building, built, then the report's own status (pass | fail).
+Phases of a change, in the order they are decided (first match wins):
+    blocked (a report whose status is `blocked`), draft (the note is not approved),
+    approval-stale (the recorded contract_sha256 is not the contract's hash now,
+    or `approved_by` is not `operator` or `run`),
+    approved (no plan), plan-stale (the plan's hash is not the note's), building,
+    built, then the report's own status (pass | fail).
+    Before all of these, a report reading `pass` whose `head:` is HEAD or an ancestor
+    of it is judged at that head (the note, plan and delta there): if it holds there
+    and the note on disk is still approved with the same hash, the phase is `pass`,
+    whatever later commits (a stacked change, a merge) added. This
+    is the known limit "a `pass` is not re-checked against later commits" made
+    explicit; the gate itself always measures the working tree.
 
-The file has four bounded sections: PARSING (on-disk formats -> dataclasses),
-PHASE (what state a feature is in), GATE CHECKS and CLI.
+The file has five bounded sections: PARSING (on-disk formats -> dataclasses: areas,
+changes, the delta and contract hash, runs, plans), PHASE (what state a change or a
+run is in, an additive amendment, unfinished work), GATE CHECKS (checks 2 to 4),
+GATE (running the four checks, writing the report) and CLI.
 """
 from __future__ import annotations
 
@@ -38,15 +97,32 @@ import argparse
 import hashlib
 import json
 import re
+import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-# A feature name: lowercase alphanumeric words joined by single hyphens.
-FEATURE_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+# A name of an area, a change or a run: lowercase alphanumeric words joined by single
+# hyphens.
+NAME_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+
+# A criterion token, AC-<area>-<n>, anywhere in a text: group 1 is the area, group 2
+# the number. The lookarounds are what keep areas apart:
+# - (?<![\w-]): the token may not continue a word or an id to its left, so
+#   `XAC-auth-1` and `x-AC-auth-1` name nothing;
+# - (?![\w-]): nor continue to its right, so `AC-auth-1` is not found inside
+#   `AC-auth-10`, `AC-auth-1x` or `AC-auth-1-b`.
+# The area group is greedy and the digits must close the token, so `AC-auth-v2-1`
+# reads as area `auth-v2`, number 1, and never as a criterion of area `auth`.
+TOKEN_RE = re.compile(r"(?<![\w-])AC-([a-z0-9]+(?:-[a-z0-9]+)*)-(\d+)(?![\w-])")
+
+
+# The project's configuration, relative to the root.
+CONFIG_PATH = ".sdd/config.toml"
 
 
 class SddError(Exception):
@@ -72,7 +148,7 @@ class Config:
 
 def load_config(root: Path) -> Config:
     """Read `.sdd/config.toml`; `test_command` and `test_globs` are required."""
-    path = root / ".sdd" / "config.toml"
+    path = root / CONFIG_PATH
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -157,6 +233,21 @@ def _section(text: str, heading: str) -> str | None:
     return None
 
 
+def _section_lines(text: str, heading: str) -> list[tuple[int, str]]:
+    """The lines under `## <heading>` as `_section` finds them, each with its 1-based
+    line number in `text`, so a finding can name the line in the file."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == f"## {heading}":
+            found = []
+            for j in range(i + 1, len(lines)):
+                if lines[j].startswith("## "):
+                    break
+                found.append((j + 1, lines[j]))
+            return found
+    return []
+
+
 def _read_text(path: Path) -> str:
     """Read a UTF-8 file; undecodable or unreadable files become SddError (exit 2)."""
     try:
@@ -165,59 +256,498 @@ def _read_text(path: Path) -> str:
         raise SddError(f"cannot read {path}: {exc}") from None
 
 
-def _feature_dir(root: Path, feature: str) -> Path:
-    """`docs/sdd/<feature>`; rejects names that are not valid features (no path escapes)."""
-    if not FEATURE_RE.fullmatch(feature):
-        raise SddError(f"invalid feature name: {feature!r}")
-    return root / "docs" / "sdd" / feature
+def _named_dir(kind: str, parent: Path, name: str) -> Path:
+    """`parent/<name>`; rejects names that are not valid (so no path escapes)."""
+    if not NAME_RE.fullmatch(name):
+        raise SddError(f"invalid {kind} name: {name!r}")
+    return parent / name
+
+
+# Where the specification, the changes and the runs live, relative to the root.
+SPEC_DIR = "docs/sdd/spec"
+CHANGES_DIR = "docs/sdd/changes"
+RUNS_DIR = "docs/sdd/runs"
+
+
+def _change_dir(root: Path, change: str) -> Path:
+    """`docs/sdd/changes/<change>`: the note, plan, ledger and report of one change."""
+    return _named_dir("change", root / CHANGES_DIR, change)
+
+
+def _normalise(text: str) -> str:
+    """Collapse every run of whitespace to one space and trim: reflowing is not editing."""
+    return " ".join(text.split())
+
+
+def _body(text: str) -> str:
+    """`text` with its leading `---` frontmatter block removed (unchanged when it has none)."""
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return text
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            return "".join(lines[i + 1 :])
+    return ""  # unterminated: `_frontmatter` reads every line as frontmatter too
+
+
+# A Markdown list item, at any indentation: group 1 the indentation, group 2 the content.
+_ITEM_RE = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+(.*)$")
+# A Markdown heading of any level (a `### ` inside a section ends a criterion too).
+_HEADING_RE = re.compile(r"^#{1,6}[ \t]")
+# The bold id that opens a criterion's list item: `**AC-<area>-<n>**`.
+_LEAD_RE = re.compile(r"\*\*([^*]*)\*\*")
 
 
 @dataclass
-class Spec:
-    """A feature's `spec.md`."""
+class Criterion:
+    """One numbered criterion of an area; `text` is whitespace-normalised, id excluded."""
 
-    feature: str
-    status: str
-    ac_ids: list[str]
-    changes_behaviour: bool
-    sha256: str
+    id: str
+    area: str
+    number: int
+    text: str
 
 
-def load_spec(root: Path, feature: str) -> Spec:
-    """Read `docs/sdd/<feature>/spec.md`."""
-    path = _feature_dir(root, feature) / "spec.md"
+@dataclass
+class Area:
+    """One area file `docs/sdd/spec/<area>.md`."""
+
+    name: str
+    next: int  # the next unused criterion number
+    criteria: list[Criterion]
+    left_open: list[str]  # the lines under `## Left open on purpose`, normalised
+
+
+def parse_area(name: str, text: str) -> Area:
+    """Parse the text of area `name`'s file.
+
+    A criterion is a list item under `## Criteria` whose content begins with the bold
+    id `**AC-<name>-<n>**`. Its text is the rest of that line and every line after it
+    up to the next heading or the next list item no deeper than its own (a deeper,
+    indented list is part of the criterion), whitespace-normalised. Any other list
+    item under `## Criteria` that is not nested in a criterion is SddError naming the
+    file and line: a criterion written without the exact bold lead must not silently
+    drop out of coverage, the delta and the hash. SddError too when the area is named
+    `readme`, when `next:` is missing or not a number, when the frontmatter names
+    another area, when a criterion's id is not a token, belongs to another area, or
+    repeats an earlier id.
+    """
+    if name == "readme":
+        # On a case-insensitive filesystem `readme.md` is the index `README.md`.
+        raise SddError("an area may not be named readme: it collides with the index README.md")
+    meta = _frontmatter(text)
+    if meta.get("area", name) != name:
+        raise SddError(f"area file {name}.md says `area: {meta['area']}`")
     try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        raise SddError(f"no spec for feature {feature!r}: {path}") from None
-    except OSError as exc:
-        raise SddError(f"cannot read {path}: {exc}") from None
-    text = raw.decode("utf-8", errors="replace")
-    # The token is exactly AC-<feature>-<digits>. The lookarounds keep feature `auth`
-    # from matching `AC-auth-v2-1` (the digits must follow `auth-` directly) and keep
-    # `AC-auth-1` from matching inside a longer word or id.
-    token = re.compile(rf"(?<![\w-])AC-{re.escape(feature)}-\d+(?![\w-])")
-    ac_ids: list[str] = []
-    for m in token.finditer(_section(text, "Acceptance criteria") or ""):
-        if m.group(0) not in ac_ids:  # distinct, in order of first appearance
-            ac_ids.append(m.group(0))
-    changes = _section(text, "Behaviour that changes")
-    return Spec(
-        feature=feature,
-        status=_frontmatter(text).get("status", ""),
-        ac_ids=ac_ids,
-        # Only the literal word `None.` means "no behaviour changes"; a missing or
-        # any other section is treated as changing behaviour (the safe direction).
-        changes_behaviour=changes is None or changes.strip() != "None.",
-        sha256=hashlib.sha256(raw).hexdigest(),
+        next_number = int(meta["next"])
+    except (KeyError, ValueError):
+        raise SddError(f"area {name}: frontmatter needs `next:` with a number") from None
+    criteria: list[Criterion] = []
+    # The criterion being read: its fields so far, its item's indentation, its lines.
+    current: tuple[str, int, int, list[str]] | None = None
+
+    def close() -> None:
+        if current is not None:
+            cid, number, _, parts = current
+            criteria.append(Criterion(cid, name, number, _normalise(" ".join(parts))))
+
+    for number, line in _section_lines(text, "Criteria"):
+        item = _ITEM_RE.match(line)
+        lead = _LEAD_RE.match(item.group(2)) if item else None
+        nested = item and current is not None and len(item.group(1)) > current[2]
+        if item and not nested and not (lead and lead.group(1).startswith("AC-")):
+            # A top-level item that is not a criterion: most likely one written without
+            # the exact bold lead (`- AC-x-1 ...`, `__AC-x-1__`, `** AC-x-1**`), which
+            # would otherwise be silently outside coverage, the delta and the hash.
+            raise SddError(
+                f"{SPEC_DIR}/{name}.md:{number}: a list item under `## Criteria` must "
+                f"begin `**AC-{name}-<n>**`: {line.strip()!r}"
+            )
+        if lead and lead.group(1).startswith("AC-"):
+            close()
+            token = TOKEN_RE.fullmatch(lead.group(1))
+            if token is None:
+                raise SddError(f"area {name}: malformed criterion id {lead.group(1)!r}")
+            if token.group(1) != name:
+                raise SddError(f"area {name} holds criterion {lead.group(1)} of another area")
+            if any(c.id == lead.group(1) for c in criteria):
+                raise SddError(f"area {name}: duplicate criterion id {lead.group(1)}")
+            rest = item.group(2)[lead.end() :]
+            current = (lead.group(1), int(token.group(2)), len(item.group(1)), [rest])
+        elif _HEADING_RE.match(line):
+            close()  # a deeper heading (`### `) inside the section ends a criterion
+            current = None
+        elif current is not None:
+            current[3].append(line)
+    close()
+    left_open = []
+    for line in (_section(text, "Left open on purpose") or "").splitlines():
+        item = _ITEM_RE.match(line)
+        entry = _normalise(item.group(2) if item else line)
+        if entry:
+            left_open.append(entry)
+    return Area(name, next_number, criteria, left_open)
+
+
+def load_system_spec(root: Path, ref: str | None = None) -> dict[str, Area]:
+    """Every area of the specification, by name: the working tree, or commit `ref`.
+
+    An area is a file `docs/sdd/spec/<name>.md` whose name is valid; the index
+    `README.md` (upper case) is not one. At a commit the files are listed with
+    `git ls-tree` and read with `git show`; a commit with no `docs/sdd/spec/` has an
+    empty specification. An unknown `ref` raises SddError.
+    """
+    texts: dict[str, str] = {}
+    if ref is None:
+        directory = root / SPEC_DIR
+        if directory.is_dir():
+            for path in directory.glob("*.md"):
+                if path.is_file() and NAME_RE.fullmatch(path.stem):
+                    texts[path.stem] = _read_text(path)
+    else:
+        sha = _require_commit(root, ref)
+        listed = _git(root, "ls-tree", "--name-only", "-z", sha, f"{SPEC_DIR}/")
+        if listed.returncode != 0:
+            raise SddError(f"git ls-tree failed in {root}: {listed.stderr.decode().strip()}")
+        for rel in listed.stdout.decode("utf-8", errors="replace").split("\0"):
+            stem, dot, ext = rel.rpartition("/")[2].rpartition(".")
+            if not (dot and ext == "md" and NAME_RE.fullmatch(stem)):
+                continue
+            shown = _git(root, "show", f"{sha}:{rel}")
+            if shown.returncode != 0:
+                raise SddError(f"cannot read {rel} at {ref}: {shown.stderr.decode().strip()}")
+            try:
+                texts[stem] = shown.stdout.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise SddError(f"cannot read {rel} at {ref}: {exc}") from None
+    return {name: parse_area(name, texts[name]) for name in sorted(texts)}
+
+
+@dataclass
+class Change:
+    """A change's note, `docs/sdd/changes/<change>/change.md`."""
+
+    name: str
+    status: str
+    base: str
+    contract_sha256: str
+    approved_by: str
+    defects: list[str]  # criterion ids named under ## Defects, first appearance order
+    other_tests: list[str]  # paths under ## Other tests that change
+    body: str  # the note with its frontmatter removed (the contract hash reads it)
+
+
+def _list_items(text: str, heading: str, where: Path) -> list[str]:
+    """The list items under `## <heading>`, each normalised to one line.
+
+    The section holds `None.` (or is absent): no items. Otherwise every non-blank line
+    is a list item or an indented continuation of one; anything else is SddError, so a
+    section written as prose is never read as empty.
+    """
+    section = _section(text, heading)
+    if section is None or section.strip() == "None.":
+        return []
+    items: list[str] = []
+    for line in section.splitlines():
+        item = _ITEM_RE.match(line)
+        if item and not item.group(1):
+            items.append(item.group(2))
+        elif not line.strip():
+            continue
+        elif items and line[:1] in (" ", "\t"):
+            items[-1] += " " + line  # a wrapped item
+        else:
+            raise SddError(f"{where}: `## {heading}` must hold `None.` or list items")
+    return [_normalise(i) for i in items]
+
+
+def load_change(root: Path, change: str) -> Change:
+    """Read change `change`'s note.
+
+    Each item under `## Defects` must name exactly one criterion id: a defect is one
+    violated criterion and the input that shows it. Items under `## Other tests that
+    change` are paths, surrounding backticks removed. SddError when the note is
+    missing, unreadable, names another change in `change:`, or breaks those rules.
+    """
+    path = _change_dir(root, change) / "change.md"
+    if not path.is_file():
+        raise SddError(f"no change note for {change!r}: {path}")
+    return _parse_change(change, _read_text(path), path)
+
+
+def _parse_change(change: str, text: str, path: Path | str) -> Change:
+    """Parse the text of change `change`'s note (see `load_change`); `path` names it in errors."""
+    meta = _frontmatter(text)
+    if meta.get("change", change) != change:
+        raise SddError(f"{path} says `change: {meta['change']}`")
+    defects: list[str] = []
+    for item in _list_items(text, "Defects", path):
+        ids = list(dict.fromkeys(m.group(0) for m in TOKEN_RE.finditer(item)))
+        if len(ids) != 1:
+            raise SddError(f"{path}: a defect must name exactly one criterion: {item!r}")
+        if ids[0] not in defects:
+            defects.append(ids[0])
+    return Change(
+        name=change,
+        status=meta.get("status", ""),
+        base=meta.get("base", ""),
+        contract_sha256=meta.get("contract_sha256", ""),
+        approved_by=meta.get("approved_by", ""),
+        defects=defects,
+        other_tests=[i.strip("`") for i in _list_items(text, "Other tests that change", path)],
+        body=_body(text),
+    )
+
+
+def list_changes(root: Path) -> list[str]:
+    """Sorted names of the directories under `docs/sdd/changes/` that hold a change.md."""
+    base = root / CHANGES_DIR
+    if not base.is_dir():
+        return []
+    return sorted(
+        d.name
+        for d in base.iterdir()
+        if d.is_dir() and NAME_RE.fullmatch(d.name) and (d / "change.md").is_file()
     )
 
 
 @dataclass
-class Plan:
-    """A feature's `plan.md`: the spec hash it was written against and its chunks."""
+class Delta:
+    """What a change does to the specification, between two trees (see compute_delta)."""
 
-    spec_sha256: str
+    added: list[Criterion]
+    modified: list[tuple[Criterion, Criterion]]  # (before, after)
+    removed: list[Criterion]
+    left_open_added: list[tuple[str, str]]  # (area, line)
+    left_open_removed: list[tuple[str, str]]
+
+
+def _id_key(c: Criterion) -> tuple[str, int]:
+    """Order criteria by area, then number as a number (AC-p-2 before AC-p-10)."""
+    return (c.area, c.number)
+
+
+def compute_delta(root: Path, base: str, head: str | None = None) -> Delta:
+    """The criteria and left-open lines that differ between commit `base` and `head`.
+
+    `head=None` reads the working tree (as `load_system_spec` does), so a contract is
+    hashed over what is on disk; on the clean tree the gate requires that is HEAD.
+    Added: an id at head the base lacks; modified: an id in both whose normalised text
+    differs; removed: an id the base has and head lacks. Left-open lines are compared
+    per area. Every list is sorted by id (area, then line, for the left-open lines).
+    Prose outside `## Criteria` and `## Left open on purpose` is not part of it.
+    """
+    before, after = load_system_spec(root, base), load_system_spec(root, head)
+    old = {c.id: c for area in before.values() for c in area.criteria}
+    new = {c.id: c for area in after.values() for c in area.criteria}
+    opened: list[tuple[str, str]] = []
+    closed: list[tuple[str, str]] = []
+    for name in set(before) | set(after):
+        was = before[name].left_open if name in before else []
+        now = after[name].left_open if name in after else []
+        opened += [(name, line) for line in now if line not in was]
+        closed += [(name, line) for line in was if line not in now]
+    return Delta(
+        added=sorted((c for i, c in new.items() if i not in old), key=_id_key),
+        modified=sorted(
+            ((old[i], c) for i, c in new.items() if i in old and old[i].text != c.text),
+            key=lambda pair: _id_key(pair[1]),
+        ),
+        removed=sorted((c for i, c in old.items() if i not in new), key=_id_key),
+        left_open_added=sorted(opened),
+        left_open_removed=sorted(closed),
+    )
+
+
+def delta_json(delta: Delta) -> str:
+    """The canonical JSON of `delta`: what the contract hash covers and `delta` prints.
+
+    Each list is sorted here (by id, numbers as numbers; left-open lines by area then
+    line), whatever order the Delta holds, and the JSON has sorted keys and no spaces
+    between tokens, so the same delta always gives the same string.
+    """
+    def crit(c: Criterion) -> dict[str, str]:
+        return {"id": c.id, "text": c.text}
+
+    data = {
+        "added": [crit(c) for c in sorted(delta.added, key=_id_key)],
+        "modified": [
+            {"id": after.id, "before": before.text, "after": after.text}
+            for before, after in sorted(delta.modified, key=lambda pair: _id_key(pair[1]))
+        ],
+        "removed": [crit(c) for c in sorted(delta.removed, key=_id_key)],
+        "left_open_added": [list(p) for p in sorted(delta.left_open_added)],
+        "left_open_removed": [list(p) for p in sorted(delta.left_open_removed)],
+    }
+    return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+# The only values `approved_by` may hold: who approved the contract. The label is
+# part of the contract hash, so it must be written before the hash is computed.
+APPROVERS = ("operator", "run")
+
+
+def contract_hash(root: Path, change: str) -> str:
+    """The sha256 of the change's contract (design §7.3).
+
+    The hashed text is the delta's JSON, a newline, the full sha the note's `base:`
+    resolves to, a newline, the note's `approved_by` (`operator` or `run`), a newline,
+    then the note's body. The delta runs from that base to the working tree
+    (`compute_delta`). The base is in the hash because every check measures from it:
+    moving it after approval would narrow what the gate inspects. Spelling the same
+    commit differently (a short sha) changes nothing. The label is in it because it
+    decides what the gate allows (a run may not license `## Other tests that change`):
+    relabelling after approval is an edit to the contract. The rest of the
+    frontmatter is left out, so writing `status` and the hash itself at approval does
+    not change the hash; any other edit to the note, to a criterion or to a
+    left-open line does. SddError when `base:` is missing or unknown, or when
+    `approved_by` is not `operator` or `run` (a draft not yet labelled has no
+    contract to hash: the skills write the label first).
+    """
+    note = load_change(root, change)
+    base_sha = _require_base(root, note)
+    return _hash_contract(compute_delta(root, base_sha), note, base_sha)
+
+
+def _hash_contract(delta: Delta, note: Change, base_sha: str) -> str:
+    """The contract hash of an already computed `delta`, `note` and resolved base sha.
+
+    The gate computes the delta once and hashes it here rather than recomputing it.
+    SddError when the note's `approved_by` is not one of APPROVERS: only those two
+    exact spellings are hashed, so the label has one canonical form.
+    """
+    if note.approved_by not in APPROVERS:
+        raise SddError(
+            f"change {note.name!r}: approved_by must be `operator` or `run` before the "
+            f"contract is hashed (it is {note.approved_by!r})"
+        )
+    canonical = (
+        delta_json(delta) + "\n" + base_sha + "\n" + note.approved_by + "\n" + note.body
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def check_ids(root: Path, base: str) -> list[str]:
+    """Findings against the id rules, the working tree compared with commit `base`.
+
+    A criterion number is never reused, so: every id in an area must be below its
+    `next`; an area's `next` may not go below the base's; and an id the base lacks
+    must not be below the base's `next` for its area (that number was handed out
+    before, even if its criterion has since been removed). An area new since the base
+    has no base `next`. [] when the rules hold.
+    """
+    before, after = load_system_spec(root, base), load_system_spec(root)
+    findings: list[str] = []
+    for name, area in after.items():
+        findings += [
+            f"{c.id} is not below `next: {area.next}` of area {name}"
+            for c in area.criteria
+            if c.number >= area.next
+        ]
+        old = before.get(name)
+        if old is None:
+            continue
+        if area.next < old.next:
+            findings.append(f"area {name}: `next` went down from {old.next} to {area.next}")
+        old_ids = {c.id for c in old.criteria}
+        findings += [
+            f"{c.id} is new but below the base's `next: {old.next}`: numbers are never reused"
+            for c in area.criteria
+            if c.id not in old_ids and c.number < old.next
+        ]
+    return findings
+
+
+@dataclass
+class Run:
+    """A run plan, `docs/sdd/runs/<run>/plan.md`."""
+
+    name: str
+    status: str
+    base: str
+    changes: list[str]  # in the table's (build) order
+    # Per change, the criterion ids the plan names it may fix as `## Defects` entries
+    # (the table's `Defects` column; every change maps to [] when there is none).
+    defects: dict[str, list[str]] = field(default_factory=dict)
+
+
+def _run_dir(root: Path, run: str) -> Path:
+    """`docs/sdd/runs/<run>`."""
+    return _named_dir("run", root / RUNS_DIR, run)
+
+
+def list_runs(root: Path) -> list[str]:
+    """Sorted names of the directories under `docs/sdd/runs/` that hold a plan.md."""
+    base = root / RUNS_DIR
+    if not base.is_dir():
+        return []
+    return sorted(
+        d.name
+        for d in base.iterdir()
+        if d.is_dir() and NAME_RE.fullmatch(d.name) and (d / "plan.md").is_file()
+    )
+
+
+def _cells(line: str) -> list[str]:
+    """The cells of a Markdown table row, stripped."""
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def load_run(root: Path, run: str) -> Run:
+    """Read run `run`'s plan: frontmatter and the changes of its table, in order.
+
+    The table is the one whose header's first cell is `Change`; a row's first cell is
+    a change name (backticks allowed). A header cell `Defects` names the column of the
+    criteria each change may fix as `## Defects` entries: criterion ids (backticks and
+    commas allowed) or `none`; an empty or missing cell, or no such column, is none.
+    SddError when the plan is missing, has no such table, a row names an invalid
+    change, or a `Defects` cell is anything else.
+    """
+    path = _run_dir(root, run) / "plan.md"
+    if not path.is_file():
+        raise SddError(f"no run plan for {run!r}: {path}")
+    text = _read_text(path)
+    meta = _frontmatter(text)
+    lines = text.splitlines()
+    header = next(
+        (i for i, ln in enumerate(lines) if ln.lstrip().startswith("|")
+         and _cells(ln)[0].lower() == "change"),
+        None,
+    )
+    if header is None:
+        raise SddError(f"{path}: no `| Change | ... |` table")
+    titles = [c.lower() for c in _cells(lines[header])]
+    column = titles.index("defects") if "defects" in titles else None
+    changes: list[str] = []
+    defects: dict[str, list[str]] = {}
+    for line in lines[header + 1 :]:
+        if not line.lstrip().startswith("|"):
+            break  # the table ends at its first non-row line
+        cells = _cells(line)
+        first = cells[0].strip("`")
+        if set(first) <= set("-: "):
+            continue  # the header's separator row
+        if not NAME_RE.fullmatch(first):
+            raise SddError(f"{path}: invalid change name {first!r} in the table")
+        changes.append(first)
+        cell = cells[column] if column is not None and column < len(cells) else ""
+        ids = [m.group(0) for m in TOKEN_RE.finditer(cell)]
+        # Whatever is left once the ids, backticks, commas and spaces are gone must be
+        # nothing (or `none` alone): prose would otherwise read as "no defects".
+        rest = TOKEN_RE.sub("", cell).replace("`", "").replace(",", "").strip()
+        if rest and not (rest.lower() == "none" and not ids):
+            raise SddError(
+                f"{path}: the Defects cell of {first} must hold criterion ids or `none`: {cell!r}"
+            )
+        defects[first] = ids
+    return Run(run, meta.get("status", ""), meta.get("base", ""), changes, defects)
+
+
+@dataclass
+class Plan:
+    """A change's `plan.md`: the contract hash it was written against and its chunks."""
+
+    contract_sha256: str
     base: str
     chunks: list[tuple[str, bool]]  # (chunk id, ticked)
 
@@ -225,82 +755,276 @@ class Plan:
 _CHUNK_RE = re.compile(r"^- \[([ xX])\] \*\*(C\d+)\*\*")
 
 
-def load_plan(root: Path, feature: str) -> Plan | None:
-    """Read `docs/sdd/<feature>/plan.md`, or None when the feature has no plan."""
-    path = _feature_dir(root, feature) / "plan.md"
+def load_plan(root: Path, change: str) -> Plan | None:
+    """Read `docs/sdd/changes/<change>/plan.md`, or None when the change has no plan."""
+    path = _change_dir(root, change) / "plan.md"
     if not path.exists():
         return None
-    text = _read_text(path)
+    return _parse_plan(_read_text(path))
+
+
+def _parse_plan(text: str) -> Plan:
+    """Parse the text of a `plan.md` (see `load_plan`)."""
     meta = _frontmatter(text)
     chunks = [
         (m.group(2), m.group(1) != " ")
         for m in map(_CHUNK_RE.match, text.splitlines())
         if m
     ]
-    return Plan(meta.get("spec_sha256", ""), meta.get("base", ""), chunks)
+    return Plan(meta.get("contract_sha256", ""), meta.get("base", ""), chunks)
 
 
 # ---------------------------------------------------------------------------
-# PHASE: where a feature is in its life
+# PHASE: where a change, and a run, is in its life
 # ---------------------------------------------------------------------------
 
 
-def list_features(root: Path) -> list[str]:
-    """Sorted names of the directories under `docs/sdd/` that hold a spec.md."""
-    base = root / "docs" / "sdd"
-    if not base.is_dir():
-        return []
-    return sorted(
-        d.name
-        for d in base.iterdir()
-        if d.is_dir() and FEATURE_RE.fullmatch(d.name) and (d / "spec.md").is_file()
-    )
+def _show(root: Path, sha: str, rel: str) -> str | None:
+    """The text of `rel` at commit `sha`, or None when it is absent or not UTF-8."""
+    shown = _git(root, "show", f"{sha}:{rel}")
+    if shown.returncode != 0:
+        return None
+    try:
+        return shown.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
-def feature_phase(root: Path, feature: str) -> str:
-    """The feature's phase; the first matching rule wins (see the module docstring)."""
-    if not (_feature_dir(root, feature) / "spec.md").is_file():
-        return "no-spec"
+def _passed_at_head(root: Path, change: str) -> bool:
+    """True when the change passed and still holds at the head its report names.
+
+    The known limit "a `pass` is not re-checked against later commits", made explicit:
+    a later change stacked on this one (or merged past it) that edits the
+    specification puts its criteria in this change's delta from its base at HEAD, so
+    the recorded hash would read stale there. So a report saying `status: pass` whose
+    `head:` is HEAD or an ancestor of HEAD is judged at that head: the note and plan as
+    they were there, the delta `base..head`. The hash must match, the plan be current
+    and fully ticked (or empty, for a contract with nothing to build), and the note in
+    the working tree still read `status: approved` with that same `contract_sha256`
+    (an amendment sets it back to draft first; approving again changes the hash; an
+    amendment's area edits alone cannot be told from a later change's). Anything else
+    (no such head, not an ancestor, a mismatch, an unreadable file) is False, and the
+    caller reads the working tree as before. The gate never uses this: it always
+    measures the working tree at the change's tip.
+    """
+    report = _change_dir(root, change) / "report.md"
+    if not report.is_file():
+        return False
+    meta = _frontmatter(_read_text(report))
+    head = meta.get("head", "")
+    if meta.get("status") != "pass" or not head:
+        return False
+    resolved = _git(root, "rev-parse", "--verify", "--quiet", f"{head}^{{commit}}")
+    if resolved.returncode != 0:
+        return False
+    head_sha = resolved.stdout.decode().strip()
+    if _git(root, "merge-base", "--is-ancestor", head_sha, "HEAD").returncode != 0:
+        return False
+    note_text = _show(root, head_sha, f"{CHANGES_DIR}/{change}/change.md")
+    plan_text = _show(root, head_sha, f"{CHANGES_DIR}/{change}/plan.md")
+    if note_text is None or plan_text is None:
+        return False
+    try:
+        note = _parse_change(change, note_text, f"{change}/change.md at {head}")
+        base_sha = _require_base(root, note)
+        delta = compute_delta(root, base_sha, head_sha)
+        # The label is in the hash: one not `operator` or `run` cannot have been hashed.
+        hashed = _hash_contract(delta, note, base_sha)
+    except SddError:
+        return False
+    plan = _parse_plan(plan_text)
+    if note.status != "approved" or note.contract_sha256 != hashed:
+        return False
+    if plan.contract_sha256 != note.contract_sha256:
+        return False
+    # The note as it stands must still carry that approval: an amendment begins by
+    # setting it back to draft (sdd:spec), and approving again writes a new hash, so
+    # either makes the pass at the head no longer the change's state.
+    try:
+        now = load_change(root, change)
+    except SddError:
+        return False
+    if now.status != "approved" or now.contract_sha256 != note.contract_sha256:
+        return False
+    if not plan.chunks:
+        return builds_nothing(delta, note)
+    return all(ticked for _, ticked in plan.chunks)
+
+
+def change_phase(root: Path, change: str) -> str:
+    """The change's phase; the first matching rule wins (see the module docstring)."""
+    # A pass judged at its report's head stands whatever later commits added.
+    if _passed_at_head(root, change):
+        return "pass"
     # A recorded block outranks every phase below: a run that blocked mid-build leaves
-    # chunks unticked, and its remedy is often amending the spec (draft, then a stale
-    # plan); reporting `building` or `spec-draft` would hide that the run stopped.
-    if report_status(root, feature) == "blocked":
+    # chunks unticked, and its remedy is often amending the contract (draft or stale
+    # approval, then a stale plan); reporting those would hide that the run stopped.
+    if report_status(root, change) == "blocked":
         return "blocked"
-    spec = load_spec(root, feature)
-    if spec.status != "approved":
-        return "spec-draft"
-    plan = load_plan(root, feature)
+    note = load_change(root, change)
+    if note.status != "approved":
+        return "draft"
+    if note.approved_by not in APPROVERS:
+        # No contract can have been hashed with this label, so the recorded hash is
+        # not current: approving again (which writes the label first) is the remedy.
+        # A `base:` that resolves to nothing is still an error, as it is below.
+        _require_base(root, note)
+        return "approval-stale"
+    if note.contract_sha256 != contract_hash(root, change):
+        # A criterion, left-open line, the note or its label changed since.
+        return "approval-stale"
+    plan = load_plan(root, change)
     if plan is None:
-        return "spec-approved"
-    if plan.spec_sha256 != spec.sha256:
-        return "plan-stale"  # the spec changed after the plan was written
-    # A plan that parsed to zero chunks has nothing built: all([]) must not read as done.
-    if not plan.chunks or not all(ticked for _, ticked in plan.chunks):
+        return "approved"
+    if plan.contract_sha256 != note.contract_sha256:
+        return "plan-stale"  # approved again, on a different contract, after the plan
+    # A plan that parsed to zero chunks has nothing built: all([]) must not read as
+    # done, unless the contract asked for nothing to be built (left-open lines only).
+    if not plan.chunks:
+        if not _builds_nothing_on_disk(root, change):
+            return "building"
+    elif not all(ticked for _, ticked in plan.chunks):
         return "building"
-    report = _feature_dir(root, feature) / "report.md"
+    report = _change_dir(root, change) / "report.md"
     if not report.is_file():
         return "built"
     # A report with no `status:` line reads as built (the run has not concluded).
     return _frontmatter(_read_text(report)).get("status") or "built"
 
 
-def classify_subject(feature: str, subject: str) -> str | None:
-    """`boundary`, `work` or None for a commit subject on the feature branch.
+def run_position(root: Path, run: str) -> str | None:
+    """The first change of the run, in table order, whose phase is not `pass`.
+
+    A change with no note yet has not started, so it is the position. None when every
+    change has passed: the run is done. A plan not yet `status: approved` is not under
+    way at all: `awaiting approval` (a space, so never a change name).
+    """
+    plan = load_run(root, run)
+    if plan.status != "approved":
+        return "awaiting approval"
+    for change in plan.changes:
+        if not (_change_dir(root, change) / "change.md").is_file():
+            return change
+        if change_phase(root, change) != "pass":
+            return change
+    return None
+
+
+def amendment(root: Path, change: str) -> dict:
+    """Whether the change's contract has grown only additively since its plan was written.
+
+    Everything is read from commits, not the working tree: the plan and the current
+    contract at `HEAD`. The planned delta is the delta from the note's `base:` to the
+    commit that wrote the `contract_sha256` plan.md holds at HEAD: the oldest of the
+    newest run of first-parent commits touching plan.md that hold that hash (the
+    `plan` commit, the latest `amend plan`, or a re-plan that rewrote the file in
+    place; a re-plan that removes the file starts afresh at the next `plan` commit).
+    Ticking chunks leaves the hash alone, so a `close` commit is never that commit.
+    The current delta runs from the base to HEAD. `additive` is true when every part of the planned delta stands unchanged at HEAD
+    (each planned addition with the same text, the same modifications with the same
+    texts, the same removals, every planned left-open addition and exactly the planned
+    left-open removals, so no left-open line was removed since) and the note's
+    `## Defects` and `## Other tests that change` name the same things as at the plan
+    commit (compared as sets: reordering is no change): a new defect or licence needs planning that appended chunks for added
+    criteria would not give. `added` lists the ids HEAD adds beyond the plan and
+    `left_open_added` the `[area, line]` pairs it opens beyond the plan; both are
+    reported whether or not the amendment is additive. SddError when the change has no
+    `base:`, no committed plan, or a plan at HEAD with no `contract_sha256`.
+    """
+    note = load_change(root, change)
+    base_sha = _require_base(root, note)
+    rel = f"{CHANGES_DIR}/{change}/plan.md"
+
+    def plan_hash_at(ref: str) -> str | None:
+        """The plan's `contract_sha256` at commit `ref`; None where it has no plan.md."""
+        shown = _git(root, "show", f"{ref}:{rel}")
+        if shown.returncode != 0:
+            return None
+        text = shown.stdout.decode("utf-8", errors="replace")
+        return _frontmatter(text).get("contract_sha256", "")
+
+    in_force = plan_hash_at("HEAD")
+    if in_force is None:
+        raise SddError(f"change {change!r} has no committed plan.md")
+    if not in_force:
+        # Without the hash there is no telling which commit wrote the plan in force.
+        raise SddError(f"change {change!r}: plan.md at HEAD has no `contract_sha256`")
+    done = _git(root, "log", "--first-parent", "--format=%H", "HEAD", "--", rel)
+    if done.returncode != 0:
+        raise SddError(f"git log failed in {root}: {done.stderr.decode().strip()}")
+    # Newest first: walk back while the plan still holds the hash in force; the last
+    # such commit is the one that wrote it. A different hash, or no plan (a re-plan's
+    # removal), ends the walk.
+    planned_at = ""
+    for sha in done.stdout.decode().split():
+        if plan_hash_at(sha) != in_force:
+            break
+        planned_at = sha
+    if not planned_at:
+        raise SddError(f"change {change!r}: no first-parent commit wrote its plan.md")
+    planned = compute_delta(root, base_sha, planned_at)
+    current = compute_delta(root, base_sha, "HEAD")
+    shown = _git(root, "show", f"{planned_at}:{CHANGES_DIR}/{change}/change.md")
+    if shown.returncode != 0:
+        raise SddError(f"change {change!r} has no note at the plan commit {planned_at[:7]}")
+    planned_note = _parse_change(
+        change,
+        shown.stdout.decode("utf-8", errors="replace"),
+        f"{CHANGES_DIR}/{change}/change.md at {planned_at[:7]}",
+    )
+
+    def texts(criteria: list[Criterion]) -> dict[str, str]:
+        return {c.id: c.text for c in criteria}
+
+    def changes(delta: Delta) -> dict[str, tuple[str, str]]:
+        return {after.id: (before.text, after.text) for before, after in delta.modified}
+
+    planned_added, current_added = texts(planned.added), texts(current.added)
+    additive = (
+        all(current_added.get(i) == t for i, t in planned_added.items())
+        and changes(current) == changes(planned)
+        and texts(current.removed) == texts(planned.removed)
+        and set(planned.left_open_added) <= set(current.left_open_added)
+        and set(current.left_open_removed) == set(planned.left_open_removed)
+        and set(note.defects) == set(planned_note.defects)
+        and set(note.other_tests) == set(planned_note.other_tests)
+    )
+    return {
+        "additive": additive,
+        "added": [c.id for c in current.added if c.id not in planned_added],
+        "left_open_added": [
+            [area, line]
+            for area, line in current.left_open_added
+            if (area, line) not in planned.left_open_added
+        ],
+    }
+
+
+def classify_subject(change: str, subject: str) -> str | None:
+    """`boundary`, `work` or None for a commit subject on the change's branch.
 
     A boundary is a commit after which no chunk of the build is half-landed: the plan
-    (`chore(<f>): plan`), a chunk's close (`chore(<f>): close …`), a plan amendment
-    (`chore(<f>): amend plan …`) and the build skill's re-plan (`chore(<f>): re-plan`).
-    Work is what the build lands between boundaries, and every such landing is a
-    `--no-ff` merge by the merge agent, `chore(<f>): merge …`: the agents' own
-    `feat(`, `fix(` and `test(` commits are made in worktrees and arrive only through
-    those merges. On the first-parent line, any other subject is the operator's own
-    commit (or a merge of the default branch), never a dead run's work.
+    (`chore(<c>): plan`), a chunk's close (`chore(<c>): close …`), a plan amendment
+    (`chore(<c>): amend plan …`: build.js's `plan-amend`, when an additive amendment
+    appends chunks, or `record-amend`, when it adds only left-open lines, and its
+    `replan` of one chunk), the record of re-classified sabotage entries
+    (`chore(<c>): reclassify …`, build.js's `record-ledger`, which ends a
+    re-classification's kill merges and never touches plan.md), the end of a landed
+    review finding (`chore(<c>): land …`, build.js's `land:<id>`, after the finding's
+    suite merges) and the build skill's re-plan (`chore(<c>): re-plan`). So every way a
+    normal run ends (the last close, a chunkless plan, an amend plan, a recorded
+    re-classification, a landed finding) ends on a boundary. Work is what the build
+    lands between boundaries, and every such landing is a `--no-ff` merge by the merge
+    agent, `chore(<c>): merge …`: the agents' own `feat(`, `fix(` and `test(` commits
+    are made in worktrees and arrive only through those merges. On the first-parent
+    line, any other subject is the operator's own commit (or a merge of the default
+    branch), never a dead run's work.
     These are the subjects build.js and the build skill instruct; a test keeps the
     two in step.
     """
-    own = f"chore({feature}): "
+    own = f"chore({change}): "
     if subject in (own + "plan", own + "re-plan") or subject.startswith(
-        (own + "close ", own + "amend plan")
+        (own + "close ", own + "amend plan", own + "reclassify", own + "land ")
     ):
         return "boundary"
     if subject.startswith(own + "merge"):
@@ -309,22 +1033,24 @@ def classify_subject(feature: str, subject: str) -> str | None:
 
 
 def find_unfinished(
-    root: Path, feature: str, base: str
+    root: Path, change: str, base: str
 ) -> tuple[str, list[str], list[str]] | None:
-    """Work a dead run left on the feature branch: `(boundary, merges, others)` or None.
+    """Work a dead run left on the change's branch: `(boundary, merges, others)` or None.
 
     A run that dies mid-chunk (the session ends, the script throws) leaves the chunk's
     merges on the branch with the chunk unticked; a resumed run would then reset the
-    test writer to a tip that holds the implementation. So when plan.md has an unticked
-    chunk, the most recent boundary commit on the first-parent line of `base..HEAD` is
-    found, and the first-parent commits after it are split, oldest first, each as
+    test writer to a tip that holds the implementation. One that dies with every chunk
+    ticked, during a re-classification's kill rounds or a review finding's landing,
+    leaves merges no later run would remove either. So whenever plan.md exists, the
+    most recent boundary commit on the first-parent line of `base..HEAD` is found, and
+    the first-parent commits after it are split, oldest first, each as
     `<sha> <subject>`: workflow merges (`classify_subject` work) and everything else
     (the operator's own commits, which a reset to the boundary would also discard).
-    Only merges are a reason to refuse: no plan, a fully ticked plan, no boundary or
-    no merge after it gives None, however many operator commits follow it.
+    Every way a normal run ends is a boundary (`classify_subject`), so a finished build
+    reports nothing. Only merges are a reason to refuse: no plan, no boundary or no
+    merge after it gives None, however many operator commits follow it.
     """
-    plan = load_plan(root, feature)
-    if plan is None or all(ticked for _, ticked in plan.chunks):
+    if load_plan(root, change) is None:
         return None
     base_sha = _require_commit(root, base)
 
@@ -334,22 +1060,22 @@ def find_unfinished(
             raise SddError(f"git log failed in {root}: {done.stderr.decode().strip()}")
         return done.stdout.decode("utf-8", errors="replace").splitlines()
 
-    # First parent only: boundaries are committed on the feature branch itself, and a
+    # First parent only: boundaries are committed on the change's branch itself, and a
     # side branch's commits never carry one.
     boundary = next(
         (
             line
             for line in log("--first-parent", f"{base_sha}..HEAD")
-            if classify_subject(feature, line.partition(" ")[2]) == "boundary"
+            if classify_subject(change, line.partition(" ")[2]) == "boundary"
         ),
         None,
     )
     if boundary is None:
         return None
     # First parent again: a merged side branch's commits (an agent's, or the default
-    # branch's) are not separate landings on the feature branch.
+    # branch's) are not separate landings on the change's branch.
     later = log("--first-parent", "--reverse", f"{boundary.split()[0]}..HEAD")
-    merges = [ln for ln in later if classify_subject(feature, ln.partition(" ")[2]) == "work"]
+    merges = [ln for ln in later if classify_subject(change, ln.partition(" ")[2]) == "work"]
     if not merges:
         return None
     return boundary, merges, [ln for ln in later if ln not in merges]
@@ -373,40 +1099,14 @@ def _tracked_files(root: Path) -> list[str]:
     return [p for p in out.decode("utf-8", errors="replace").split("\0") if p]
 
 
-def _whole_token(core: str) -> str:
-    """Wrap regex `core` so it matches only as a whole token.
+def _tokens_by_test_file(root: Path, cfg: Config) -> dict[str, set[str]]:
+    """Each tracked test file that holds any criterion token -> the ids it names.
 
-    A match counts only when neither neighbouring character is a letter, digit or
-    hyphen, so `AC-auth-1` is not found inside `AC-auth-10`, `AC-auth-v2-1` or
-    `XAC-auth-1`. Shared by the coverage check and the implementer-token check.
-    """
-    return rf"(?<![A-Za-z0-9-]){core}(?![A-Za-z0-9-])"
-
-
-# Any acceptance-criterion token, whatever its feature: AC-<feature>-<n>.
-_ANY_AC_RE = re.compile(_whole_token(r"AC-[a-z0-9]+(?:-[a-z0-9]+)*-\d+"))
-
-
-def check_ac_coverage(root: Path, cfg: Config, spec: Spec) -> list[str]:
-    """Gate check 2: the spec's criterion ids that no tracked test file names.
-
-    Matching rule: only tracked files matching `test_globs` count (so a token in
-    source, docs or an untracked scratch file never satisfies a criterion). A token
-    matches only when neither neighbouring character is a letter, digit or hyphen,
-    so `AC-auth-1` is not found inside `AC-auth-10`, `AC-auth-v2-1` or `XAC-auth-1`.
-    Files are read as UTF-8 with undecodable bytes ignored. Returns the missing ids
-    in spec order.
-    """
-    if not spec.ac_ids:
-        return ["spec has no acceptance criteria"]  # nothing to cover is not "covered"
-    named: set[str] = set().union(*_criteria_by_test_file(root, cfg, spec).values())
-    return [ac for ac in spec.ac_ids if ac not in named]
-
-
-def _criteria_by_test_file(root: Path, cfg: Config, spec: Spec) -> dict[str, set[str]]:
-    """Each tracked test file that names at least one of the spec's criteria -> those ids.
-
-    The matching rule of `check_ac_coverage`; sorted by path so findings are stable.
+    Only tracked files matching `test_globs` count (so a token in source, docs or an
+    untracked scratch file never satisfies a criterion). A token is matched whole by
+    `TOKEN_RE`: `AC-auth-1` is not found inside `AC-auth-10`, `AC-auth-v2-1` or
+    `XAC-auth-1`. Each file is read once, as UTF-8 with undecodable bytes ignored;
+    the result is in path order so findings are stable.
     """
     found: dict[str, set[str]] = {}
     for rel in sorted(_tracked_files(root)):
@@ -417,10 +1117,56 @@ def _criteria_by_test_file(root: Path, cfg: Config, spec: Spec) -> dict[str, set
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue  # an unreadable test file names nothing
-        ids = {ac for ac in spec.ac_ids if re.search(_whole_token(re.escape(ac)), text)}
+        ids = {f"AC-{m.group(1)}-{m.group(2)}" for m in TOKEN_RE.finditer(text)}
         if ids:
             found[rel] = ids
     return found
+
+
+def _id_key_str(ac: str) -> tuple[str, int]:
+    """Order id strings by area, then number as a number (AC-p-2 before AC-p-10)."""
+    area, _, number = ac[len("AC-"):].rpartition("-")
+    return (area, int(number) if number.isdigit() else 0)
+
+
+def _spec_ids(spec: dict[str, Area]) -> list[str]:
+    """Every criterion id of the specification, by area name then number."""
+    return [c.id for name in sorted(spec) for c in spec[name].criteria]
+
+
+def check_coverage(root: Path, cfg: Config, spec: dict[str, Area]) -> list[str]:
+    """Gate check 2, static part: coverage of the whole specification.
+
+    One finding per criterion (in any area) that no tracked test file names, in area
+    then number order, then one per file and id where a test file names an id the
+    specification lacks (a removed criterion's token left behind, or a typo). An
+    empty specification is not a finding (a new project has none; the gate refuses an
+    empty delta separately), though any token in a test file is then dangling.
+    """
+    by_file = _tokens_by_test_file(root, cfg)
+    known = _spec_ids(spec)
+    named: set[str] = set().union(*by_file.values())
+    findings = [f"{ac} is named by no tracked test file" for ac in known if ac not in named]
+    known_set = set(known)
+    for rel, ids in by_file.items():
+        findings += [
+            f"{rel} names {ac}, which the specification does not define (dangling)"
+            for ac in sorted(ids - known_set)
+        ]
+    return findings
+
+
+def touched_ids(delta: Delta, change: Change) -> set[str]:
+    """The ids a change makes the collection probe check: added, modified, defects.
+
+    A modified criterion counts by its id after the change; a defect is a criterion
+    the change repairs, so its tests are the ones that must really run.
+    """
+    return (
+        {c.id for c in delta.added}
+        | {after.id for _before, after in delta.modified}
+        | set(change.defects)
+    )
 
 
 # What the collection probe writes over a test file: unbalanced brackets and quotes,
@@ -466,72 +1212,297 @@ def _restore_handlers(previous: dict[int, object]) -> None:
             pass  # an un-reinstallable handler (set from C) stays ours: still restores
 
 
+def probe_targets(root: Path, cfg: Config, ids: set[str]) -> dict[str, set[str]]:
+    """The test files the collection probe overwrites for `ids`, in path order.
+
+    Each tracked test file naming one of `ids` maps to the ids of `ids` it names; a
+    file naming none of them is not probed. The gate records these paths in its report.
+    """
+    return {
+        rel: named & ids
+        for rel, named in _tokens_by_test_file(root, cfg).items()
+        if named & ids
+    }
+
+
+def _probe_token() -> str:
+    """A fresh token for one file of one batched probe: 128 random bits, so no
+    project's own output holds it by chance. Not derived from the file's path (a runner
+    that prints paths proves nothing). A module function so that tests can replace it.
+    """
+    return f"sddprobe{secrets.token_hex(16)}"
+
+
+# The shape of a `_probe_token`: the batch scans a run's output for it as bytes.
+_TOKEN_SHAPE = re.compile(rb"sddprobe[0-9a-f]{32}")
+
+
+def _poison(token: str) -> bytes:
+    """What the batched probe writes over a test file: `_UNLOADABLE`'s shape, with
+    `token` on the offending line, so a runner that quotes the line it cannot parse
+    prints the token."""
+    return (
+        b")]}>'\"`(((<<sdd collection probe "
+        + token.encode("ascii")
+        + b": this file must fail to load\n"
+    )
+
+
+@dataclass
+class _Original:
+    """A test file's bytes and permission bits, taken before the probe touches it."""
+
+    data: bytes
+    mode: int
+
+
+def _snapshot(path: Path) -> _Original:
+    return _Original(path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+
+
+def _matches(path: Path, original: _Original) -> bool:
+    """True when `path` holds exactly `original`'s bytes and mode."""
+    try:
+        return (
+            path.read_bytes() == original.data
+            and stat.S_IMODE(path.stat().st_mode) == original.mode
+        )
+    except OSError:
+        return False
+
+
+def _restore(root: Path, rel: str, original: _Original) -> None:
+    """Put back a probed file's bytes and mode, and prove it (SddError if it did not
+    hold): the gate must never leave a test file changed. A file that already holds
+    them is left alone, so a read-only file whose overwrite failed (before any byte
+    was written) does not turn that error into a failed restore."""
+    path = root / rel
+    if _matches(path, original):
+        return
+    try:
+        path.write_bytes(original.data)
+        if stat.S_IMODE(path.stat().st_mode) != original.mode:
+            path.chmod(original.mode)  # the test command changed it
+    except OSError:
+        pass  # judged just below
+    if not _matches(path, original):
+        raise SddError(f"could not restore {rel} after the collection probe")
+
+
+# The signals that may interrupt a restore: Ctrl-C, a Bash timeout, a closed terminal.
+_INTERRUPTING = tuple(
+    getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)
+)
+
+
+def _restore_all(root: Path, files: list[tuple[str, _Original]]) -> None:
+    """Restore every file of `files`, whatever arrives meanwhile.
+
+    A second signal (or a second Ctrl-C) during the restore must not leave the rest
+    overwritten. Where `signal.pthread_sigmask` exists, SIGINT, SIGTERM and SIGHUP are
+    blocked for the loop, so they are delivered only when it ends. Not every platform
+    has the mask and not every interruption is a signal, so each file's restore also
+    catches anything (`BaseException`), tries that file once more, and goes on to the
+    next. Afterwards: if a file is still not restored, SddError names every such file
+    and the `git checkout` that recovers them (and claims no restoration); otherwise
+    the first interruption caught (a deferred signal included) is raised again, so the
+    caller still stops, with every file verified restored.
+    """
+    blocked = None
+    mask = getattr(signal, "pthread_sigmask", None)
+    if mask is not None and _INTERRUPTING:
+        try:
+            blocked = mask(signal.SIG_BLOCK, _INTERRUPTING)
+        except (OSError, ValueError):
+            blocked = None  # not settable here: the per-file catch still holds
+    interruption: BaseException | None = None
+    left: list[str] = []
+    for rel, original in files:
+        for attempt in (1, 2):
+            try:
+                _restore(root, rel, original)
+                break
+            except SddError:
+                if attempt == 2:
+                    left.append(rel)
+            except BaseException as exc:  # noqa: BLE001 - a signal must not stop the loop
+                interruption = interruption or exc
+                if attempt == 2:
+                    left.append(rel)
+    if blocked is not None:
+        try:
+            # A signal that arrived during the loop is delivered here, as it unblocks.
+            mask(signal.SIG_SETMASK, blocked)
+        except BaseException as exc:  # noqa: BLE001
+            interruption = interruption or exc
+    if left:
+        paths = " ".join(left)
+        raise SddError(
+            f"could not restore {paths} after the collection probe; "
+            f"recover with: git checkout -- {paths}"
+        ) from None
+    if interruption is not None:
+        raise interruption
+
+
+def _run_probe_command(root: Path, cfg: Config, what: str) -> subprocess.CompletedProcess[bytes]:
+    """One run of the test command for the probe, output captured. `what` names the
+    run in the error when the command cannot be started."""
+    try:
+        # subprocess.run kills the child when an exception (ours) interrupts it.
+        return subprocess.run(cfg.test_command, shell=True, cwd=root, capture_output=True)
+    except OSError as exc:
+        raise SddError(f"cannot run the test command while probing {what}: {exc}") from None
+
+
+def _probe_one_at_a_time(root: Path, cfg: Config, rels: list[str]) -> set[str]:
+    """Overwrite each file of `rels` in turn with `_UNLOADABLE` for one run of the test
+    command; return the files whose corruption left the command passing (not run)."""
+    unrun: set[str] = set()
+    for rel in rels:
+        original = _snapshot(root / rel)
+        try:
+            (root / rel).write_bytes(_UNLOADABLE)
+            done = _run_probe_command(root, cfg, rel)
+        except OSError as exc:
+            raise SddError(f"cannot overwrite {rel} for the collection probe: {exc}") from None
+        finally:
+            _restore_all(root, [(rel, original)])  # whatever happened above
+        if done.returncode == 0:
+            unrun.add(rel)
+    return unrun
+
+
+def _probe_in_batches(root: Path, cfg: Config, rels: list[str], say) -> list[str]:
+    """The batched rounds: return the files of `rels` the command's output did not prove.
+
+    Every file is overwritten at once with `_poison` of a token of its own. Each round
+    runs the test command once; when it exits non-zero, a file whose token is in the
+    captured output (stdout and stderr) is proven read, and is restored. The rest stay
+    overwritten for the next round (many runners stop at the first error). The rounds
+    end when every file is proven or a round proves none. A round that exits 0 proves
+    none, even when tokens appear in its output: the command read those files yet
+    passed, which only the one-at-a-time probe can judge (and with nothing failing, the
+    files still overwritten may also be ones it never reads). Each round costs one run
+    and, but for the last, proves at least one file, so with the one-at-a-time probe of
+    what is left the whole costs at most one run more than probing every file alone.
+    Every overwritten file is restored on the way out, whatever happens.
+    """
+    originals = {rel: _snapshot(root / rel) for rel in rels}
+    tokens = {rel: _probe_token().encode("ascii") for rel in rels}
+    if not all(_TOKEN_SHAPE.fullmatch(t) for t in tokens.values()):
+        raise SddError("the collection probe drew a token of the wrong shape")
+    if len(set(tokens.values())) != len(tokens):
+        raise SddError("the collection probe drew the same token twice; run it again")
+    overwritten: list[str] = []
+    left = list(rels)
+    try:
+        for rel in rels:
+            overwritten.append(rel)  # first, so a partial write is restored too
+            try:
+                (root / rel).write_bytes(_poison(tokens[rel].decode("ascii")))
+            except OSError as exc:
+                raise SddError(f"cannot overwrite {rel} for the collection probe: {exc}") from None
+        round_no = 0
+        while left:
+            round_no += 1
+            done = _run_probe_command(root, cfg, f"{len(left)} files together")
+            proven = []
+            if done.returncode != 0:
+                # One scan of each stream for anything token-shaped, as bytes: no copy
+                # or decode of the output, however long, and no pass per token.
+                seen = set(_TOKEN_SHAPE.findall(done.stdout))
+                seen.update(_TOKEN_SHAPE.findall(done.stderr))
+                proven = [rel for rel in left if tokens[rel] in seen]
+            say(
+                f"collection probe round {round_no}: {len(left)} test files overwritten, "
+                f"test command exit {done.returncode}, {len(proven)} proven read by "
+                "their token in its output"
+            )
+            if not proven:
+                break
+            # Still listed as overwritten until restored, so the `finally` covers them.
+            _restore_all(root, [(rel, originals[rel]) for rel in proven])
+            for rel in proven:
+                overwritten.remove(rel)
+            left = [rel for rel in left if rel not in proven]
+    finally:
+        _restore_all(root, [(rel, originals[rel]) for rel in overwritten])
+    return left
+
+
 def probe_collection(
-    root: Path, cfg: Config, spec: Spec, announce=None
-) -> tuple[list[str], list[str]]:
-    """The collection probe of gate check 2: `(findings, probed paths)`.
+    root: Path, cfg: Config, ids: set[str], announce=None, batched: bool = False
+) -> list[str]:
+    """The collection probe of gate check 2: its findings.
 
     Check 2 counts a criterion as covered when a test file names it, but a file the
     test command never runs (a wrong name for the runner, a note under the test globs)
-    covers nothing. So each tracked test file naming one of the spec's criteria is, in
-    turn, overwritten in place with `_UNLOADABLE` while the test command runs, and the
-    command must then exit non-zero. A file whose corruption leaves the command passing
-    is a finding, and the criteria named only in such files count as uncovered (added
-    after the file findings, in spec order). The original bytes are restored in a
-    `finally`, and the restore is verified by hash (SddError if it did not hold).
+    covers nothing. The probe runs on the tracked test files naming one of `ids` (the
+    criteria a change touched: for a backfill, its derived criteria; for verify-all,
+    every criterion). One at a time (the default), each such file is, in turn,
+    overwritten in place with `_UNLOADABLE` while the test command runs, and the
+    command must then exit non-zero: one whole-suite run per file. `batched` (a
+    backfill's gate, verify-all) first runs `_probe_in_batches`, which proves files
+    read from the command's output, and then probes one at a time only the files it
+    did not prove (how many runs that takes depends on the runner), so the findings
+    are those of the one-at-a-time probe. A file whose corruption leaves the command
+    passing is a finding, and the ids of `ids` named only in such files count as
+    uncovered (added after the file findings, in area then number order). Every file's
+    bytes and mode are restored in a `finally` by `_restore_all`, which a second
+    signal cannot cut short, and the restore is verified (SddError naming each file
+    left overwritten and the `git checkout` that recovers it, if it did not hold).
     The caller runs this only on a clean tree whose test command passes, so a
-    non-zero exit can only come from the corrupted file.
+    non-zero exit can only come from the corrupted files.
     For the probe's duration SIGTERM and SIGHUP raise instead of killing the process,
-    so the restore still runs (then SddError, "interrupted"); the previous handlers
-    are put back afterwards. SIGKILL cannot be caught, so before the first overwrite
-    `announce` (when given) receives one line naming the files and the
-    `git checkout` that recovers them.
+    so the restore still runs (then SddError, "interrupted"); SIGINT's
+    KeyboardInterrupt passes through the same `finally`; the previous handlers are put
+    back afterwards. SIGKILL cannot be caught, so before the first overwrite `announce`
+    (when given) receives one line naming the files, how they are overwritten, and the
+    `git checkout` that recovers them; the batched probe also announces each round and
+    the fallback.
     """
-    by_file = _criteria_by_test_file(root, cfg, spec)
-    if by_file and announce is not None:
-        paths = " ".join(by_file)
-        announce(
-            f"collection probe: overwriting in turn {paths}; "
+    by_file = probe_targets(root, cfg, ids)
+    say = announce if announce is not None else (lambda _line: None)
+    rels = list(by_file)
+    if rels:
+        paths = " ".join(rels)
+        how = (
+            f"overwriting {len(rels)} test files together, then one at a time any the "
+            f"output does not prove read: {paths}"
+            if batched
+            else f"overwriting in turn {paths}"
+        )
+        say(
+            f"collection probe: {how}; "
             f"if this gate is killed, recover them with: git checkout -- {paths}"
         )
-    findings: list[str] = []
-    run_ids: set[str] = set()
-    unrun_ids: set[str] = set()
     previous = _trap_termination()
     try:
-        for rel, ids in by_file.items():
-            path = root / rel
-            original = path.read_bytes()
-            digest = hashlib.sha256(original).hexdigest()
-            try:
-                path.write_bytes(_UNLOADABLE)
-                # subprocess.run kills the child when an exception (ours) interrupts it.
-                done = subprocess.run(
-                    cfg.test_command, shell=True, cwd=root, capture_output=True
-                )
-            except OSError as exc:
-                raise SddError(
-                    f"cannot run the test command while probing {rel}: {exc}"
-                ) from None
-            finally:
-                # Restore whatever happened above, and prove it: the gate must never
-                # leave a test file changed.
-                path.write_bytes(original)
-                if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                    raise SddError(f"could not restore {rel} after the collection probe")
-            if done.returncode == 0:
-                findings.append(f"{rel} names criteria but the test command does not run it")
-                unrun_ids |= ids
-            else:
-                run_ids |= ids
+        if batched and rels:
+            rels = _probe_in_batches(root, cfg, rels, say)
+            if rels:
+                say(f"collection probe: probing one at a time: {' '.join(rels)}")
+        unrun = _probe_one_at_a_time(root, cfg, rels)
     except _Terminated as exc:
-        # Caught here, not per file, so a signal between two files is handled too;
-        # the inner `finally` has already restored the file being probed.
+        # Caught here, not per file, so a signal between two files is handled too.
+        # Reaching here means every overwritten file was verified restored: had one
+        # not been, `_restore_all` would have raised SddError naming it instead.
         raise SddError(f"interrupted by signal {exc.args[0]}; test files restored") from None
     finally:
         _restore_handlers(previous)
-    findings += [ac for ac in spec.ac_ids if ac in unrun_ids and ac not in run_ids]
-    return findings, list(by_file)
+    findings = [
+        f"{rel} names criteria but the test command does not run it"
+        for rel in by_file
+        if rel in unrun
+    ]
+    run_ids = set().union(*(named for rel, named in by_file.items() if rel not in unrun))
+    unrun_ids = set().union(*(named for rel, named in by_file.items() if rel in unrun))
+    findings += [
+        f"{ac} is named only by test files the test command does not run"
+        for ac in sorted(unrun_ids - run_ids, key=_id_key_str)
+    ]
+    return findings
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -573,7 +1544,7 @@ def _names_ac(root: Path, commit: str, rel: str) -> bool:
     done = _git(root, "show", f"{commit}:{rel}")
     if done.returncode != 0:
         return False  # not a blob at that commit (e.g. a submodule): names nothing
-    return bool(_ANY_AC_RE.search(done.stdout.decode("utf-8", errors="ignore")))
+    return bool(TOKEN_RE.search(done.stdout.decode("utf-8", errors="ignore")))
 
 
 def is_sdd_state(rel: str) -> bool:
@@ -613,7 +1584,7 @@ def _test_commit_paths(root: Path, base: str, head: str) -> set[str]:
 def implementer_owns(root: Path, base: str, head: str, rel: str) -> bool:
     """Whether the test path `rel` is the implementer's own, so it may change it.
 
-    A test that did not exist at the feature `base` and that no `test(` commit in
+    A test that did not exist at the change's `base` and that no `test(` commit in
     `base..head` has touched was added by the implementer itself: nobody else can
     change it (the test writer's tree may never contain it), so barring the
     implementer too would freeze it for good.
@@ -621,96 +1592,370 @@ def implementer_owns(root: Path, base: str, head: str, rel: str) -> bool:
     return not _exists_at(root, base, rel) and rel not in _test_commit_paths(root, base, head)
 
 
-def check_branch(
+def licensed_ids(delta: Delta, change: Change) -> set[str]:
+    """The ids whose existing tests a change's test writer may change.
+
+    A criterion the delta modifies (by its id before the change, the text the old
+    tests were written to) or removes, and a criterion a `## Defects` entry names (its
+    tests may have been asserting the faulty behaviour). An added criterion licenses
+    nothing: no test that existed at the base can be about it.
+    """
+    return (
+        {before.id for before, _after in delta.modified}
+        | {c.id for c in delta.removed}
+        | set(change.defects)
+    )
+
+
+def _ids_at(root: Path, commit: str, rel: str) -> set[str]:
+    """The criterion ids `rel` names at `commit` (empty when it is not a blob there)."""
+    done = _git(root, "show", f"{commit}:{rel}")
+    if done.returncode != 0:
+        return set()
+    text = done.stdout.decode("utf-8", errors="ignore")
+    return {f"AC-{m.group(1)}-{m.group(2)}" for m in TOKEN_RE.finditer(text)}
+
+
+# The whole of an annotation line (§7.5): optional whitespace, one line-comment marker
+# (`#`, `//`, `--`, `;`, `%`), then one or more criterion tokens separated by spaces or
+# commas, then optional whitespace. Nothing else may be on the line, so a block
+# comment (`/*`, `--[[`) or a preprocessor line (`#if 0 // AC-x-1`) never qualifies:
+# either could switch code off. Known remaining gap: such a line added inside a
+# multi-line string literal changes that string.
+_ANNOTATION_RE = re.compile(
+    rf"[ \t]*(?:#|//|--|;|%)[ \t]*{TOKEN_RE.pattern}(?:[ \t,]+{TOKEN_RE.pattern})*[ \t]*"
+)
+# A unified-diff hunk header: old start[,count] and new start[,count].
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def _is_annotation(diff: str) -> bool:
+    """Whether a zero-context diff of one path only adds comment lines naming a criterion.
+
+    The parse is strict about structure, so nothing can hide in it:
+
+    - rows are split on `\n` only, as git writes them. `str.splitlines` would also
+      split on `\r`, `\x0b`, `\x0c`, `\x1c`, `\x85` and U+2028, making the rest of
+      one added git line a row of its own. Here such a character stays inside its
+      row, where `_ANNOTATION_RE` refuses it (a bare `\r` is a newline to Python, so
+      the rest of the line would run). One `\r` at the very end of an added row is
+      dropped first, so annotating a CRLF file still qualifies;
+    - the diff must open with exactly the four header rows of an ordinary content
+      change (`diff --git`, `index`, `---`, `+++`), so a mode change, a binary file,
+      a creation or a deletion refuses;
+    - every later row must be a hunk header or be counted by one, plus a
+      `\\ No newline at end of file` marker straight after a counted row. A stray
+      row, header-like or not, refuses: nothing is ever skipped.
+
+    A hunk that deletes a line refuses, as does any added row that is not wholly an
+    annotation line (`_ANNOTATION_RE`), and a diff that adds nothing.
+    """
+    rows = diff.split("\n")
+    if rows and rows[-1] == "":
+        rows.pop()  # the newline that ends the last row
+    header = ("diff --git ", "index ", "--- ", "+++ ")
+    if len(rows) < len(header) or not all(
+        row.startswith(tag) for row, tag in zip(rows, header)
+    ):
+        return False
+    added, i = 0, len(header)
+    while i < len(rows):
+        hunk = _HUNK_RE.match(rows[i])
+        i += 1
+        if not hunk:
+            return False  # a row outside any hunk
+        old_count = int(hunk.group(1) if hunk.group(1) is not None else 1)
+        new_count = int(hunk.group(2) if hunk.group(2) is not None else 1)
+        if old_count or not new_count:
+            return False  # a deleted (or replaced) line, or a hunk that adds nothing
+        for _ in range(new_count):
+            if i >= len(rows):
+                return False  # a truncated hunk: refuse rather than guess
+            row = rows[i]
+            i += 1
+            if row.endswith("\r"):
+                row = row[:-1]  # a CRLF file's line ending, at most one
+            if not row.startswith("+") or not _ANNOTATION_RE.fullmatch(row[1:]):
+                return False
+            added += 1
+            if i < len(rows) and rows[i] == "\\ No newline at end of file":
+                i += 1
+    return added > 0
+
+
+def _annotation_diff(root: Path, *args: str) -> bool:
+    """Run a git diff command (zero context, no renames) and judge it (`_is_annotation`).
+
+    `--literal-pathspecs` keeps a path holding `*` or `[` from being read as a glob.
+    A failing command is no annotation.
+    """
+    done = _git(root, "--literal-pathspecs", *args)
+    if done.returncode != 0:
+        return False
+    # Latin-1 maps every byte to one code point: it cannot raise, it never merges or
+    # invents a `\n`, and a non-ASCII byte can only become a character the ASCII-only
+    # annotation pattern refuses. (UTF-8 with `replace` would rewrite the very bytes
+    # being judged.)
+    return _is_annotation(done.stdout.decode("latin-1"))
+
+
+def annotation_only(root: Path, commit: str, rel: str) -> bool:
+    """True when `commit`'s diff to `rel` only adds comment lines naming a criterion.
+
+    The commit's diff deletes no line of `rel`, and every line it adds holds nothing
+    but a line-comment marker (`#`, `//`, `--`, `;` or `%`) followed by criterion
+    tokens separated by spaces or commas (`_ANNOTATION_RE`). A deletion, a rename (seen here as a deletion: renames are not
+    followed), a mode change, a merge commit (whose plain diff is empty) or a commit
+    that does not touch `rel` is not an annotation. External diff drivers and textconv
+    are off, so the diff is git's own. This is the backfill licence (§8.3).
+    """
+    return _annotation_diff(
+        root, "diff-tree", "--no-commit-id", "-p", "-U0", "--no-renames", "--no-ext-diff",
+        "--no-textconv", "--root", commit, "--", rel,
+    )
+
+
+def _licensed_path(
     root: Path,
-    cfg: Config,
-    role: str,
-    start: str,
-    head: str,
-    feature: str | None = None,
-    base: str | None = None,
+    base: str,
+    rel: str,
+    licensed: set[str],
+    change: Change,
+    cache: dict[str, set[str]],
+) -> bool:
+    """Whether test path `rel`, which existed at `base`, is one the change may alter.
+
+    At the base it named an id in `licensed` (read at the base, so adding a token
+    first licenses nothing), or it is listed under the note's `## Other tests that
+    change`. The backfill annotation licence is the caller's, since it is per commit.
+    `cache` holds each path's ids at `base`, so a file many commits touch is read once.
+    """
+    if rel in change.other_tests:
+        return True
+    if rel not in cache:
+        cache[rel] = _ids_at(root, base, rel)
+    return bool(cache[rel] & licensed)
+
+
+def _tree_entries(root: Path, commit: str | None) -> dict[str, str]:
+    """Every path in `commit`'s tree -> `<mode> <object id>` (empty for None)."""
+    if commit is None:
+        return {}
+    done = _git(root, "ls-tree", "-r", "-z", "--full-tree", commit)
+    if done.returncode != 0:
+        raise SddError(f"git ls-tree failed in {root}: {done.stderr.decode().strip()}")
+    entries: dict[str, str] = {}
+    for record in done.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+        if record:
+            meta, _, path = record.partition("\t")
+            mode, _kind, oid = meta.split()
+            entries[path] = f"{mode} {oid}"
+    return entries
+
+
+def _unclean_merge_paths(
+    root: Path, merge: str, first: str, second: str
+) -> list[tuple[str, bool]]:
+    """The paths a two-parent merge did not resolve cleanly: `(path, discards)`, sorted.
+
+    For each path in the result or either parent, with a = the first parent's entry,
+    c = the second's, base = their merge base's and r = the result's (mode and blob
+    id; absent is a value too), the path is clean only when both sides agree and the
+    result takes them (a == c == r), or one side left it as the merge base had it and
+    the result takes the other side (a == base, r == c; or c == base, r == a). Any
+    other path is listed. `discards` is true when the result is absent or equals one
+    of a, c or base: it throws a change away rather than making a new resolution.
+    `git diff-tree -c` lists only paths whose result differs from every parent, so it
+    misses a result that silently takes the older side; this sees those too.
+    """
+    found = _git(root, "merge-base", first, second)
+    base = found.stdout.decode().strip() if found.returncode == 0 else None
+    trees = [_tree_entries(root, ref) for ref in (first, second, base, merge)]
+    unclean: list[tuple[str, bool]] = []
+    for path in sorted(set(trees[0]) | set(trees[1]) | set(trees[3])):
+        a, c, b, r = (tree.get(path) for tree in trees)
+        if (a == c and r == a) or (a == b and r == c) or (c == b and r == a):
+            continue
+        unclean.append((path, r is None or r in (a, c, b)))
+    return unclean
+
+
+def _require_base(root: Path, change: Change) -> str:
+    """The full sha of the change's `base:`; SddError when it has none or it is unknown."""
+    if not change.base:
+        # A draft sdd:migrate laid out has none until sdd:spec picks it up and places
+        # its criteria: say so, since its status still reads `draft`.
+        raise SddError(
+            f"change {change.name!r} has no `base:` in its note; sdd:spec writes it "
+            "when it places the change's criteria"
+        )
+    return _require_commit(root, change.base)
+
+
+def _gate_base(root: Path, change: Change, base: str | None) -> str:
+    """The full sha the gate measures `change` from: always the note's base.
+
+    Any other base changes what the gate judges. A later one leaves earlier commits
+    unchecked. An earlier one makes a test file added between it and the note's base
+    look like the implementer's own (check 3 protects only tests that existed at the
+    base), lowers the `next` the id rules hold numbers to, and licenses criteria that
+    other changes modified in between. So a `base` given explicitly is accepted only
+    when it names the same commit (a branch, a tag or a short sha is fine); anything
+    else is SddError saying what is required.
+    """
+    note_base = _require_base(root, change)
+    if base is not None and _require_commit(root, base) != note_base:
+        raise SddError(
+            f"--base must name the note's base {note_base} (or be left out); "
+            f"{base!r} names another commit"
+        )
+    return note_base
+
+
+def _search_base(root: Path, change: Change, base: str | None) -> str:
+    """The full sha `unfinished` searches back to: the note's base or an ancestor of it.
+
+    `unfinished` only looks for the newest boundary commit after the base, so an
+    earlier base lets the search go back further and can hide nothing; a later one
+    could skip the boundary a dead run left work after. Anything else is SddError
+    saying what is required.
+    """
+    note_base = _require_base(root, change)
+    if base is None:
+        return note_base
+    sha = _require_commit(root, base)
+    earlier = _git(root, "merge-base", "--is-ancestor", sha, note_base).returncode == 0
+    if sha != note_base and not earlier:
+        raise SddError(
+            f"--base must name the note's base {note_base} or an ancestor of it "
+            f"(or be left out); {base!r} names neither"
+        )
+    return sha
+
+
+def check_branch(
+    root: Path, cfg: Config, change: Change, role: str, start: str, head: str
 ) -> list[str]:
     """Gate check 3, branch form: what `role` changed that it may not, in `start..head`.
 
+    The run checks each agent's branch with this before merging it, so a breach can
+    still be repaired rather than fail at the gate; `check_history` is the authority.
+    Who owns a test is decided against the change's `base:`.
+
     implementer: test paths that existed at `start` and were modified, deleted or
-    renamed (a rename reports the old path; added tests are fine), except, when
-    `base` is given, tests the implementer owns (`implementer_owns`). Also, every test
-    path added or modified whose content at `head` names any `AC-<feature>-<n>`
-    token, reported as "<path> names an acceptance criterion (only the test
-    writer's tests may)": a test written beside the code must not be what covers
-    a criterion. And every changed path under `.sdd/` or `docs/sdd/` (`is_sdd_state`).
-    test-writer: every changed path that is not a test path (both sides of a rename).
-    When `feature` and `base` are both given, also every test path that existed at
-    `base` and was modified, deleted or renamed, unless the feature's spec declares
-    behaviour that changes: the rule `check_history` applies, checked here per branch
-    so the run can still repair it rather than fail at the gate.
+    renamed (a rename reports the old path; added tests are fine), except tests the
+    implementer owns (`implementer_owns`). Also every test path added or modified whose
+    content at `head` names any criterion token, reported as "<path> names an
+    acceptance criterion (only the test writer's tests may)": a test written beside the
+    code must not be what covers a criterion.
+    test-writer: every changed path that is not a test path (both sides of a rename),
+    and every test path that existed at the change's base and was modified, deleted or
+    renamed, unless the change licenses it (`_licensed_path`, against `licensed_ids` of
+    the delta from the base to `head`) or, for the change named `backfill` only, the
+    branch's whole diff to it only adds annotation lines (the `annotation_only` shape).
+    Both roles: every changed path under `.sdd/` or `docs/sdd/` (`is_sdd_state`), so
+    neither may touch the specification, the change note or the run's records.
     `head` must descend from `start`; otherwise the single finding says so, because
-    the diff would then include unrelated work. Unknown refs or roles raise SddError.
+    the diff would then include unrelated work. Unknown refs or roles, and a change
+    with no `base:`, raise SddError.
     """
     if role not in ("implementer", "test-writer"):
         raise SddError(f"unknown role {role!r} (implementer | test-writer)")
     start_sha, head_sha = _require_commit(root, start), _require_commit(root, head)
-    base_sha = _require_commit(root, base) if base else None
+    base_sha = _require_base(root, change)
     if _git(root, "merge-base", "--is-ancestor", start_sha, head_sha).returncode != 0:
         return [f"{head} does not descend from {start}"]
-    # Only the test writer with both arguments is held to the base rule.
-    spec = load_spec(root, feature) if role == "test-writer" and feature and base_sha else None
+    # Only the test writer is held to the licence, so only it needs the delta.
+    licensed = (
+        licensed_ids(compute_delta(root, base_sha, head_sha), change)
+        if role == "test-writer"
+        else set()
+    )
+    who = "implementer" if role == "implementer" else "test writer"
+    base_ids: dict[str, set[str]] = {}  # `_licensed_path`'s cache
     found: set[str] = set()
     for status, paths in _name_status(root, start_sha, head_sha):
         old, new = paths[0], paths[-1]  # equal unless renamed or copied
+        found.update(
+            f"{p} is SDD state (the {who} may not change it)" for p in paths if is_sdd_state(p)
+        )
         if role == "implementer":
             # Anything but an add touches a path that existed at start (old path first).
             if status != "A" and is_test_path(cfg, old):
-                if base_sha is None or not implementer_owns(root, base_sha, head_sha, old):
+                if not implementer_owns(root, base_sha, head_sha, old):
                     found.add(old)
             # The path as it stands at head (a rename's new side); deletions have none.
             if status != "D" and is_test_path(cfg, new) and _names_ac(root, head_sha, new):
                 found.add(f"{new} names an acceptance criterion (only the test writer's tests may)")
-            found.update(
-                f"{p} is SDD state (the implementer may not change it)"
-                for p in paths
-                if is_sdd_state(p)
-            )
-        else:
-            found.update(p for p in paths if not is_test_path(cfg, p))
-            if (
-                spec is not None
-                and not spec.changes_behaviour
-                and status != "A"
-                and is_test_path(cfg, old)
-                and _exists_at(root, base_sha, old)
-            ):
-                found.add(
-                    f"{old} existed at the feature base (the spec lists no behaviour that changes)"
-                )
+            continue
+        found.update(p for p in paths if not is_test_path(cfg, p) and not is_sdd_state(p))
+        if status == "A" or not is_test_path(cfg, old) or not _exists_at(root, base_sha, old):
+            continue  # not a test that existed at the base: the test writer's own to change
+        if _licensed_path(root, base_sha, old, licensed, change, base_ids):
+            continue
+        # Backfill annotates existing tests; here judged on the branch's whole diff.
+        if change.name == "backfill" and status == "M" and _annotation_diff(
+            root, "diff", "-U0", "--no-renames", "--no-ext-diff", "--no-textconv",
+            start_sha, head_sha, "--", old,
+        ):
+            continue
+        found.add(f"{old} (existed at the change's base and the change does not license it)")
     return sorted(found)
 
 
 def check_history(
-    root: Path, cfg: Config, spec: Spec, base: str, head: str
-) -> tuple[list[str], list[str]]:
-    """Gate check 3, history form: `(violations, allowed)` over the commits of `base..head`.
+    root: Path, cfg: Config, change: Change, base: str, head: str, delta: Delta | None = None
+) -> list[str]:
+    """Gate check 3, history form: its findings over the commits of `base..head`.
 
-    A non-merge commit whose subject does not start `test(` that modifies, deletes or
-    renames a test path is a violation, unless the path did not exist at `base` and no
-    `test(` commit in the range touches it (the implementer's own test, see
-    `implementer_owns`); a `test(` commit doing so to a path that
-    existed at `base` is allowed when the spec declares changing behaviour, else a
-    violation. Entries read `<sha7> <path>` (old path for renames).
-    A merge commit is checked on its result: any test path whose merged content
-    differs from every parent (`git diff-tree -c`) is a violation, reported
-    `<sha7> <path> (changed in merge)`; a clean merge that only brings in a branch's
-    files reports nothing (the branch's own commits are checked individually).
-    `head` must descend from `base`; otherwise the single violation says so.
+    `base` is the change's base (the gate passes the note's `base:`); the licence is
+    `licensed_ids` of the delta from `base` to `head` (`delta`, when the caller has
+    already computed it, else computed here). Per non-merge commit, per test
+    path it modifies, deletes or renames (the old path, for a rename):
+
+    - a commit whose subject does not start `test(<change>):` is a finding, unless the
+      path did not exist at `base` and no `test(` commit in the range touches it (the
+      implementer's own test, see `implementer_owns`);
+    - a `test(<change>):` commit may change a path that did not exist at `base` (the
+      test writer's own); one that did is a finding unless `_licensed_path` holds or,
+      for the change named `backfill` only, the commit is `test(backfill):` and
+      `annotation_only` holds for it and the path.
+
+    Findings read `<sha7> <path> (<why>)`. Merge commits:
+
+    - a parent that does not descend from `base` is a finding, `<sha7> merges
+      <parent7>, which does not descend from the base`: its history is unseen;
+    - more than two parents is a finding, `<sha7> merges <n> parents (octopus merge)`;
+    - otherwise every test path the merge did not resolve cleanly
+      (`_unclean_merge_paths`, a three-way comparison of blob ids) is judged as if the
+      merge commit had modified it, by its subject, under the rules above, reported
+      `(changed in merge)`. A path that did not exist at `base` and that the merge
+      drops or reverts is always a finding, `(dropped or reverted in merge)`. A clean
+      merge reports nothing: the branch's own commits are checked individually.
+
+    Where `.sdd/config.toml` existed at `base`, every commit in the range that changes it
+    is a finding (narrowed test globs would hide a test from `cfg`, read at HEAD);
+    where it did not, its creation is not. The id rules (`check_ids`: the working
+    tree, which the gate requires to be HEAD, against `base`) follow. `head` must
+    descend from `base`; otherwise the single finding says so.
     """
     base_sha, head_sha = _require_commit(root, base), _require_commit(root, head)
     if _git(root, "merge-base", "--is-ancestor", base_sha, head_sha).returncode != 0:
-        return [f"{head} does not descend from {base}"], []
+        return [f"{head} does not descend from {base}"]
     revs = _git(root, "rev-list", "--parents", "--reverse", f"{base_sha}..{head_sha}")
     if revs.returncode != 0:
         raise SddError(f"git rev-list failed in {root}: {revs.stderr.decode().strip()}")
-    violations: list[str] = []
-    allowed: list[str] = []
+    if delta is None:
+        delta = compute_delta(root, base_sha, head_sha)
+    licensed = licensed_ids(delta, change)
+    own_prefix = f"test({change.name}):"
+    # Where the config existed at the base, it may not change in the range: narrowing
+    # `test_globs` would take an existing test out of this check's sight, since `cfg`
+    # is read from HEAD. A project's first change may create it.
+    guard_config = _exists_at(root, base_sha, CONFIG_PATH)
+    config_finding = f"{CONFIG_PATH} (changed after the base, where it existed)"
+    base_ids: dict[str, set[str]] = {}  # `_licensed_path`'s cache
+    findings: list[str] = []
     # Paths any test( commit touched, for the implementer-owned rule below. Over the
     # whole range, not "so far": a test the test writer has extended is never again
     # the implementer's alone, whichever came first.
@@ -718,54 +1963,166 @@ def check_history(
     for line in revs.stdout.decode().splitlines():
         sha, *parents = line.split()
         if len(parents) > 1:
-            merged = _git(root, "diff-tree", "-c", "--no-commit-id", "--name-only", "-r", "-z", sha)
-            if merged.returncode != 0:
-                raise SddError(f"git diff-tree failed in {root}: {merged.stderr.decode().strip()}")
-            for path in merged.stdout.decode("utf-8", errors="replace").split("\0"):
-                if path and is_test_path(cfg, path):
-                    violations.append(f"{sha[:7]} {path} (changed in merge)")
+            # A parent that does not descend from the base brings history no commit in
+            # base..head shows: its tree may carry an old version of a test, which
+            # `diff-tree -c` does not list because it equals that parent.
+            for parent in parents:
+                if _git(root, "merge-base", "--is-ancestor", base_sha, parent).returncode != 0:
+                    findings.append(
+                        f"{sha[:7]} merges {parent[:7]}, which does not descend from the base"
+                    )
+            if len(parents) > 2:
+                # Not judged path by path: three-way reasoning needs two sides.
+                findings.append(f"{sha[:7]} merges {len(parents)} parents (octopus merge)")
+                continue
+            subject = _git(root, "log", "-1", "--format=%s", sha).stdout.decode().strip()
+            is_test_commit = subject.startswith(own_prefix)
+            for path, discards in _unclean_merge_paths(root, sha, parents[0], parents[1]):
+                if path == CONFIG_PATH:
+                    if guard_config:
+                        findings.append(f"{sha[:7]} {config_finding}")
+                    continue
+                if not is_test_path(cfg, path):
+                    continue
+                existed_at_base = _exists_at(root, base_sha, path)
+                if not existed_at_base and discards:
+                    # A merge may never discard the test writer's (or anyone's) new test.
+                    findings.append(f"{sha[:7]} {path} (dropped or reverted in merge)")
+                    continue
+                # Otherwise judged as a commit that modified the path, by its subject.
+                if not is_test_commit:
+                    if existed_at_base or path in test_touched:
+                        findings.append(f"{sha[:7]} {path} (changed in merge)")
+                    continue
+                if not existed_at_base:
+                    continue  # this change's test writer resolving its own new test
+                if _licensed_path(root, base_sha, path, licensed, change, base_ids):
+                    continue
+                findings.append(f"{sha[:7]} {path} (changed in merge)")
             continue
         subject = _git(root, "log", "-1", "--format=%s", sha).stdout.decode().strip()
-        is_test_commit = subject.startswith("test(")
+        # Only this change's test writer is licensed; another change's `test(` commit
+        # is held to the implementer's rule.
+        is_test_commit = subject.startswith(own_prefix)
         # A non-merge commit in base..head always has a parent: `sha^`.
         for status, paths in _name_status(root, f"{sha}^", sha):
             old = paths[0]
+            if guard_config and CONFIG_PATH in paths:
+                findings.append(f"{sha[:7]} {config_finding}")
             if status == "A" or not is_test_path(cfg, old):
                 continue
-            entry = f"{sha[:7]} {old}"
             existed_at_base = _exists_at(root, base_sha, old)
             if not is_test_commit:
                 # The implementer's own test (added after the base, never touched by a
                 # test( commit) is the one test a non-test commit may change.
                 if existed_at_base or old in test_touched:
-                    violations.append(entry)
-            elif not existed_at_base:
-                continue  # the test-writer's own earlier test, not an existing one
-            elif spec.changes_behaviour:
-                allowed.append(entry)
-            else:
-                violations.append(entry)
-    return violations, allowed
+                    findings.append(f"{sha[:7]} {old} (not a {own_prefix} commit)")
+                continue
+            if not existed_at_base:
+                continue  # the test writer's own earlier test, not an existing one
+            if _licensed_path(root, base_sha, old, licensed, change, base_ids):
+                continue
+            # For the change named backfill, `is_test_commit` already means the subject
+            # starts `test(backfill):`, which the annotation licence requires.
+            if change.name == "backfill" and annotation_only(root, sha, old):
+                continue
+            findings.append(
+                f"{sha[:7]} {old} (existed at the base and the change does not license it)"
+            )
+    return findings + check_ids(root, base_sha)
 
 
-# Outcomes a sabotage entry may close with; the first three are settled, `survived` is not.
-_SETTLED_OUTCOMES = ("caught", "test-added", "equivalent")
+# Every outcome a sabotage-ledger entry may carry. `caught`, `test-added` and
+# `equivalent` (with a reason) are settled; `survived` (no kill test caught the edit)
+# and `unspecified` (the edit changed something observable that the specification
+# neither requires nor releases, §7.6) are not, and fail check 4.
+SABOTAGE_OUTCOMES = ("caught", "test-added", "equivalent", "survived", "unspecified")
 
 
-def check_sabotage(root: Path, feature: str) -> list[str]:
+def builds_nothing(delta: Delta, change: Change) -> bool:
+    """True when the contract asks for no chunk: no criterion added, modified or
+    removed and no defect, so at most `## Left open on purpose` lines changed.
+
+    Such a change gets a plan with no chunks and needs no sabotage ledger (design
+    §7.6, "Nothing to build"); the gate accepts both for it, and for no other contract.
+    """
+    return not (delta.added or delta.modified or delta.removed or change.defects)
+
+
+def built_paths(root: Path, cfg: Config, base: str, head: str) -> list[str]:
+    """Findings for a change that builds nothing: each path `base..head` touches that
+    matches a source or a test glob (`the contract has nothing to build, but <path>
+    changed`), in diff order; a rename yields both its paths.
+
+    The "nothing to build" exemption (no chunk, no ledger) is sound only while nothing
+    was built: a source or test edit on such a branch would otherwise reach the gate
+    with no chunk, no sabotage and no review behind it. The area files, the note, the
+    plan and the ledger match neither glob in a sound configuration.
+    """
+    globs = [_glob_regex(g) for g in cfg.source_globs + cfg.test_globs]
+    found: list[str] = []
+    for _status, paths in _name_status(root, base, head):
+        for rel in paths:
+            if any(g.fullmatch(rel) for g in globs):
+                found.append(f"the contract has nothing to build, but {rel} changed")
+    return found
+
+
+def backfill_source_paths(root: Path, cfg: Config, base: str, head: str) -> list[str]:
+    """Findings for the change named `backfill`: each path `base..head` touches that
+    matches a source glob and no test glob (`a backfill may not change source:
+    <path>`), in diff order; a rename yields both its paths.
+
+    The backfill tests the code as it stands (design §8.3): a source edit, by an
+    implementer's commit or by hand, could make a disputed test pass without the
+    operator's ruling. A path matching a test glob too is a test, judged by check 3.
+    """
+    sources = [_glob_regex(g) for g in cfg.source_globs]
+    found: list[str] = []
+    for _status, paths in _name_status(root, base, head):
+        for rel in paths:
+            if any(g.fullmatch(rel) for g in sources) and not is_test_path(cfg, rel):
+                found.append(f"a backfill may not change source: {rel}")
+    return found
+
+
+def _builds_nothing_on_disk(root: Path, change: str) -> bool:
+    """`builds_nothing` for `change` as it stands, measured from its note's base."""
+    note = load_change(root, change)
+    return builds_nothing(compute_delta(root, _require_base(root, note)), note)
+
+
+def check_sabotage(root: Path, change: str, nothing_to_build: bool | None = None) -> list[str]:
     """Gate check 4: the sabotage ledger's open entries, in file order.
 
-    An entry is open when its outcome is `survived`, when it is `equivalent` with an
-    empty (or blank) `reason`, or when the outcome is none of the four known values
-    (an unrecognised outcome must not read as settled). A missing ledger yields the
-    single string `sabotage.json missing` and an empty `entries` list the single
-    string `sabotage.json has no entries`. Each chunk ticked in plan.md with no entry
-    adds `chunk <C> has no sabotage ledger entry`. A ledger that is not valid JSON, has no
+    An entry is open when its outcome is `survived` or `unspecified` (`<id>
+    (survived)`, `<id> (unspecified)`), when it is `equivalent` with an empty or blank
+    `reason` (`<id> (equivalent with no reason)`), or when the outcome is not one of
+    `SABOTAGE_OUTCOMES` (`<id> (unknown outcome '<outcome>')`: an unrecognised outcome
+    must not read as settled). A missing ledger yields the single string
+    `sabotage.json missing` and an empty `entries` list the single string
+    `sabotage.json has no entries`. Each chunk ticked in plan.md with no entry adds
+    `chunk <C> has no sabotage ledger entry`. A ledger that is not valid JSON, has no
     `entries` list or holds a non-object entry is a configuration error (SddError).
+
+    One exception: a plan with no chunks for a contract that builds nothing
+    (`builds_nothing`) planted nothing, so a missing or empty ledger is no finding.
+    `nothing_to_build` is that judgement when the caller has the delta already; None
+    computes it from disk, and only when the plan has no chunks.
     """
-    path = _feature_dir(root, feature) / "sabotage.json"
+    path = _change_dir(root, change) / "sabotage.json"
+    plan = load_plan(root, change)
+
+    def exempt() -> bool:
+        """The ledger may be missing or empty: a chunkless plan, nothing to build."""
+        if plan is None or plan.chunks:
+            return False
+        if nothing_to_build is not None:
+            return nothing_to_build
+        return _builds_nothing_on_disk(root, change)
+
     if not path.is_file():
-        return ["sabotage.json missing"]
+        return [] if exempt() else ["sabotage.json missing"]
     try:
         data = json.loads(_read_text(path))
     except json.JSONDecodeError as exc:
@@ -774,25 +2131,30 @@ def check_sabotage(root: Path, feature: str) -> list[str]:
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         raise SddError(f"{path}: expected an object with an `entries` list of objects")
     if not entries:
-        return ["sabotage.json has no entries"]  # nothing recorded is not "nothing survived"
-    open_ids: list[str] = []
+        # Nothing recorded is not "nothing survived", unless nothing was there to plant.
+        return [] if exempt() else ["sabotage.json has no entries"]
+    found: list[str] = []
     for entry in entries:
+        entry_id = str(entry.get("id", "?"))
         outcome = entry.get("outcome")
-        reason = str(entry.get("reason") or "").strip()
-        if outcome == "equivalent":
-            is_open = not reason  # an equivalent edit must say why it is equivalent
-        else:
-            is_open = outcome not in _SETTLED_OUTCOMES
-        if is_open:
-            open_ids.append(str(entry.get("id", "?")))
+        if outcome in ("survived", "unspecified"):
+            found.append(f"{entry_id} ({outcome})")
+        elif outcome == "equivalent" and not str(entry.get("reason") or "").strip():
+            found.append(f"{entry_id} (equivalent with no reason)")  # it must say why
+        elif outcome not in SABOTAGE_OUTCOMES:
+            found.append(f"{entry_id} (unknown outcome {outcome!r})")
     # A chunk is ticked only after its sabotage check, so a ticked chunk with no entry
     # was closed without one (or its entries were removed): nothing shows its tests bite.
-    plan = load_plan(root, feature)
     recorded = {str(e.get("chunk", "")) for e in entries}
     for chunk, ticked in plan.chunks if plan else []:
         if ticked and chunk not in recorded:
-            open_ids.append(f"chunk {chunk} has no sabotage ledger entry")
-    return open_ids
+            found.append(f"chunk {chunk} has no sabotage ledger entry")
+    return found
+
+
+# ---------------------------------------------------------------------------
+# GATE
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -801,11 +2163,28 @@ class GateResult:
 
     status: str  # "pass" only when every list in `checks` is empty, else "fail"
     checks: dict[str, list[str]]  # tests, coverage, integrity, sabotage
-    allowed_test_changes: list[str]
-    base: str = ""  # the commit the feature branch left main at
+    # Test files that existed at the base and differ at HEAD (modified, deleted, or
+    # renamed away), for the operator to read; check 3 has already judged each one.
+    changed_tests: list[str]
+    base: str = ""  # full sha of the base the history was checked from
     head: str = ""  # full sha of HEAD the result was computed at
-    # Test files the collection probe corrupted in turn; None when it did not run.
+    # Test files the collection probe overwrote in turn; None when it did not run.
     probed: list[str] | None = None
+
+    @property
+    def passed(self) -> bool:
+        """True only when every check found nothing."""
+        return self.status == "pass"
+
+    @property
+    def findings(self) -> list[str]:
+        """Every check's findings in one list, in check order."""
+        return [f for found in self.checks.values() for f in found]
+
+
+# The layout marker, relative to the root, and the value this version of the tool reads.
+MARKER_PATH = "docs/.sdd-version"
+MARKER = "6"
 
 
 def _require_toplevel(root: Path) -> None:
@@ -821,21 +2200,130 @@ def _require_toplevel(root: Path) -> None:
         raise SddError("the project must be the root of its git repository")
 
 
-def _dirty_paths(root: Path, feature: str) -> list[str]:
-    """Paths with uncommitted changes (untracked included), minus the feature's report
+# The change sdd:migrate records the derived specification as (design §8.2). Check 3
+# grants its annotation licence to this name only.
+BACKFILL = "backfill"
+
+
+def _has_migration_state(root: Path) -> bool:
+    """True when the index holds something only the 2.0 layout writes.
+
+    That is the backfill's note `docs/sdd/changes/backfill/change.md`, the
+    specification's index `docs/sdd/spec/README.md` (sdd:migrate's layout step always
+    commits it, even with no area, before any call to this tool), or an area file `docs/sdd/spec/<area>.md` whose frontmatter
+    has `area:`. A mere file under `docs/sdd/spec/` is not enough: a 1.x feature named
+    `spec` keeps its `spec.md`, `plan.md` and `report.md` there, all with `feature:`
+    frontmatter, and must still read as plain marker 5. Only tracked files count (read
+    from the index, not the working tree), so a stray untracked or edited note does not
+    open an older project to the tool.
+    """
+    listed = _git(
+        root, "ls-files", "-z", "--", f"{CHANGES_DIR}/{BACKFILL}/change.md",
+        f"{SPEC_DIR}/README.md", f"{SPEC_DIR}/*.md",
+    )
+    if listed.returncode != 0:
+        return False
+    for rel in listed.stdout.decode("utf-8", errors="replace").split("\0"):
+        if rel in (f"{CHANGES_DIR}/{BACKFILL}/change.md", f"{SPEC_DIR}/README.md"):
+            return True
+        # An area file sits directly under the specification's directory.
+        directory, _, name = rel.rpartition("/")
+        if directory != SPEC_DIR or not NAME_RE.fullmatch(name.removesuffix(".md")):
+            continue
+        staged = _show(root, "", rel)  # `git show :<path>`: the staged (tracked) blob
+        if staged is not None and "area" in _frontmatter(staged):
+            return True
+    return False
+
+
+def migrating(root: Path) -> bool:
+    """True while sdd:migrate and sdd:backfill are taking the project to marker 6.
+
+    The marker is written only after `gate backfill` passes (or, with nothing to
+    backfill, after `coverage` and the test command are clean), so until then the
+    project has an older marker (a number below 6) or none, and committed migration
+    state (`_has_migration_state`). A newer marker is never migrating.
+    """
+    if not _has_migration_state(root):
+        return False
+    path = root / MARKER_PATH
+    if not path.is_file():
+        return True
+    value = _read_text(path).strip()
+    return re.fullmatch(r"[0-9]+", value) is not None and int(value) < int(MARKER)
+
+
+def migration_progress(root: Path) -> tuple[int, int]:
+    """`(done, left)`: the areas the backfill has closed and has still to close.
+
+    The backfill's plan has one chunk per area, so these are its ticked and unticked
+    chunks. Before the plan is written every area the backfill's delta adds a criterion
+    to is left; with no backfill note yet (layout done, derive not approved) both are 0.
+    SddError when the note or the delta cannot be read.
+    """
+    plan = load_plan(root, BACKFILL)
+    if plan is not None:
+        done = sum(1 for _, ticked in plan.chunks if ticked)
+        return done, len(plan.chunks) - done
+    if not (root / CHANGES_DIR / BACKFILL / "change.md").is_file():
+        return 0, 0
+    note = load_change(root, BACKFILL)
+    delta = compute_delta(root, _require_base(root, note))
+    return 0, len({c.area for c in delta.added})
+
+
+def _require_marker(root: Path, change: str | None = None) -> None:
+    """SddError unless `docs/.sdd-version` holds `6`, the layout this tool reads.
+
+    Another value is an older layout (`marker <n>: run sdd:migrate`). A missing marker
+    is a project sdd has never set up (`no marker: run sdd:spec to set the project
+    up`), unless it has `docs/sdd/`, which only a 0.x project without a marker has
+    (`no marker: run sdd:migrate`).
+
+    One exception: a project `migrating` is read already, but only as far as the
+    migration needs: a subcommand naming a change (`change`) may name only `backfill`,
+    since every other change waits for the specification the backfill completes.
+    """
+    if migrating(root):
+        if change is not None and change != BACKFILL:
+            raise SddError(
+                "migrating to marker 6: only the change backfill can be checked "
+                "until sdd:backfill writes the marker"
+            )
+        return
+    path = root / MARKER_PATH
+    if path.is_file():
+        value = _read_text(path).strip()
+        if value != MARKER:
+            raise SddError(f"marker {value or '(empty)'}: run sdd:migrate")
+    elif (root / "docs/sdd").is_dir():
+        raise SddError("no marker: run sdd:migrate")
+    else:
+        raise SddError("no marker: run sdd:spec to set the project up")
+
+
+def _require_project(root: Path, change: str | None = None) -> None:
+    """The refusals every subcommand makes first: not the repository root, wrong marker
+    (`change` is the change the subcommand names, for `_require_marker`)."""
+    _require_toplevel(root)
+    _require_marker(root, change)
+
+
+def _dirty_paths(root: Path, change: str | None = None) -> list[str]:
+    """Paths with uncommitted changes (untracked included), minus the change's report
     and anything under `.claude/worktrees/`.
 
     The report is exempt because the gate writes it and the build skill writes it
-    just before running the gate. Parsed from `git status --porcelain -z`, whose paths
-    are relative to the repository toplevel, which `root` is (`_require_toplevel`).
-    A rename or copy record (`XY new\0old\0`) yields both paths, each tested against
-    the exemption on its own.
+    just before running the gate (`change=None` exempts no report). Parsed from
+    `git status --porcelain -z`, whose paths are relative to the repository toplevel,
+    which `root` is (`_require_toplevel`). A rename or copy record (`XY new\\0old\\0`)
+    yields both paths, each tested against the exemption on its own.
     """
     done = _git(root, "status", "--porcelain", "-z", "--untracked-files=all")
     if done.returncode != 0:
         raise SddError(f"git status failed in {root}: {done.stderr.decode().strip()}")
     fields = done.stdout.decode("utf-8", errors="replace").split("\0")
-    exempt = f"docs/sdd/{feature}/report.md"
+    exempt = f"{CHANGES_DIR}/{change}/report.md" if change else None
     found, i = [], 0
     while i < len(fields) and fields[i]:
         status = fields[i][:2]
@@ -850,71 +2338,188 @@ def _dirty_paths(root: Path, feature: str) -> list[str]:
     return found
 
 
-def _approved_state(root: Path, feature: str, spec: Spec) -> list[str]:
+def _empty(delta: Delta) -> bool:
+    """True when the delta adds, modifies and removes no criterion and no left-open line."""
+    return not (
+        delta.added or delta.modified or delta.removed
+        or delta.left_open_added or delta.left_open_removed
+    )
+
+
+def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
     """Integrity findings unless the gate is reading the approved, fully built state.
 
-    The spec must be approved, plan.md must exist, be written against the spec's
-    current bytes and have every chunk ticked: otherwise the other checks would be
-    judging a spec nobody approved, or a build that never finished.
+    `delta` is the change's delta from its `base:` (computed once by the gate). In
+    order: the note is not approved; its recorded `contract_sha256` is not the
+    contract's hash now (checked only for an approved note: a draft has no hash to
+    compare; an approved note whose `approved_by` is not `operator` or `run`, which
+    has no hash, or with no hash at all says so); `approved_by: run` on a
+    note listing other tests to change (a run may not grant that licence); the
+    contract is empty (no delta and no defect: nothing to build); no plan.md (the
+    remaining checks need one); the plan was written against another contract; the
+    plan has no chunks while the contract changes a criterion or names a defect
+    (`builds_nothing`); each unticked chunk. Otherwise the other checks would be judging a contract nobody
+    approved, or a build that never finished.
     """
     found = []
-    if spec.status != "approved":
-        found.append(f"spec.md is not approved (status: {spec.status or 'none'})")
-    plan = load_plan(root, feature)
+    base_sha = _require_base(root, change)
+    # A note whose label is not `operator` or `run` has no contract hash (the label is
+    # in it); None then, and the findings below say why instead.
+    labelled = change.approved_by in APPROVERS
+    current = _hash_contract(delta, change, base_sha) if labelled else None
+    if change.status != "approved":
+        found.append(f"change.md is not approved (status: {change.status or 'none'})")
+    elif not labelled:
+        found.append(
+            "change.md is approved but its approved_by is not operator or run; "
+            "approve it again with sdd:spec"
+        )
+    elif not change.contract_sha256:
+        found.append(
+            "change.md is approved but has no recorded contract hash; "
+            "approve it again with sdd:spec"
+        )
+    elif change.contract_sha256 != current:
+        found.append("the contract was edited after approval; approve it again with sdd:spec")
+    if change.approved_by == "run" and change.other_tests:
+        # The list licenses changing old tests that name no criterion; only the
+        # operator may grant that (design §7.7 step 4), so a run's approval cannot.
+        found.append("a run may not approve a change that lists other tests to change")
+    if _empty(delta) and not change.defects:
+        found.append(
+            "the contract is empty: the change adds, modifies and removes no criterion "
+            "or left-open line and names no defect"
+        )
+    plan = load_plan(root, change.name)
     if plan is None:
         return found + ["plan.md missing"]
-    if plan.spec_sha256 != spec.sha256:
-        found.append("plan.md spec_sha256 does not match the spec's current hash")
-    if not plan.chunks:
-        found.append("plan.md has no chunks")  # zero chunks is nothing built, not "all ticked"
+    if current is not None and plan.contract_sha256 != current:
+        found.append("plan.md contract_sha256 does not match the contract's current hash")
+    # Zero chunks is nothing built, not "all ticked", unless the contract asked for
+    # nothing to be built (only left-open lines changed).
+    if not plan.chunks and not builds_nothing(delta, change):
+        found.append("the plan has no chunks but the contract changes criteria")
     found += [f"chunk {c} is not ticked in plan.md" for c, ticked in plan.chunks if not ticked]
     return found
 
 
-def run_gate(root: Path, feature: str, base: str, announce=None) -> GateResult:
-    """Run all four gate checks (none short-circuits another) and combine them.
+def _changed_tests(root: Path, cfg: Config, base: str, head: str) -> list[str]:
+    """Test files that existed at `base` and differ at `head`, sorted.
 
-    The tests check runs `test_command` through the shell at `root`, output captured;
-    a non-zero exit reports `exit <code>` (127 when the shell cannot find the command).
-    The integrity check is `check_history` over `base..HEAD`, plus the approved-state
-    findings (`_approved_state`), plus one finding per uncommitted path: the other
-    checks read the working tree, so the tree must be exactly what HEAD holds for the
-    history check to speak for it.
-    The collection probe (`probe_collection`) adds to the coverage check, and runs only
-    when the tests and integrity checks have passed: it needs a passing test command,
-    so a failure can only come from the corrupted file, and a clean tree, so the
-    restore leaves exactly what was there.
+    From one `git diff --name-status base head`: every entry but an addition touches a
+    path that existed at the base (a rename's old path, listed first).
     """
-    _require_toplevel(root)
+    return sorted(
+        {
+            paths[0]
+            for status, paths in _name_status(root, base, head)
+            if status != "A" and is_test_path(cfg, paths[0])
+        }
+    )
+
+
+def run_gate(
+    root: Path, change: str, base: str | None = None, announce=None
+) -> GateResult:
+    """Run all four gate checks on `change` (none short-circuits another) and combine them.
+
+    The base is the note's `base:`; a `base` given must name that same commit
+    (`_gate_base`). The tests check runs `test_command` through the shell at `root`,
+    output captured; a non-zero exit reports `exit <code>` (127
+    when the shell cannot find the command). The coverage check is `check_coverage`
+    over the whole specification. The integrity check is `check_history` over
+    `base..HEAD`, plus the approved-state findings (`_approved_state`), plus, for a
+    contract that builds nothing, every source or test path it changed (`built_paths`), plus,
+    for the change named `backfill`, every source path it changed (`backfill_source_paths`), plus one
+    finding per uncommitted path: the other checks read the working tree, so the tree
+    must be exactly what HEAD holds for the history check to speak for it. The sabotage
+    check is `check_sabotage`.
+
+    The delta from the base is computed once: it is hashed for the approved state,
+    licenses the history check, and names the
+    criteria the collection probe checks (`touched_ids`). The probe (`probe_collection`)
+    adds to the coverage check and runs only when the tests, coverage and integrity
+    checks found nothing: it costs a whole-suite run per file (batched for the change
+    `backfill`, whose delta is every derived criterion), it needs a passing test
+    command so that a failure can only come from the overwritten file, and a clean tree
+    so that the announced `git checkout` recovery loses nothing.
+    """
+    _require_project(root, change)
     cfg = load_config(root)
-    spec = load_spec(root, feature)
+    note = load_change(root, change)
+    base_sha = _gate_base(root, note, base)
+    head_sha = _require_commit(root, "HEAD")
+    delta = compute_delta(root, base_sha)
     try:
         done = subprocess.run(cfg.test_command, shell=True, cwd=root, capture_output=True)
     except OSError as exc:
         raise SddError(f"cannot run the test command: {exc}") from None
-    integrity, allowed = check_history(root, cfg, spec, base, "HEAD")
-    integrity += _approved_state(root, feature, spec)
+    integrity = check_history(root, cfg, note, base_sha, head_sha, delta)
+    integrity += _approved_state(root, note, delta)
+    if builds_nothing(delta, note):
+        # Exempt from chunks and sabotage, so it may carry no source or test change.
+        integrity += built_paths(root, cfg, base_sha, head_sha)
+    if note.name == BACKFILL:
+        # The backfill tests existing code; it may not change it.
+        integrity += backfill_source_paths(root, cfg, base_sha, head_sha)
     integrity += [
-        f"working tree has uncommitted changes: {p}" for p in _dirty_paths(root, feature)
+        f"working tree has uncommitted changes: {p}" for p in _dirty_paths(root, change)
     ]
     checks = {
         "tests": [f"exit {done.returncode}"] if done.returncode != 0 else [],
-        "coverage": check_ac_coverage(root, cfg, spec),
+        "coverage": check_coverage(root, cfg, load_system_spec(root)),
         "integrity": integrity,
-        "sabotage": check_sabotage(root, feature),
+        "sabotage": check_sabotage(root, change, builds_nothing(delta, note)),
     }
     probed = None
-    if not checks["tests"] and not checks["integrity"]:
-        findings, probed = probe_collection(root, cfg, spec, announce)
-        checks["coverage"] += [f for f in findings if f not in checks["coverage"]]
+    if not (checks["tests"] or checks["coverage"] or checks["integrity"]):
+        ids = touched_ids(delta, note)
+        probed = list(probe_targets(root, cfg, ids))
+        # A backfill's delta adds every derived criterion, so it probes every test
+        # file naming one: batched, as verify-all is. Any other change probes a few,
+        # one at a time.
+        checks["coverage"] += probe_collection(
+            root, cfg, ids, announce, batched=note.name == BACKFILL
+        )
     status = "pass" if not any(checks.values()) else "fail"
-    head = _require_commit(root, "HEAD")
     # Record the resolved shas, not the ref names as passed: a branch name moves.
-    return GateResult(status, checks, allowed, _require_commit(root, base), head, probed)
+    changed = _changed_tests(root, cfg, base_sha, head_sha)
+    return GateResult(status, checks, changed, base_sha, head_sha, probed)
+
+
+def verify_all(root: Path, cfg: Config, announce=None) -> list[str]:
+    """Coverage of the whole specification, with the collection probe over every naming file.
+
+    The gate probes only files naming a criterion its change touched; this probes every
+    tracked test file naming any criterion of the specification, for a scheduled or CI
+    run, with the batched probe (`_probe_in_batches`, then one at a time for what it
+    leaves). Findings: `check_coverage`'s, then the probe's. The probe needs a passing test
+    command and a clean tree (see `run_gate`), so a failing command (`test command
+    exits <code>; the collection probe needs a passing suite`) or an uncommitted path
+    (`working tree has uncommitted changes: <path>`) is a finding instead, and the
+    probe does not run.
+    """
+    spec = load_system_spec(root)
+    findings = check_coverage(root, cfg, spec)
+    try:
+        done = subprocess.run(cfg.test_command, shell=True, cwd=root, capture_output=True)
+    except OSError as exc:
+        raise SddError(f"cannot run the test command: {exc}") from None
+    blockers = [f"working tree has uncommitted changes: {p}" for p in _dirty_paths(root)]
+    if done.returncode != 0:
+        blockers.insert(
+            0, f"test command exits {done.returncode}; the collection probe needs a passing suite"
+        )
+    if blockers:
+        return findings + blockers
+    return findings + probe_collection(
+        root, cfg, set(_spec_ids(spec)), announce, batched=True
+    )
 
 
 def _gate_section(result: GateResult) -> str:
-    """The `## Gate` section text: each check as `pass` or its findings, then allowed changes."""
+    """The `## Gate` section text: each check as `pass` or its findings, then the
+    existing test files the change altered, then the files the probe overwrote."""
     lines = ["## Gate", ""]
     for name, findings in result.checks.items():
         if findings:
@@ -922,13 +2527,15 @@ def _gate_section(result: GateResult) -> str:
             lines.extend(f"  - {f}" for f in findings)
         else:
             lines.append(f"- {name}: pass")
-    if result.allowed_test_changes:
-        lines.append("- allowed test changes:")
-        lines.extend(f"  - {c}" for c in result.allowed_test_changes)
+    if result.changed_tests:
+        lines.append("- changed existing tests:")
+        lines.extend(f"  - {c}" for c in result.changed_tests)
     else:
-        lines.append("- allowed test changes: none")
+        lines.append("- changed existing tests: none")
     if result.probed is None:
-        lines.append("- probed test files: not run (it needs passing tests and integrity)")
+        lines.append(
+            "- probed test files: not run (it needs passing tests, coverage and integrity)"
+        )
     elif result.probed:
         lines.append("- probed test files:")
         lines.extend(f"  - {p}" for p in result.probed)
@@ -937,8 +2544,8 @@ def _gate_section(result: GateResult) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_gate(root: Path, feature: str, result: GateResult) -> None:
-    """Record `result` in the feature's `report.md`: `status:`, `base:`, `head:`, `## Gate`.
+def write_gate(root: Path, change: str, result: GateResult) -> None:
+    """Record `result` in the change's `report.md`: `status:`, `base:`, `head:`, `## Gate`.
 
     Creates a minimal report when none exists. A report already `blocked` stays
     `blocked` (a gate pass must not erase a recorded block) but still gets the section.
@@ -947,35 +2554,35 @@ def write_gate(root: Path, feature: str, result: GateResult) -> None:
     `pass` to the commit it was computed at.
     """
     fields = {"base": result.base, "head": result.head}
-    _update_report(root, feature, result.status, _gate_section(result), fields)
+    _update_report(root, change, result.status, _gate_section(result), fields)
 
 
-def write_gate_error(root: Path, feature: str, message: str) -> None:
+def write_gate_error(root: Path, change: str, message: str) -> None:
     """After a gate that could not run: an existing report becomes `fail` with the error.
 
-    Writes nothing when the feature has no report, so a typo cannot create files.
+    Writes nothing when the change has no report, so a typo cannot create files.
     """
-    if (_feature_dir(root, feature) / "report.md").is_file():
-        _update_report(root, feature, "fail", f"## Gate\n\nerror: {message}\n", {})
+    if (_change_dir(root, change) / "report.md").is_file():
+        _update_report(root, change, "fail", f"## Gate\n\nerror: {message}\n", {})
 
 
-def report_status(root: Path, feature: str) -> str:
-    """The `status:` currently written in the feature's report ('' when none)."""
-    path = _feature_dir(root, feature) / "report.md"
+def report_status(root: Path, change: str) -> str:
+    """The `status:` currently written in the change's report ('' when none)."""
+    path = _change_dir(root, change) / "report.md"
     return _frontmatter(_read_text(path)).get("status", "") if path.is_file() else ""
 
 
 def _update_report(
-    root: Path, feature: str, status: str, section: str, fields: dict[str, str]
+    root: Path, change: str, status: str, section: str, fields: dict[str, str]
 ) -> None:
     """Set frontmatter `status` (and non-empty `fields`) and replace the `## Gate` section."""
-    path = _feature_dir(root, feature) / "report.md"
-    text = _read_text(path) if path.is_file() else f"---\nfeature: {feature}\n---\n"
+    path = _change_dir(root, change) / "report.md"
+    text = _read_text(path) if path.is_file() else f"---\nchange: {change}\n---\n"
     if _frontmatter(text).get("status") == "blocked":
         status = "blocked"
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
-        lines = ["---", f"feature: {feature}", "---", ""] + lines  # no frontmatter yet
+        lines = ["---", f"change: {change}", "---", ""] + lines  # no frontmatter yet
     end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
     if end is None:  # unterminated frontmatter: close it right after the opening line
         lines.insert(1, "---")
@@ -1017,39 +2624,85 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--root", type=Path, default=Path("."), help="repository root")
     sub = parser.add_subparsers(dest="command", required=True)
-    status = sub.add_parser("status", help="print `<feature>\\t<phase>` per feature")
-    status.add_argument("feature", nargs="?")
-    spec_hash = sub.add_parser("spec-hash", help="print the sha256 of a feature's spec.md")
-    spec_hash.add_argument("feature")
-    coverage = sub.add_parser(
-        "ac-coverage", help="print each acceptance-criterion id that no test names"
+    status = sub.add_parser(
+        "status", help="print each change's phase, each run's position and the spec's totals"
     )
-    coverage.add_argument("feature")
+    status.add_argument("change", nargs="?")
+    for name, text in (
+        ("delta", "print the change's delta from its base as JSON"),
+        ("contract-hash", "print the sha256 of the change's contract"),
+        ("amendment", "print, as JSON, whether the contract grew only additively since the plan"),
+    ):
+        sub.add_parser(name, help=text).add_argument("change")
+    sub.add_parser(
+        "coverage",
+        help="print each criterion no test names and each test token the spec lacks",
+    )
     integrity = sub.add_parser(
         "test-integrity", help="print each path a role changed that it may not"
     )
+    integrity.add_argument("--change", required=True, help="the change the branch builds")
     integrity.add_argument("--role", required=True, help="implementer | test-writer")
     integrity.add_argument("--start", required=True, help="commit the branch started from")
     integrity.add_argument("--head", required=True, help="branch tip to check")
-    integrity.add_argument(
-        "--feature", help="with --base: hold a test writer to the spec's changing behaviour"
-    )
-    integrity.add_argument(
-        "--base", help="commit the feature branch left main at (decides who owns each test)"
-    )
-    sabotage = sub.add_parser("sabotage", help="print each open sabotage-ledger id")
-    sabotage.add_argument("feature")
+    sabotage = sub.add_parser("sabotage", help="print each open sabotage-ledger entry")
+    sabotage.add_argument("change")
     gate = sub.add_parser(
-        "gate", help="run all four checks, write report.md, exit 0 only on pass"
+        "gate",
+        help="run all four checks, write report.md, exit 0 only on pass "
+        "(the probe is batched for the change backfill, over the test files naming a "
+        "derived criterion)",
     )
-    gate.add_argument("feature")
-    gate.add_argument("--base", required=True, help="commit the feature branch left main at")
+    gate.add_argument("change")
+    gate.add_argument(
+        "--base", help="must name the commit the note's base: names (another name for it)"
+    )
     unfinished = sub.add_parser(
         "unfinished", help="print a dead run's half-landed chunk work and the reset target"
     )
-    unfinished.add_argument("feature")
-    unfinished.add_argument("--base", required=True, help="commit the feature branch left main at")
+    unfinished.add_argument("change")
+    unfinished.add_argument(
+        "--base", help="the note's base: or an ancestor of it (default: the note's base:)"
+    )
+    sub.add_parser(
+        "verify-all",
+        help="coverage plus the collection probe, batched, over every test file naming "
+        "a criterion",
+    )
     return parser
+
+
+def _print_status(root: Path, change: str | None) -> None:
+    """The `status` subcommand's output (see the module docstring).
+
+    With a change named, only its line is printed and an error in it is an error of
+    the command. Listing everything, one broken change, run or area must not hide the
+    rest: its line reads `error: <message>` and the listing goes on.
+    """
+    if change is not None:
+        print(f"{change}\t{change_phase(root, change)}")
+        return
+    if migrating(root):
+        try:
+            done, left = migration_progress(root)
+            print(f"migrating\t{done}\t{left}")
+        except SddError as exc:
+            print(f"migrating\terror: {exc}")
+    for name in list_changes(root):
+        try:
+            print(f"{name}\t{change_phase(root, name)}")
+        except SddError as exc:
+            print(f"{name}\terror: {exc}")
+    for run in list_runs(root):
+        try:
+            print(f"run\t{run}\t{run_position(root, run) or 'done'}")
+        except SddError as exc:
+            print(f"run\t{run}\terror: {exc}")
+    try:
+        spec = load_system_spec(root)
+        print(f"spec\t{len(spec)}\t{len(_spec_ids(spec))}")
+    except SddError as exc:
+        print(f"spec\terror: {exc}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1059,33 +2712,38 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:  # argparse exits 2 on usage errors and 0 on --help
         return exc.code if isinstance(exc.code, int) else 2
     try:
-        _require_toplevel(args.root)  # a subdirectory project would lose check 3 silently
+        # A subdirectory project would lose check 3 silently; another marker is a
+        # layout this tool would misread.
+        _require_project(args.root, getattr(args, "change", None))
         cfg = load_config(args.root)  # every subcommand requires a valid project config
         if args.command == "status":
-            features = [args.feature] if args.feature else list_features(args.root)
-            for feature in features:
-                print(f"{feature}\t{feature_phase(args.root, feature)}")
-        elif args.command == "spec-hash":
-            print(load_spec(args.root, args.feature).sha256)
-        elif args.command == "ac-coverage":
-            missing = check_ac_coverage(args.root, cfg, load_spec(args.root, args.feature))
-            for ac in missing:
-                print(ac)
-            return 1 if missing else 0
+            _print_status(args.root, args.change)
+        elif args.command == "delta":
+            note = load_change(args.root, args.change)
+            print(delta_json(compute_delta(args.root, _require_base(args.root, note))))
+        elif args.command == "contract-hash":
+            print(contract_hash(args.root, args.change))
+        elif args.command == "amendment":
+            print(json.dumps(amendment(args.root, args.change), sort_keys=True))
+        elif args.command == "coverage":
+            found = check_coverage(args.root, cfg, load_system_spec(args.root))
+            for line in found:
+                print(line)
+            return 1 if found else 0
         elif args.command == "test-integrity":
-            found = check_branch(
-                args.root, cfg, args.role, args.start, args.head, args.feature, args.base
-            )
+            note = load_change(args.root, args.change)
+            found = check_branch(args.root, cfg, note, args.role, args.start, args.head)
             for line in found:
                 print(line)
             return 1 if found else 0
         elif args.command == "sabotage":
-            open_ids = check_sabotage(args.root, args.feature)
-            for entry_id in open_ids:
-                print(entry_id)
-            return 1 if open_ids else 0
+            found = check_sabotage(args.root, args.change)
+            for line in found:
+                print(line)
+            return 1 if found else 0
         elif args.command == "unfinished":
-            found = find_unfinished(args.root, args.feature, args.base)
+            base = _search_base(args.root, load_change(args.root, args.change), args.base)
+            found = find_unfinished(args.root, args.change, base)
             if found is None:
                 return 0
             boundary, merges, others = found
@@ -1101,30 +2759,35 @@ def main(argv: list[str] | None = None) -> int:
                     print(line)
             print(f"reset with: git reset --hard {boundary.split()[0]}")
             return 1
+        elif args.command == "verify-all":
+            # Flushed at once: the probe's recovery line must be out before a SIGKILL.
+            found = verify_all(args.root, cfg, lambda line: print(line, flush=True))
+            for line in found:
+                print(line)
+            return 1 if found else 0
         elif args.command == "gate":
-            try:
-                # Flushed at once: the line must be out before a SIGKILL can land.
-                result = run_gate(
-                    args.root, args.feature, args.base, lambda line: print(line, flush=True)
-                )
-            except SddError as exc:
-                # Never leave an earlier `status: pass` standing after a failed run.
-                try:
-                    write_gate_error(args.root, args.feature, str(exc))
-                except SddError:
-                    pass  # the original error is the one to report
-                raise
-            write_gate(args.root, args.feature, result)
+            # Flushed at once: the line must be out before a SIGKILL can land.
+            result = run_gate(
+                args.root, args.change, args.base, lambda line: print(line, flush=True)
+            )
+            write_gate(args.root, args.change, result)
             for name, findings in result.checks.items():
                 print(f"{name}: {'pass' if not findings else f'FAIL ({len(findings)})'}")
             # The report's own status is the authority: a recorded block outranks a pass.
-            written = report_status(args.root, args.feature)
+            written = report_status(args.root, args.change)
             if result.status == "pass" and written != "pass":
                 print(f"gate: {written} (checks pass; the report is marked {written})")
             else:
                 print(f"gate: {result.status}")
             return 0 if written == "pass" else 1
     except SddError as exc:
+        if args.command == "gate":
+            # Any error on the gate's path, the project and config refusals included,
+            # must not leave an earlier `status: pass` standing.
+            try:
+                write_gate_error(args.root, args.change, str(exc))
+            except SddError:
+                pass  # the original error is the one to report
         print(f"sddcheck: {exc}", file=sys.stderr)
         return 2
     return 0

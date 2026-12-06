@@ -20,10 +20,11 @@ node --test "tests/**/*.test.mjs"
 claude plugin validate plugins/sdd
 ```
 
-The Python tests cover `sddcheck.py`, the write hook and the shape of the
-plugin (frontmatter, manifest, skill arguments against what the workflows read).
-The Node tests run `build.js` and `baseline.js` against stubbed agents in a small
-harness (`tests/workflow_harness.mjs`). Quote the Node glob: the bare directory
+The Python tests cover `sddcheck.py`, the write hook, the fixture project and
+the shape of the plugin (frontmatter, manifest, skill arguments against what the workflows read).
+The Node tests run `build.js` and `backfill.js` against stubbed agents in a small
+harness (`tests/workflow_harness.mjs`). `tests/test_fixture_project.py` keeps the
+fixture below a valid starting point. Quote the Node glob: the bare directory
 form (`node --test tests/`) fails on current Node.
 
 ## The commit gate
@@ -44,40 +45,53 @@ directory.
 - Skill: `plugins/sdd/skills/<name>/SKILL.md`. Commit `feat(skills): add <name>`.
 - Agent: `plugins/sdd/agents/<name>.md`. Commit `feat(agents): add <name>`.
 
-## End-to-end run, before a release
+## End-to-end runs, before a release
 
-This is a manual step and is not part of the commit gate. It starts interactive
-Claude Code sessions and spends real tokens, so the operator runs it or
-approves it. It checks what the tests cannot: the workflows launching by name
-from the plugin, and a real migration.
+These are manual steps and are not part of the commit gate. They start
+interactive Claude Code sessions and spend real tokens, so the operator runs
+them or approves them. They check what the tests cannot: the workflows launching
+by name from the plugin, a run driving several changes in one session, and a
+real migration.
 
-**Build on a fixture.** The fixture is `tests/fixture-project/`, a tiny Python
-project with one existing test, a committed `.sdd/config.toml`,
-`docs/.sdd-version` set to `5`, and an approved spec for a `discount(total, code)`
-function. The spec has three acceptance criteria, each with a concrete example;
-one is a boundary (`total` exactly at the threshold), where a naive
-implementation goes wrong. Never build in place: copy it to a scratch directory
-outside this repository, make that a git repository with one commit, and put it
-on a feature branch (the build refuses to run on the default branch):
+**The fixture.** `tests/fixture-project/` is a tiny Python project at marker 6
+with a committed `.sdd/config.toml`, one area `pricing`
+(`docs/sdd/spec/pricing.md`, `next: 3`) whose criteria `AC-pricing-1` and
+`AC-pricing-2` describe `subtotal` and are named by `tests/test_pricing.py`, and
+no change. `requests/discount.md` asks for a `discount(total, code)` function
+with three behaviours, one a boundary (`total` exactly at the threshold) where a
+naive implementation goes wrong. `requests/two-changes.md` asks for the same
+discount, then a `tax(total, region)` function; one point in it is settled by
+the specification and the code (every amount is an integer in pence) and one by
+nothing written (how a tax that is not a whole penny is rounded).
+
+The fixture must stay unbuilt: `tests/test_fixture_project.py` copies it to a
+temporary repository and checks that `sddcheck.py status` prints `spec\t1\t2`,
+that `coverage` exits 0, that no change exists and that `src/pricing.py` has no
+`discount`. Never run anything in place: each run below starts from a fresh
+copy in a scratch directory outside this repository, made a git repository with
+one commit:
 
 ```bash
 cp -R <this repo>/tests/fixture-project <scratch>/fixture
 cd <scratch>/fixture
 git init -b main && git add -A && git commit -m "chore: initial commit"
 git rev-parse HEAD            # note this: the initial sha used below
-git switch -c feature/discount
 claude --plugin-dir <this repo>/plugins/sdd
-# inside the session:
-/sdd:build discount
 ```
 
-It passes when all of these hold in the scratch copy:
+**(a) One change.** In the session: `/sdd:spec` with `requests/discount.md` as
+the input; it creates the branch `discount`, edits the specification (a new area
+or `pricing`, three criteria) and writes the note; approve it. Then
+`/sdd:build discount`. It passes when all of these hold in the scratch copy:
 
-- `python3 <repo>/plugins/sdd/tools/sddcheck.py gate discount --base <initial sha>` exits 0;
-- `git log --format=%s <initial sha>..HEAD` shows both `feat(discount):` and
-  `test(discount):` commits;
+- `python3 <repo>/plugins/sdd/tools/sddcheck.py gate discount` exits 0, and
+  `status` prints `discount\tpass` and a `spec` line with five criteria;
+- `git log --format=%s <initial sha>..HEAD` shows `docs(discount): approve`,
+  `feat(discount):` and `test(discount):` commits;
 - `git diff <initial sha>..HEAD --stat -- tests/test_pricing.py` is empty;
-- `docs/sdd/discount/sabotage.json` has at least one entry and none `survived`.
+- `docs/sdd/changes/discount/sabotage.json` has at least one entry and none
+  `survived` or `unspecified`;
+- nothing was pushed and no pull request was opened.
 
 Then check the tests have teeth: break the threshold comparison in
 `src/pricing.py` so that `total` exactly at the threshold is excluded, whatever
@@ -85,30 +99,61 @@ form the build wrote it in (`>=` becomes `>`, `<` becomes `<=`, a reversed
 operand order likewise), run the test command, and expect at least one failure.
 Revert the change.
 
-**Migrate a real project.** Clone a project with a marker-4 layout into a
-scratch directory (`git clone <project> <scratch>/<name>`; never run this in the
-original), check out a branch that has a cycle in flight, start
-`claude --plugin-dir <this repo>/plugins/sdd` there, run `/sdd:migrate` and
-decline the baseline. It passes when
-`docs/.sdd-version` is `5`; `.sdd/config.toml` holds the project's real test
-command; `git status --short docs/requirements docs/spec docs/research docs/ws`
-is empty; each cycle in flight has one `docs/sdd/<feature>/spec.md` with
-`status: draft`; and `sddcheck.py status` prints `spec-draft` for it. Running
-`/sdd:migrate` again must report it is already migrated and change nothing.
+**(b) A run.** On a fresh copy: `/sdd:run requests/two-changes.md`. It passes
+when the run plan names two changes, discount then tax, and is committed only
+after the operator's yes; the pence point is answered without asking and
+recorded under the tax change's `## Assumptions`; the run pauses to ask the
+tax rounding rule while drafting the tax change (the ask rule: nothing written
+settles it; the discount's rounding down is a different decision), and resumes
+on `/sdd:run <run>` once answered; both changes reach `pass` on
+stacked branches, the tax branch descending from the discount branch; and the
+end lists the push and `gh pr create` commands without running them. Record
+also whether one skill invocation launched the build workflow once per change,
+or stopped after the first change telling the operator to run `/sdd:run <run>`
+again: this run settles which. If the rounding question surfaces only as an
+`unspecified` entry after the tax build, or is answered under `## Assumptions`
+without a pause, record the run as "the ask rule missed it".
 
-Record what was run and observed under "Proof runs" below. Fix anything the run
-turns up in its own commit, with a test where a test can pin it.
+**(c) A migration.** Clone a real 1.x project (marker 5, with code beyond what
+its features covered) into a scratch directory (`git clone <project>
+<scratch>/<name>`; never in the original) and work on a separate branch. If its
+suite is slow, commit `focused_test_command` in `.sdd/config.toml` first, as its
+own commit. Run `/sdd:migrate`, approve the derived specification, then
+`/sdd:backfill`, settling each dispute and unspecified entry. `gate backfill`
+batches its collection probe: record how many rounds its `collection probe
+round` lines show against the number of files it listed, and whether it fell
+back to one run per file (a runner that echoes no unparseable line does), since
+that decides how long the gate takes on a slow suite. It passes when
+`sddcheck.py status` prints a `migrating` line from the first commit that
+tracks the index `docs/sdd/spec/README.md`, an area file or the backfill note
+(normally `chore(sdd): lay out the specification`) until `gate backfill` passes, and `docs/.sdd-version` reads `6` only
+after; the layout commit deletes every 1.x feature directory,
+`docs/sdd/features.md` and `docs/sdd/baseline.md` (`git show --stat` of it
+names each as deleted, and
+every criterion id of each old `spec.md` is in an area file or a draft note),
+no other commit touches them, and every 0.x document is unchanged
+(`git diff --stat <start>..HEAD` names none of them); each passed feature's
+criteria keep their ids as an area; `git diff --stat <start>..HEAD` names no
+source file; `/sdd:build backfill` is refused; and running `/sdd:migrate` again
+reports it is already migrated and changes nothing.
 
-The fixture must stay unbuilt: `tests/test_fixture_project.py` copies it to a
-temporary repository and checks that its spec is approved with exactly three
-criteria, that no test names them yet and that `src/pricing.py` has no
-`discount`. If a proof run changes the fixture, it is changed in a scratch copy,
-never here.
+Record what was run and observed under "Proof runs" below. Fix anything a run
+turns up in its own commit, with a test where a test can pin it. If a run
+changes the fixture, it is changed in a scratch copy, never here.
 
 ## Proof runs
 
-The results of each release's end-to-end run are recorded here, one entry per
-release: what was run, what was observed, and what was corrected.
+The results of each release's end-to-end runs are recorded here, one entry per
+release: what was run, what was observed, and what was corrected. Each entry
+names commands as they were at that release.
+
+- 2.0, not yet run: the three runs above are the operator's.
+
+  | Run | Date | Plugin commit | Result | Observed | Corrected |
+  |---|---|---|---|---|---|
+  | (a) one change, `discount` |  |  |  |  |  |
+  | (b) run, `requests/two-changes.md` |  |  |  |  |  |
+  | (c) migration of a 1.x project |  |  |  |  |  |
 
 - 1.0, run by the operator on 2026-12-04 with the plugin loaded by
   `--plugin-dir` from the unmerged branch at `215094f`.

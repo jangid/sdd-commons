@@ -1,62 +1,71 @@
 ---
 name: build
-description: Builds an approved sdd feature unattended — launches the sdd:build workflow (plan, independent implementer and test writer per chunk, sabotage check, cold review), then writes docs/sdd/<feature>/report.md and runs the gate; it never pushes and never opens a pull request. Use when a feature's spec is approved, or to resume or re-run a build that blocked or failed. Do not use while the spec is missing or draft (use sdd:spec), to see where features stand (use sdd:status), or to fix code or tests by hand.
+description: Builds an approved sdd change unattended from its contract (the edit it makes to the system specification, plus its note's defects) — launches the sdd:build workflow (plan, independent implementer and test writer per chunk, sabotage check, cold review), then writes docs/sdd/changes/<change>/report.md and runs the gate; it never pushes and never opens a pull request. Use when a change is approved, or to resume or re-run a build that blocked or failed. Do not use while the change is draft or its approval is stale (use sdd:spec), to drive several changes after one approval (use sdd:run), to see where changes stand (use sdd:status), or to fix code or tests by hand.
 ---
 
-# Building an approved feature
+# Building an approved change
 
-The workflow builds; this skill starts it from the right place, writes
-`docs/sdd/<feature>/report.md` and hands the verdict to the gate. Never edit
-code or tests here and never override a gate finding: the evidence must come
-from agents and commands, not this session's judgement. The checker needs
-Python 3.11+ (an `import tomllib` error means an older `python3`).
+The workflow builds; this skill starts it, writes the report and hands the
+verdict to the gate. Never edit code, tests, `.sdd/config.toml` or the spec
+here, nor override a gate finding. The checker needs Python 3.11+.
 
 ## Before launching
 
-Take the feature from the request or the branch name (ask if unclear). These
+Take the change from the request or the branch name (ask if unclear). These
 refusals come first and change nothing tracked; refuse unless each holds:
 
-1. **`docs/.sdd-version` is `5`.** Missing: point to `sdd:spec`, which sets the
-   project up. An older number: point to `sdd:migrate`.
-2. **The spec is approved.** Run
-   `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" status <feature>`. Exit 2
-   (missing or invalid config, unreadable spec, not the repository root): relay
-   its message, point to `sdd:spec`. `no-spec` or `spec-draft`: say which, point
-   to `sdd:spec`. `pass`: already built and gated; say so instead of rebuilding.
-   `blocked` hides the spec's state: refuse as `spec-draft` unless its `status:` is `approved`.
-3. **The branch is not the default branch** (the remote's `HEAD`, else `main`).
-4. **The working tree is clean.** Agent worktrees in `.claude/worktrees/` may
-   outlast a run: if `git check-ignore -q .claude/worktrees/x` exits non-zero,
-   first append `.claude/worktrees/` to the local, never-committed exclude file
-   (`git rev-parse --git-path info/exclude`). Then
-   `git status --porcelain -- . ':(exclude).claude/worktrees'` must print
-   nothing: a failed chunk is undone by `git reset --hard`.
-5. **The Workflow tool is available.**
-6. **No dead run left work behind.** With a `plan.md`, run
-   `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" unfinished <feature> --base <its base:>`.
-   Exit 1: a run died mid-chunk, leaving its merges on the branch. Show the
-   output and its `git reset --hard <boundary>` for the operator to run (never
-   you), and any commits of their own it lists, to cherry-pick afterwards.
+1. **`docs/.sdd-version` is `6`, and the change is not `backfill`.** Missing:
+   point to `sdd:spec` (it sets the project up); another number, `sdd:migrate`.
+   The change `backfill` is the migration's, never built here: `sdd:backfill`.
+2. **The change is approved, and its approval is current.** Run
+   `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" status <change>`. Exit 2:
+   relay it and point to `sdd:spec`, except when the message says `plan.md`
+   cannot be read: then the advice is `sdd:status`'s, a re-plan (the operator
+   removes `plan.md` in a `chore(<change>): re-plan` commit, then runs
+   `sdd:build` again). So too `draft`, and `approval-stale` (a criterion,
+   left-open line, the note or its `approved_by` label changed after approval:
+   approve again).
+   `pass`: say it is built and gated. `blocked` hides the rest: refuse unless the
+   note says `status: approved` and its `contract_sha256` is what
+   `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash <change>` prints.
+3. **The branch is not the default branch** (the remote's `HEAD`, else `main`); the **Workflow tool is available**.
+4. **The working tree is clean** (a failed chunk is undone by a hard reset).
+   If `git check-ignore -q .claude/worktrees/x` fails, first add
+   `.claude/worktrees/` to `git rev-parse --git-path info/exclude`; then
+   `git status --porcelain -- . ':(exclude).claude/worktrees'` prints nothing.
+5. **No dead run left work behind.** With a `plan.md`, run
+   `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" unfinished <change>`.
+   Exit 1: show its `git reset --hard <boundary>` for the operator to run
+   (never you), and the commits of theirs it lists, to cherry-pick afterwards.
 
-Only then, on `plan-stale` (or `blocked` with a `spec_sha256` other than
-`python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" spec-hash <feature>`): the
-spec changed after `plan.md` was written. Do not build the old spec: ask
-whether to re-plan. On yes, `git rm` exactly `docs/sdd/<feature>/plan.md` and
-`docs/sdd/<feature>/sabotage.json` (if it exists) and commit only those paths,
-`git commit -m "chore(<feature>): re-plan" -- <those paths>`. Resuming
-otherwise is the same launch: ticked chunks are passed as done and skipped.
+Only then, on `plan-stale` (or `blocked` with a plan whose `contract_sha256` is
+not the note's: approved again after `plan.md` was written), run
+`python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" amendment <change>`. On
+`"additive": true` the plan is kept: launch with `amend` (below). Otherwise ask
+whether to re-plan. On no, stop. On yes, `git rm` exactly
+`docs/sdd/changes/<change>/plan.md` and its `sabotage.json` (if it exists),
+`git commit -m "chore(<change>): re-plan" -- <those paths>`. Exit 2 from
+`amendment` or `unfinished`: relay the message and stop. Resuming otherwise is
+the same launch: ticked chunks are passed as done and skipped.
 
 ## Launching
 
-`base` is the plan's `base:`, else `git merge-base HEAD <default branch>`;
-`head` is `git rev-parse HEAD` (worktree agents start elsewhere, so the tip
-must be passed); the commands come from `.sdd/config.toml`. Launch by name:
+`base` is the note's `base:`; `head` is `git rev-parse HEAD`; the commands come
+from `.sdd/config.toml`. `contract` is what
+`python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" delta <change>` prints, its
+`left_open_added`/`left_open_removed` pairs passed as `leftOpenAdded`/
+`leftOpenRemoved` items `{area, line}`, plus `defects`: `{id, detail}` per item
+under the note's `## Defects` (the id it names, its text). `ledger` is
+`sabotage.json`'s `entries`, or `[]` when it is absent. Launch by name:
 
 ```
 Workflow {name: "sdd:build", args: {
-  feature:         "<feature>",
-  base:            "<base sha>",
+  change:          "<change>",
+  base:            "<the note's base:>",
   head:            "<git rev-parse HEAD>",
+  contract:        <the contract, as above>,
+  ledger:          <sabotage.json's entries, or []>,
+  amend:           <only for an additive amendment, as below>,
   testCommand:     "<test_command from .sdd/config.toml>",
   mutationCommand: "<mutation_command, or the empty string>",
   focusedTestCommand: "<focused_test_command, or the empty string>",
@@ -64,57 +73,52 @@ Workflow {name: "sdd:build", args: {
 }}
 ```
 
-`chunks` is `null` with no `plan.md` (the workflow plans first); otherwise
-every plan chunk as `{id, title, acs, interface, paths, dependsOn, done}`, the
-three lists split on commas (`none` is empty), `done` true when ticked. Pass
-`maxAttempts` or `maxReviewRounds` only if the operator asks. If the named
-launch is refused, Read `${CLAUDE_PLUGIN_ROOT}/workflows/build.js` and pass its
-text as the inline `script` with the same `args`.
+`chunks` is `null` with no `plan.md`, else each chunk as `{id, title, acs,
+interface, paths, dependsOn, done}` (lists split on commas, `none` empty, `done`
+when ticked). `amend` is `{added: [{id, text}]}`, the ids `amendment` lists
+under `added` with their delta texts (none when no criterion was added); leave
+it out otherwise. Pass `maxAttempts` or `maxReviewRounds` only if asked. If the
+named launch is refused, Read `${CLAUDE_PLUGIN_ROOT}/workflows/build.js` and
+pass its text as `script`, with the same `args`.
 
 ## After it returns
 
 If the run threw instead of returning a result, relay the error and stop.
 
-1. **Write `docs/sdd/<feature>/report.md`** afresh, replacing any earlier one:
-   - frontmatter `feature:`, `base:` (as launched), `head:` (the result's) and
-     `status:` — the bare word `blocked` if the workflow returned blocked, else
-     `fail`. Only the gate writes `pass`; it keeps exactly `blocked`;
-   - `## Summary`: what was built and what the operator should look at first;
+1. **Write `docs/sdd/changes/<change>/report.md`** afresh:
+   - frontmatter `change:`, `base:` (as launched), `head:` (the result's),
+     `status:` `blocked` if it blocked, else `fail` (the gate writes `pass`);
+   - `## Summary`: what was built, what to look at first, the result's `note`;
    - `## Counts`: chunk attempts, test files added in `base..head`, sabotage
      edits by outcome and `crashed`, review rounds, findings by kind;
    - `## Blocked`, only when blocked: kind, where, the detail verbatim, whether
-     the branch was rewound, and the next action — `spec`: amend the spec with
-     `sdd:spec` and re-approve; `attempts`: read the detail, then re-run or
-     amend; `integrity`: inspect the named paths; `agent-died`: re-run;
-   - `## Sabotage`: a table of entries (id, chunk, behaviour, outcome, reason),
-     each of the result's `survivors` with its route (below), and, apart, any
-     `unfinishedSurvivors`: for information only, as their chunk was rewound and
-     is rebuilt on the next run, so they are not in the ledger;
-   - `## Review` (the rounds, then every confirmed, dropped and unverified
-     claim), `## Changed existing tests` (a line saying the gate lists them),
-     `## Equivalent sabotage edits`, `## Dropped and advisory findings`;
-   - `## Known limits`: review-landed code got no second sabotage pass; after a re-plan, the earlier ledger was discarded;
-   - `## Gate`, last, holding only a placeholder line.
-2. **Run the gate**:
-   `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" gate <feature> --base <base>`,
-   with a ten-minute Bash timeout: it runs the test command once per test file
-   naming a criterion, overwriting each in turn, and a killed gate can leave one
-   overwritten (the `git checkout` it prints first recovers it). It rewrites
-   `status:` (`pass` only on all four checks, never over `blocked`) and `## Gate`.
-3. **Commit** `docs/sdd/<feature>/report.md`, staged by name, as
-   `chore(<feature>): gate`. Relay the gate's output, the summary, and on
-   `blocked` the `## Blocked` section.
+     the branch was rewound, and the next action: `spec`, amend with `sdd:spec`
+     and approve again; `plan`, the detail says which of four cases and whether
+     to build again, amend `plan.md` or re-plan; `attempts`, read the detail and
+     re-run or amend; `integrity`, inspect the paths; `agent-died`, re-run;
+   - `## Sabotage`: the entries (id, chunk, behaviour, outcome, reason), each
+     survivor with its route (below), apart any `unfinishedSurvivors` (rebuilt);
+   - `## Unspecified behaviour`: each `unspecified` entry, behaviour and question
+     (`None.` if none). The operator settles one through `sdd:spec` (a new
+     criterion or a `## Left open on purpose` line), then `sdd:build` re-classifies it;
+   - `## Review` (rounds, then each confirmed, dropped and unverified claim),
+     `## Changed existing tests` (the gate lists them under `changed existing
+     tests:`), `## Equivalent sabotage edits`, `## Dropped and advisory findings`,
+     `## Known limits` (review-landed code got no second sabotage pass; a
+     re-plan discarded the earlier ledger), then `## Gate` with a placeholder.
+2. **Run the gate**: `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" gate <change>`
+   (from the note's base; ten-minute Bash timeout). It overwrites in turn each
+   test file naming a criterion the change added or modified, or one a defect
+   names; the `git checkout` it prints first recovers one a killed gate left.
+3. **Commit** the report by name as `chore(<change>): gate`. Relay the gate's
+   output, the summary, each unspecified question, and any `## Blocked`.
 
-**Surviving sabotage edits** do not block the run: each stays in the ledger as
-`survived`, so the gate fails. Route: one the operator judges equivalent they
-set to `equivalent` with a reason; a real gap needs a catching test they commit
-as `test(<feature>):`, setting the entry to `test-added`; then they re-run the
-gate. Never change the ledger, a test or the code on their behalf.
+**Surviving sabotage edits** fail the gate. The operator marks one `equivalent`
+with a reason, or commits a catching test as `test(<change>):` and marks it
+`test-added`, then re-runs the gate; never on their behalf.
 
 ## When it passes
 
 Gate two is the operator's: this skill never pushes and never opens a pull
-request. Tell them the branch and where `report.md` is; you may show
-`gh pr create --base <default branch>` with the summary as body, for them to
-run. A regression test for a bug found here after merge carries `escaped:
-<feature>` in its name, docstring or comment; their count is the harness's measure.
+request. Give the branch and report path; you may show `gh pr create`. A test
+for a bug found after merge carries `escaped: <change>`; their count is the measure.

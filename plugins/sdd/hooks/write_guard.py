@@ -10,12 +10,15 @@ Rules, applied in order; the first that matches wins:
      last `:`-separated segment of `agent_type` (`sdd:implementer`).
   2. `.sdd/config.toml` missing or unreadable at the repository root -> allow.
   3. The path lies outside the repository at `cwd` -> allow.
-  4. test-writer, path is not a test path -> deny.
-  5. implementer, path under `.sdd/` or `docs/sdd/` (the run's own record) -> deny.
-  6. implementer, path is a test path that exists at the agent's start commit -> deny
+  4. Either role, path under `docs/sdd/spec/` (the system specification) or a change's
+     `docs/sdd/changes/<change>/change.md` (the approved note) -> deny, naming `sdd:spec`:
+     only the operator, through that skill, changes either.
+  5. test-writer, path is not a test path -> deny.
+  6. implementer, path under `.sdd/` or `docs/sdd/` (the run's own record) -> deny.
+  7. implementer, path is a test path that exists at the agent's start commit -> deny
      (it may add test files but not change existing ones), unless the implementer
      owns it: it did not exist at the feature base and no `test(` commit touched it.
-  7. Otherwise -> allow.
+  8. Otherwise -> allow.
 
 The start commit is `refs/worktree/sdd-start`, which each agent sets as its first
 step (`git update-ref refs/worktree/sdd-start HEAD`; refs/worktree/* is private to
@@ -94,6 +97,23 @@ def _exists_at(cwd: str, start: str, rel: str) -> bool:
     return _git(cwd, "cat-file", "-e", f"{start}:{rel}") is not None
 
 
+def _is_spec_document(rel: str) -> bool:
+    """True for the system specification and for a change note, which only `sdd:spec` writes.
+
+    Matched on the repository-relative path alone, so the rule needs no config. A
+    change's other files (`plan.md`, `sabotage.json`, `report.md`) are not listed here:
+    they fall to the role rules below, exactly as in 1.x.
+    """
+    if rel.startswith("docs/sdd/spec/"):
+        return True
+    parts = rel.split("/")
+    return (
+        len(parts) == 5
+        and parts[:3] == ["docs", "sdd", "changes"]
+        and parts[4] == "change.md"
+    )
+
+
 def _decide(payload: dict) -> tuple[str, str]:
     """The rules of the module docstring; may raise, `decide` turns that into allow."""
     role = role_of(payload.get("agent_type"))
@@ -124,6 +144,10 @@ def _decide(payload: dict) -> tuple[str, str]:
         rel = Path(target).relative_to(root).as_posix()
     except ValueError:
         return ALLOW  # outside the repository
+    if _is_spec_document(rel):
+        # Ahead of the role rules: a test glob that happens to cover docs/ must not
+        # let the test writer through.
+        return "deny", f"{role} may not change the specification or a change note; use sdd:spec: {rel}"
     if role == "test-writer":
         if not is_test_path(cfg, rel):
             return "deny", f"test-writer may write only under: {', '.join(cfg.test_globs)}"

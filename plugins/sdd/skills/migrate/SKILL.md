@@ -1,15 +1,23 @@
 ---
 name: migrate
-description: Moves a project from the 0.x sdd layout (markers 1 to 4, or 0.x documents with no marker) to marker 5 — writes .sdd/config.toml, leaves the old documents as they are, drafts one spec per cycle still in flight, writes the marker and commits — then offers an optional baseline of how well the existing tests notice planted breakage. Use when docs/.sdd-version holds a number below 5, or another sdd skill points here. Do not use on a project already at marker 5, on one that has never used sdd (sdd:spec sets that up), or to finish or approve a drafted spec (use sdd:spec).
+description: Starts a project's move to marker 6, the one system specification — writes the config, lays out what 1.x or 0.x left (passed features become areas keeping their criterion ids, unbuilt ones draft changes, and the 1.x feature documents are then deleted), derives criteria for the code nothing covers and takes the operator's approval of them as the change `backfill` with one chunk per area, then hands over to sdd:backfill, which tests them and writes the marker. Use when docs/.sdd-version holds a number below 6, when a project with code has never used sdd, or when another sdd skill points here. Do not use on a project already at marker 6, on one with no code that has never used sdd (sdd:spec sets it up), to resume a migration whose backfill plan is committed (use sdd:backfill), or to write or approve an ordinary change (use sdd:spec).
 ---
 
-# Migrating to marker 5
+# Migrating to marker 6
 
-This never deletes or rewrites an old document, never pushes, and changes code
-or tests only as step 4 allows. Below, the migration's own outputs are exactly:
-`.sdd/config.toml`; step 1's `.gitignore` edits (the `!.sdd/config.toml` rule,
-and a rule `.sdd/` turned into `.sdd/*`); each draft `docs/sdd/<feature>/spec.md`;
-and `docs/.sdd-version`.
+This never pushes, never rewrites an old document, deletes only the 1.x feature
+documents step 2 converts (git history keeps them), and never edits code or
+tests (only the sdd:backfill workflow changes tests). It works on its own branch
+and commits each step; the marker is written last: by `sdd:backfill` once `gate
+backfill` passes, or by step 3 when nothing is left to backfill and the suite
+and coverage are clean. It resumes from disk: a step whose commit is in `git
+log` is done, and once `docs/sdd/changes/backfill/plan.md` is committed the
+migration continues with `sdd:backfill`. Below, the migration's own outputs are
+exactly: `.sdd/config.toml` and step 1's `.gitignore` edits (both its rules);
+`docs/sdd/spec/`; `docs/sdd/changes/<change>/` for each draft change and for
+`backfill`; `docs/sdd/runs/<run>/plan.md`; the deletion of each converted
+`docs/sdd/<feature>/`, `docs/sdd/features.md` and `docs/sdd/baseline.md`; and
+`docs/.sdd-version`.
 
 ## Before changing anything
 
@@ -17,104 +25,126 @@ These refusals come first and change nothing; refuse unless each holds:
 
 1. **A git repository.** If `git rev-parse --is-inside-work-tree` fails, stop:
    not a git repository.
-2. **Not migrated yet.** If `docs/.sdd-version` holds a committed `5`, stop: it
-   is already migrated (the operator may still ask for step 5 alone). An
-   uncommitted `5` is an earlier run that stopped before its commit: carry on.
-3. **The old layout is there.** With no marker and none of `docs/requirements/`,
-   `docs/ws/`, `docs/handoff/` or `docs/plan.md`, it has no 0.x documents: stop
-   and point to `sdd:spec`, which sets a new project up.
-4. **No uncommitted work of the operator's.** `git status --porcelain
-   --untracked-files=all` may list only the migration's own outputs (an
-   interrupted run's). Anything else: stop; it must not mix into the one commit.
+2. **Not migrated yet.** If `docs/.sdd-version` holds a committed `6`, stop:
+   already migrated.
+3. **Something to migrate.** A marker below 6; or none, with 0.x documents
+   (`docs/requirements/`, `docs/ws/`, `docs/handoff/`, `docs/plan.md`) or
+   tracked source code. With neither (no 0.x documents and no code): stop and
+   point to `sdd:spec`, which sets a new project up.
+4. **No 1.x feature unfinished.** A 1.x feature is a `docs/sdd/<feature>/` whose
+   `spec.md` has `feature:` frontmatter (2.0's area files have `area:`). It is
+   `spec-draft` (`status: draft`), `spec-approved` (approved, no `plan.md`),
+   `building` (an unticked `- [ ] **C<n>**`), `built` (all ticked, no
+   `report.md`), or its report's `status:`. Any `building`, `built`, `fail` or
+   `blocked`: stop; finish or abandon it under 1.x first. One named `spec`,
+   `changes` or `runs` (a 2.0 path): stop until the operator renames it under
+   1.x, in its own commit.
+5. **Not the default branch** (the remote's `HEAD`, else `main`): offer
+   `git switch -c sdd-migrate`; on no, stop.
+6. **No uncommitted work of the operator's**: `git status --porcelain
+   --untracked-files=all -- . ':(exclude).claude/worktrees'` lists only the
+   migration's own outputs (an interrupted run's), nothing else; else stop.
 
-The old marker picks where step 3 reads (none to `3`: flat; `4`: per workstream).
-Each step keeps output that already exists, so a re-run resumes.
+### 1. Set up the configuration
 
-### 1. Write `.sdd/config.toml`
+If `.sdd/config.toml` exists, keep it. Otherwise detect what the repository
+declares (Makefile `test` target, `package.json` scripts, `pyproject.toml`,
+`pytest.ini`, `tox.ini`, `Cargo.toml`, `go.mod`, the source and test dirs),
+preferring its own entry point (`make test` over a bare `pytest`). Ask the
+operator to confirm or correct, then write `test_command`, `source_globs`,
+`test_globs` and `mutation_command` (`""` for none); the globs are TOML lists of
+strings, such as `["src/**"]`, never one string. Offer `focused_test_command`
+(it must contain `{files}`): the backfill runs the tests after every edit it
+plants, so a slow suite needs it most here. Run `git check-ignore -q
+.sdd/config.toml` even when the file already existed (exit 1: not ignored). If
+ignored, offer to add `!.sdd/config.toml` to `.gitignore`, turning a rule
+`.sdd/` into `.sdd/*`. Commit what changed: `git commit -m "chore(sdd): set up
+the migration" -- <those paths>`: before the backfill's base, since the gate
+fails a change whose range edits the config at all, even to add
+`focused_test_command`: settle every command now. Once the backfill's base
+exists, a config edit can be placed before it only by rewriting the branch.
 
-If it exists, keep it. Otherwise detect what the repository declares (Makefile
-`test` target, `package.json` scripts, `pyproject.toml`, `pytest.ini`,
-`tox.ini`, `Cargo.toml`, `go.mod`, the source and test dirs), preferring its own
-entry point (`make test` over a bare `pytest`: it carries the environment
-setup). Ask the operator to confirm or correct the command and globs, then write
-`test_command`, `source_globs`, `test_globs`, `mutation_command` and, for a slow
-suite, `focused_test_command` (`""` for none; globs as TOML lists). Run `git check-ignore -q .sdd/config.toml` even
-when the file already existed (exit 1: not ignored). If ignored, stop: the gate
-and hook read it in every worktree; offer to add `!.sdd/config.toml` to
-`.gitignore`, turning a rule `.sdd/` into `.sdd/*` so the exception applies.
+### 2. Lay out what 1.x and 0.x left
 
-### 2. Leave the old documents where they are
+The 0.x documents stay where they are, as history: `docs/requirements/`,
+`docs/spec/`, `docs/research/`, `docs/ws/`, `docs/handoff/`, `docs/plan.md`,
+`docs/plan-history/` and `docs/verification.md`. The 1.x ones go (below): a
+passed feature's `spec.md` would be a second, drifting copy of the
+specification. An area file is frontmatter `area:` and `next:` (above every id
+in it), `## Purpose`, `## Criteria` (items `**AC-<area>-<n>** ...`) and
+optionally `## Left open on purpose`; each gets a line in
+`docs/sdd/spec/README.md`, the index. Always write and commit the index in this
+step, even with no area to list (a heading alone will do): the tool recognises a
+migration only from tracked files, so until then every `sddcheck.py` call below
+is refused with `run sdd:migrate`.
 
-`docs/requirements/`, `docs/spec/`, `docs/research/`, `docs/ws/`, `docs/handoff/`,
-`docs/plan.md`, `docs/plan-history/`, `docs/verification.md`: history, never read.
+- **From marker 5.** Each `pass` feature becomes the area `<feature>`, its
+  criteria moved verbatim with their ids (`AC-<feature>-<n>`), so no test is
+  edited. Apply each later feature's `## Behaviour that changes` entries to the
+  earlier areas' text, the operator confirming each. Each `spec-draft` or
+  `spec-approved` feature becomes a draft change: `change.md` with `status:
+  draft`, its intent and non-goals, and its criteria under `## Notes` for
+  `sdd:spec` to place. Write no `base:` in it: any migration commit as its base
+  would put the derived areas in its delta, so `sdd:spec` writes one on the
+  change's own branch. A `features.md` listing an unbuilt feature becomes a
+  draft run plan.
+- **From 0.x** (markers 1 to 4, or 0.x documents with no marker): each cycle in
+  flight (a `kickoff.md` under `docs/ws/<id>/`, or `docs/handoff/`, whose
+  verification is missing or not `status: pass`) becomes a draft change, with
+  the kickoff's intent and its plan's unticked tasks under `## Notes`.
+- A name is lower-cased, each run outside `[a-z0-9]` made one hyphen, outer
+  hyphens dropped, and must match `[a-z0-9]+(-[a-z0-9]+)*`; on a clash, ask.
 
-### 3. Draft a spec for each cycle in flight
+Then check the conversion: every criterion id in each converted feature's
+`spec.md` is in its area file (passed) or under its draft note's `## Notes`
+(unbuilt), or the operator confirms it retired (a later feature's `## Behaviour
+that changes` entry dropped it); a `features.md` naming an unbuilt feature has
+its run plan. An id unaccounted for: stop before the layout commit, fix the
+conversion or ask, and delete and commit nothing until every id is accounted
+for. Then, by each converted feature's original (not normalised) name, run
+`git rm -r -q -- docs/sdd/<feature>`, then `git rm -q -- docs/sdd/features.md`
+and `git rm -q -- docs/sdd/baseline.md` (the baseline the backfill replaces)
+where they exist; git history keeps them. Never delete `docs/sdd/spec/`,
+`docs/sdd/changes/` or `docs/sdd/runs/`. Commit it all, naming the deleted paths
+too (left staged, they block `sdd:backfill`'s clean tree): `git commit -m
+"chore(sdd): lay out the specification" -- <those paths>`. Re-run after an
+interruption, read a feature whose documents are staged for deletion from
+`HEAD` (`git show HEAD:docs/sdd/<feature>/spec.md`).
 
-Under marker `4` each `docs/ws/<id>/kickoff.md` is a cycle, its plan and
-verification beside it; under the flat layout the one cycle is
-`docs/handoff/kickoff.md`, with `docs/plan.md` and `docs/verification.md`. A
-cycle is in flight when its verification is missing or not `status: pass`; a
-pass counts only when the verification's `research_id:` equals the kickoff's
-(if the kickoff has one). Each workstream in flight gets a draft; one whose
-verification passed gets none. A flat `docs/plan.md` with unticked tasks and
-no kickoff gets no draft: tell the operator it is open work left undrafted.
+### 3. Derive the rest; the operator approves it
 
-The feature name is the workstream id lower-cased, each run outside `[a-z0-9]`
-made one hyphen, outer hyphens dropped (`ISSUE_42` → `issue-42`); for `default`
-or the flat layout, propose one from the kickoff's title. A proposed or
-corrected name gets the same treatment and must match `[a-z0-9]+(-[a-z0-9]+)*`.
-If two workstreams come to the same name, ask for another for the second;
-never skip it.
+For behaviour no laid-out area covers (all of it, in a project never on 1.x):
+read the code, the tests and the 0.x documents (the 1.x ones are laid out);
+propose areas; draft criteria per area, each observable from outside the code
+with a concrete input and its expected result, and what is deliberately unpinned
+under `## Left open on purpose`. Where code and documents disagree, ask. Write
+the areas and their index lines, then `docs/sdd/changes/backfill/change.md`:
+`change: backfill`, `status: draft`, `base:` the output of `git rev-parse HEAD`
+(step 2's commit, before any derived area), `## Intent`, `## Non-goals`,
+`## Assumptions`, and `None.` under `## Defects`, `## Other tests that change`
+and `## Expected failures`. Show the operator the whole derived specification:
+the one place they read all of it, and the human gate of the migration. Revise
+until a clear yes; then set `status: approved` and `approved_by: operator` first
+(the hash covers the label), then `contract_sha256:` to what
+`python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" contract-hash backfill`
+prints, and `git commit -m "docs(backfill): approve" -- <the areas, the index,
+the note>`.
 
-If `docs/sdd/<feature>/spec.md` exists (an earlier run's or the operator's),
-leave it. Otherwise write frontmatter `feature: <feature>`, `status: draft`, and:
+Then write `docs/sdd/changes/backfill/plan.md`: frontmatter `change: backfill`,
+the same `contract_sha256:` and `base:`; one chunk per area, `- [ ] **C<n>** —
+<area>`, with indented `AC:` (the area's derived ids), `Interface: existing
+code`, `Paths:` (the source files carrying its behaviour) and `Depends on:
+none`. Commit it alone as `chore(backfill): plan`; continue with `sdd:backfill`.
 
-- `## Intent` and `## Non-goals`, from the kickoff;
-- `## Research notes`: what the findings the kickoff names settled
-  (`docs/research/RS-*/findings.md`), and the path of every old document used;
-- `## Acceptance criteria`: first the plan's unticked tasks (an earlier cycle's
-  plan too: open work is open; note which plan), one list item each,
-  `**AC-<feature>-<n>**` from 1 in the task's own words, then the kickoff's aims
-  they do not cover. With no plan yet (a cycle at research), the draft comes
-  from the kickoff alone and this section says the criteria are still to come;
-- `## Behaviour that changes`: what the kickoff says, else that it is still to
-  be decided — never `None.`, which claims no existing test changes.
-
-The operator finishes each draft with `sdd:spec`; say which got one, and why.
-
-### 4. Write `docs/.sdd-version` and commit
-
-Last, so an interrupted run reads as unmigrated. Write `5`, then stage by name
-every uncommitted path of the migration's own outputs, whichever run wrote it:
-`git commit -m "chore(sdd): migrate to marker 5" -- <those paths>`.
-A project test or instruction file may pin the old marker and now be wrong:
-name each and ask before changing it; an agreed change is its own later commit.
-
-### 5. Offer the baseline (optional)
-
-Ask first: one agent per module plants small edits in the existing code and
-reports which no test noticed (if `docs/sdd/baseline.md` exists, offer a redo).
-`modules` are the top-level source directories or packages (for `src/**`, each
-under `src/`) minus `test_globs` matches, as the operator adjusts. Launch:
-
-```
-Workflow {name: "sdd:baseline", args: {
-  modules:          ["<module>", "..."],
-  testCommand:      "<test_command from .sdd/config.toml>",
-  head:             "<git rev-parse HEAD>",
-  samplesPerModule: 5
-}}
-```
-
-If the named launch is refused, Read `${CLAUDE_PLUGIN_ROOT}/workflows/baseline.js`
-and pass its text as the inline `script` with the same `args`.
-
-Write `docs/sdd/baseline.md`: first, that the numbers are information about
-where the existing tests are thin, not a threshold and not a gate. Then the
-commit measured, one table row per module (tried out of `samplesPerModule`,
-survived, crashed, possibly equivalent, error), and each module's survivors,
-the possibly equivalent ones apart. An error means nothing was measured:
-`baseline-failed`, tests fail in a clean worktree (often a virtualenv;
-`sdd:build` would fail too); `agent-died`, run it again; `nothing-measured`, no
-edit ran the tests. Commit with
-`git commit -m "docs(sdd): record sabotage baseline" -- docs/sdd/baseline.md`.
+If the operator agrees that nothing is uncovered (every behaviour sits in areas
+whose 1.x features passed their gate), there is no backfill, so check instead:
+run the test command, then `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py"
+coverage` (uncovered and dangling tokens). Only if both are clean, write `6` to
+`docs/.sdd-version` and `git commit -m "chore(sdd): migrate to marker 6" --
+<those paths>` (the migration's own outputs, uncommitted). A criterion no test
+names means there is something to backfill after all: write the backfill note
+and plan as above with `base:` the parent of step 2's commit, so the laid-out
+areas are its delta. That parent is step 1's commit, or, when step 1 committed
+nothing (the config kept as it was), the commit the migration started from. Then
+continue with `sdd:backfill`. A dangling token or a failing suite: show it to
+the operator; write no marker.
