@@ -100,6 +100,13 @@ and writes it itself.
   observable that the specification neither requires nor releases. It carries
   a question, is answered through `/sdd:spec` with a criterion or a
   `## Left open on purpose` line, and is re-classified by the next build.
+  The planted edits no test caught are killed together: one test writer adds
+  a test for each, one merge brings them in, and one saboteur plants each edit
+  again, a round at a time, so a chunk or area costs a few whole-suite runs
+  for its kill tests where a run per edit cost three each. A sabotage step
+  whose test command fails before any edit is planted is run once more before
+  it blocks: the merge before it passed on the same tree, so one flaky test
+  no longer rewinds a whole chunk or area.
 - **Backfill.** The workflow runs the whole test command before its first
   area, in the checkout its merges use, and blocks (`suite`) if it fails. After
   a merge, a failing test in a file the area's merges did not change blocks the

@@ -102,7 +102,8 @@ changes are made against it.
   - `attempts`: a chunk or review finding still fails after its repair rounds.
     Read the detail; amend the change or re-run.
   - `integrity`: a branch broke its role's rules, a merge of tests conflicted,
-    or the tests fail before any sabotage edit. Inspect the named paths.
+    or the tests fail before any sabotage edit (the run tries that once more
+    first, so a single flaky failure does not block). Inspect the named paths.
     Two sabotage blocks are `integrity` too: "saboteur planted no edits" (the
     chunk changed no source the saboteur could edit: check its `Paths:` line,
     and re-plan if it is not a real chunk) and "no planted edit ran the tests"

@@ -52,6 +52,10 @@ const FAIL = (test = 't_bad', criteria = ['AC-pricing-1'], file = OWN) => ({
   failures: [{ test, file, message: `${test} FAILED-MESSAGE`, criteria }],
 })
 /** A saboteur report: a passing baseline and these edits. */
+/** The ids of the edits a kill-round prompt lists (`- <id>: <behaviour>`). */
+const listed = (prompt) => [...prompt.matchAll(/^- (C\d+-\d+): /gm)].map((m) => m[1])
+/** A verify-kill report: a passing baseline and these edit ids caught. */
+const VK = (...caught) => ({ baselinePassed: true, caught })
 const SAB = (...edits) => ({ baselinePassed: true, baselineOutput: '', edits })
 const E = (behaviour, caught, crashed = false) => ({ behaviour, caught, crashed })
 
@@ -66,7 +70,8 @@ const DEFAULTS = {
   sabotage: () => SAB(E('B-CAUGHT', true)),
   classify: () => ({ rulings: [] }),
   'kill-test': () => WORKED,
-  'verify-kill': () => ({ baselinePassed: true, caught: true }),
+  // Catches every edit the prompt lists unless a test says otherwise.
+  'verify-kill': (n, label, prompt) => VK(...listed(prompt)),
   close: (n, label) => ({ head: `sha-${label}-${n}` }),
 }
 
@@ -167,7 +172,7 @@ test('sabotage prompts name the area paths and use the focused command when give
     classify: { rulings: [{ id: 'C1-1', ruling: 'test', reason: '', question: '' }] },
   }
   const focused = await backfill({ areas: [area], focusedTestCommand: 'pytest {files}' }, survivor)
-  for (const label of ['sabotage:pricing', 'verify-kill:pricing:C1-1']) {
+  for (const label of ['sabotage:pricing', 'verify-kill:pricing']) {
     const p = prompt(focused.calls, label)
     assert.ok(p.includes('src/price.py') && p.includes('src/tax.py'), label)
     assert.ok(p.includes('pytest {files}'), label)
@@ -175,7 +180,7 @@ test('sabotage prompts name the area paths and use the focused command when give
     assert.ok(p.includes('do not run it'), label)
   }
   const whole = await backfill({ areas: [area] }, survivor)
-  for (const label of ['sabotage:pricing', 'verify-kill:pricing:C1-1']) {
+  for (const label of ['sabotage:pricing', 'verify-kill:pricing']) {
     const p = prompt(whole.calls, label)
     assert.ok(p.includes('Test command: `make test`'), label)
     assert.ok(!p.includes('{files}'), label)
@@ -237,7 +242,7 @@ test('survivors are classified: equivalent and unspecified recorded, test ruled 
   assert.deepEqual(labels(calls), [
     'suite:base',
     'tests:pricing', 'merge:pricing', 'sabotage:pricing', 'classify:pricing',
-    'kill-test:pricing:C1-4', 'merge:pricing', 'verify-kill:pricing:C1-4', 'close:pricing',
+    'kill-test:pricing', 'merge:pricing', 'verify-kill:pricing', 'close:pricing',
   ])
   assert.deepEqual(
     result.sabotage.map((e) => [e.id, e.outcome, e.reason, e.question]),
@@ -251,9 +256,9 @@ test('survivors are classified: equivalent and unspecified recorded, test ruled 
   assert.equal(result.status, 'done')
   // The kill test starts from the tests sha the merge reported, blind to nothing
   // but the behaviour; the second merge checks the kill-test branch from there.
-  assert.match(prompt(calls, 'kill-test:pricing:C1-4'), /git reset --hard sha-merge:pricing-1-tests\n/)
-  assert.ok(prompt(calls, 'kill-test:pricing:C1-4').includes('B-KILL'))
-  assert.ok(prompt(calls, 'kill-test:pricing:C1-4').includes('mark no test as an expected failure'))
+  assert.match(prompt(calls, 'kill-test:pricing'), /git reset --hard sha-merge:pricing-1-tests\n/)
+  assert.ok(prompt(calls, 'kill-test:pricing').includes('B-KILL'))
+  assert.ok(prompt(calls, 'kill-test:pricing').includes('mark no test as an expected failure'))
   assert.ok(prompt(calls, 'merge:pricing', 1).includes('--start sha-merge:pricing-1-tests'))
   // The ledger written at close holds every entry.
   assert.ok(prompt(calls, 'close:pricing').includes('"Q-UNSPEC?"'))
@@ -263,12 +268,48 @@ test('a survivor no kill round catches is recorded survived; the area still clos
   const { result, calls } = await backfill({ maxAttempts: 2 }, {
     sabotage: SAB(E('B-KILL', false)),
     classify: { rulings: [{ id: 'C1-1', ruling: 'test', reason: '', question: '' }] },
-    'verify-kill': { baselinePassed: true, caught: false },
+    'verify-kill': VK(),
   })
   assert.equal(labels(calls).filter((l) => l.startsWith('kill-test')).length, 2)
   assert.equal(result.sabotage[0].outcome, 'survived')
   assert.match(result.sabotage[0].reason, /2 kill rounds/)
   assert.equal(result.areas[0].closed, true)
+})
+
+test('the survivors of an area are killed together, and a later round takes only those still uncaught', async () => {
+  const { result, calls } = await backfill({}, {
+    sabotage: SAB(E('B1', false), E('B2', false), E('B3', false)),
+    // An id left out of `caught` is not a catch.
+    'verify-kill': (n) => (n === 1 ? VK('C1-1', 'C1-3') : VK('C1-2')),
+  })
+  assert.deepEqual(labels(calls).slice(labels(calls).indexOf('kill-test:pricing')), [
+    'kill-test:pricing', 'merge:pricing', 'verify-kill:pricing',
+    'kill-test:pricing', 'merge:pricing', 'verify-kill:pricing', 'close:pricing',
+  ])
+  for (const label of ['kill-test:pricing', 'verify-kill:pricing']) {
+    assert.deepEqual(listed(prompt(calls, label, 0)), ['C1-1', 'C1-2', 'C1-3'], label)
+    assert.deepEqual(listed(prompt(calls, label, 1)), ['C1-2'], label)
+  }
+  assert.match(prompt(calls, 'verify-kill:pricing'), /one at a time/)
+  assert.ok(prompt(calls, 'kill-test:pricing', 1).includes('did not catch'))
+  assert.deepEqual(result.sabotage.map((e) => e.outcome), ['test-added', 'test-added', 'test-added'])
+})
+
+test('a baseline that fails once is run again; one that fails twice blocks', async () => {
+  // One flaky test must not rewind a whole area: the merge before passed on the same tree.
+  const flaky = (ok) => (n, label, prompt) => (n === 1 ? { ...ok(prompt), baselinePassed: false } : ok(prompt))
+  const { result, calls } = await backfill({}, {
+    sabotage: flaky(() => SAB(E('B1', false))),
+    'verify-kill': flaky((prompt) => VK(...listed(prompt))),
+  })
+  assert.equal(result.status, 'done')
+  assert.equal(labels(calls).filter((l) => l === 'sabotage:pricing').length, 2)
+  assert.equal(labels(calls).filter((l) => l === 'verify-kill:pricing').length, 2)
+  assert.equal(labels(calls).filter((l) => l === 'kill-test:pricing').length, 1)
+  assert.ok(!labels(calls).some((l) => l.startsWith('rewind:')))
+  const twice = await backfill({}, { sabotage: SAB(E('B1', false)), 'verify-kill': { baselinePassed: false, caught: [] } })
+  assert.deepEqual([twice.result.blocked.kind, twice.result.blocked.where], ['integrity', 'verify-kill:pricing'])
+  assert.equal(labels(twice.calls).filter((l) => l === 'verify-kill:pricing').length, 2)
 })
 
 test('a kill test that fails on the existing code is a dispute and rewinds the whole area', async () => {
@@ -489,7 +530,7 @@ test('the commit subjects are the ones sddcheck classifies', async () => {
   assert.ok(prompt(calls, 'merge:pricing').includes('git merge --no-ff -m "chore(backfill): merge C1 tests" sdd/backfill/pricing/tests'))
   assert.ok(prompt(calls, 'close:pricing').includes('`chore(backfill): close C1`'))
   assert.ok(prompt(calls, 'close:pricing').includes('docs/sdd/changes/backfill/plan.md'))
-  assert.ok(prompt(calls, 'kill-test:pricing:C1-1').includes('test(backfill):'))
+  assert.ok(prompt(calls, 'kill-test:pricing').includes('test(backfill):'))
 })
 
 // ---------------------------------------------------------------------------

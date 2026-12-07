@@ -48,10 +48,15 @@ export const meta = {
 //   sabotage:<area>  a saboteur plants edits in the area's `paths`, limited to
 //                    the behaviour its criteria describe; survivors go to
 //                    `classify:<area>` (`equivalent`, `unspecified`, `test`, as
-//                    in build.js), and each `test` survivor gets a blind
-//                    `kill-test:<area>:<id>`, merged by `merge:<area>` (a
-//                    failure there is a dispute too) and re-planted by
-//                    `verify-kill:<area>:<id>`, up to `maxAttempts` rounds.
+//                    in build.js), and the `test` survivors are killed
+//                    together, a round at a time: one blind `kill-test:<area>`
+//                    writes a test for each, `merge:<area>` merges them (a
+//                    failure there is a dispute too) and one
+//                    `verify-kill:<area>` plants each edit again in turn; those
+//                    not caught go to the next round, up to `maxAttempts`. A
+//                    `sabotage` or `verify-kill` whose test command fails
+//                    before any edit is planted is run once more before it
+//                    blocks, as in build.js.
 //   close:<area>     ticks the area's chunk in docs/sdd/changes/backfill/plan.md
 //                    and writes its sabotage ledger entries, in one commit.
 //
@@ -278,7 +283,8 @@ const SUITE = {
 }
 const VERIFY = {
   type: 'object',
-  properties: {baselinePassed: {type: 'boolean'}, caught: {type: 'boolean'}},
+  // `caught`: the ids of the edits a test failed on; an id left out was not caught.
+  properties: {baselinePassed: {type: 'boolean'}, caught: {type: 'array', items: {type: 'string'}}},
   required: ['baselinePassed', 'caught'],
 }
 
@@ -436,7 +442,7 @@ async function land(area) {
 /** The area's sabotage check; returns its ledger entries. */
 async function sabotage(area) {
   const label = `sabotage:${area.name}`
-  const report = await isolated(label, sabotagePrompt(area), 'sdd:saboteur', SABOTAGE, 'Sabotage')
+  const report = await withBaseline(label, sabotagePrompt(area), SABOTAGE)
   if (!report.baselinePassed) {
     throw new Blocked('integrity', label, `the test command fails on the merged area before any edit:\n${report.baselineOutput}`)
   }
@@ -458,17 +464,33 @@ async function sabotage(area) {
   const survivors = entries.filter((e) => e.outcome === 'survived')
   if (survivors.length === 0) return entries
   await classify(area, survivors)
-  // Survivors go one at a time: each kill round merges onto the branch.
-  for (const e of survivors.filter((x) => x.outcome === 'survived')) {
-    if (await kill(area, e)) {
-      e.outcome = 'test-added'
-    } else {
-      // Recorded, not a block: gate check 4 fails on it until the operator
-      // settles it, as in build.js.
-      e.reason = `no test caught it in ${MAX_ATTEMPTS} kill rounds`
-    }
+  // The survivors are killed together, a round at a time: one merge and one
+  // baseline serve the whole round.
+  let open = survivors.filter((x) => x.outcome === 'survived')
+  for (let round = 1; round <= MAX_ATTEMPTS && open.length > 0; round++) {
+    const caught = await killRound(area, open, round)
+    for (const e of open) if (caught.has(e.id)) e.outcome = 'test-added'
+    open = open.filter((e) => e.outcome === 'survived')
   }
+  // Recorded, not a block: gate check 4 fails on it until the operator
+  // settles it, as in build.js.
+  for (const e of open) e.reason = `no test caught it in ${MAX_ATTEMPTS} kill rounds`
   return entries
+}
+
+/**
+ * Run a saboteur job whose report starts with the test command on the clean
+ * tree. A failing baseline is run once more before the caller blocks on it:
+ * the merge just before passed on this tree, so one failure is most often a
+ * flaky test, and the block rewinds the whole area.
+ */
+async function withBaseline(label, prompt, schema) {
+  let report = await isolated(label, prompt, 'sdd:saboteur', schema, 'Sabotage')
+  if (!report.baselinePassed) {
+    log(`${label}: the test command failed before any edit was planted; running it once more`)
+    report = await isolated(label, prompt, 'sdd:saboteur', schema, 'Sabotage')
+  }
+  return report
 }
 
 /** Rule on survivors with the classifier, updating each entry in place. */
@@ -496,23 +518,20 @@ async function classify(area, survivors) {
 }
 
 /**
- * Kill one surviving edit: a test from the area's tests sha, merged, then the
- * edit planted again. True once caught, false after `maxAttempts` rounds.
+ * One kill round over the surviving edits in `open`: one test writer adds a
+ * test for each from the area's tests sha, one merge brings them in, and one
+ * saboteur plants each edit again. Returns the set of ids caught.
  */
-async function kill(area, e) {
-  const suffix = `${area.name}:${e.id}`
-  for (let round = 1; round <= MAX_ATTEMPTS; round++) {
-    area.testsStart = area.testsHead
-    await isolated(`kill-test:${suffix}`, killTestPrompt(area, e, round), 'sdd:test-writer', WORK, 'Sabotage')
-    await merge(area)
-    const label = `verify-kill:${suffix}`
-    const check = await isolated(label, verifyKillPrompt(area, e), 'sdd:saboteur', VERIFY, 'Sabotage')
-    if (!check.baselinePassed) {
-      throw new Blocked('integrity', label, 'the test command fails on the clean tree before the edit is planted again')
-    }
-    if (check.caught) return true
+async function killRound(area, open, round) {
+  area.testsStart = area.testsHead
+  await isolated(`kill-test:${area.name}`, killTestPrompt(area, open, round), 'sdd:test-writer', WORK, 'Sabotage')
+  await merge(area)
+  const label = `verify-kill:${area.name}`
+  const check = await withBaseline(label, verifyKillPrompt(area, open), VERIFY)
+  if (!check.baselinePassed) {
+    throw new Blocked('integrity', label, 'the test command fails on the clean tree before any edit is planted again')
   }
-  return false
+  return new Set(check.caught)
 }
 
 // --- Main flow --------------------------------------------------------------
@@ -786,44 +805,49 @@ Give one ruling per id, with \`reason\` and \`question\` always present (empty w
 When in doubt between \`equivalent\` and the others, it is not equivalent; when a criterion can fairly be read to decide the behaviour, it is \`test\`.`
 }
 
-function killTestPrompt(area, e, round) {
+/** The planted edits of a kill round, one `- <id>: <behaviour>` line each. */
+function describeEdits(open) {
+  return open.map((e) => `- ${e.id}: ${e.behaviour}`).join('\n')
+}
+
+function killTestPrompt(area, open, round) {
   const again =
     round > 1
-      ? '\nA test added for this earlier did not catch the change when it was planted again; pin the behaviour more precisely.\n'
+      ? '\nA test added for each of these earlier did not catch its change when it was planted again; pin each behaviour more precisely.\n'
       : ''
   return `${resetTo(area.testsHead)}
 ${backfillNote()}
 
-Add a test to the area \`${area.name}\` (chunk ${area.chunk}). Your tree is the area's tests branch. Someone changed the code behind these criteria like this and no test noticed:
+Add tests to the area \`${area.name}\` (chunk ${area.chunk}). Your tree is the area's tests branch. Someone changed the code behind these criteria in each of these ways, one at a time, and no test noticed:
 
-    ${e.behaviour}
+${describeEdits(open)}
 
 ${criteriaOf(area)}
 
-Write a test that pins the behaviour the specification requires here, naming the criterion it pins by its token, so that this change would fail it. Write the assertion from the criterion, not from what the code returns, and mark no test as an expected failure, skipped or disabled. Put it in a test file this backfill added, or a new one; ${annotationRule(area).replace(/^An existing/, 'an existing')}
+For each one, write a test that pins the behaviour the specification requires there, naming the criterion it pins by its token, so that the change would fail it. Write each assertion from the criterion, not from what the code returns, and mark no test as an expected failure, skipped or disabled. Put them in a test file this backfill added, or a new one; ${annotationRule(area).replace(/^An existing/, 'an existing')}
 ${again}
 Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
 
     git branch -f ${testsBranch(area)} HEAD
 
-Return \`branch\` (${testsBranch(area)}) and \`summary\`: the commit sha and each test you added.
+Return \`branch\` (${testsBranch(area)}) and \`summary\`: the commit sha and each test you added, with the id of the change it is for.
 
 ${abortNote()}`
 }
 
-function verifyKillPrompt(area, e) {
+function verifyKillPrompt(area, open) {
   return `${resetTo(tip)}
 ${backfillNote()}
 
-Your tree is the branch with the area \`${area.name}\` merged, including a test just added to catch this change, which the suite earlier failed to notice:
+Your tree is the branch with the area \`${area.name}\` merged, including tests just added to catch these changes, which the suite earlier failed to notice:
 
-    ${e.behaviour}
+${describeEdits(open)}
 
-${sabotageCommand(area)} First run it once on the clean tree. Report \`baselinePassed\`: true only if it exits 0; if it does not, plant nothing and return \`caught: false\`.
+${sabotageCommand(area)} First run it once on the clean tree. Report \`baselinePassed\`: true only if it exits 0; if it does not, plant nothing and return an empty \`caught\`.
 
-The change was planted in one of the area's source files (${area.paths.join(', ')}). Plant that one change again, and only it, then run the same command again, then restore the file (\`git checkout -- <file>\`) and check no tracked changes remain.
+The changes were planted in the area's source files (${area.paths.join(', ')}). Take the changes one at a time: plant that one change again, and only it, run the same command again, then restore the file (\`git checkout -- <file>\`) and check no tracked changes remain before the next.
 
-Return \`caught\`: true only if a test failed with the change in place. A crash before any test runs is not a catch. Commit nothing and publish no branch.`
+Return \`caught\`: the ids of the changes a test failed on while each was in place. A crash before any test runs is not a catch. Commit nothing and publish no branch.`
 }
 
 /**

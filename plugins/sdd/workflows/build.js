@@ -59,12 +59,18 @@ export const meta = {
 //             source files its Paths name, limited to its criteria); survivors
 //             go to `classify:<C>`: `equivalent` (with a reason), `unspecified`
 //             (with the question it poses; recorded, no kill, the build goes on,
-//             gate check 4 fails on it) or `test`. Each `test` survivor (or one
-//             with no usable ruling) gets a blind `kill-test:<C>:<id>`, merged by `merge:<C>`
-//             (a failing merge takes the arbiter path above) and re-planted by
-//             `verify-kill:<C>:<id>`, up to `maxAttempts` rounds. A survivor
+//             gate check 4 fails on it) or `test`. The `test` survivors (and those
+//             with no usable ruling) are killed together, a round at a time:
+//             one blind `kill-test:<C>` writes a test for each, `merge:<C>`
+//             merges them (a failing merge takes the arbiter path above) and
+//             one `verify-kill:<C>` plants each edit again in turn; those not
+//             caught go to the next round, up to `maxAttempts` rounds. A survivor
 //             still uncaught then is recorded `survived` and the chunk closes;
 //             the run does not block for it (gate check 4 fails instead).
+//             A `sabotage` or `verify-kill` whose test command fails before
+//             any edit is planted is run once more before it blocks: the merge
+//             before it passed on the same tree, so a first failure is most
+//             often a flaky test, and a block rewinds the whole chunk.
 //   Review    After the last chunk: `refs` finds every chunk's tests sha, then
 //             rounds of `review:<r>`; each behavioural finding is turned into a
 //             test by `finding-test:<id>` and run by `finding-run:<id>`; a test
@@ -404,10 +410,11 @@ const BRANCHES = {
   properties: {impl: {type: 'string'}, tests: {type: 'string'}},
   required: ['impl', 'tests'],
 }
-// As for SABOTAGE: a catch on a suite that already fails is no catch.
+// As for SABOTAGE: a catch on a suite that already fails is no catch. `caught`
+// lists the ids of the edits a test failed on; an id left out was not caught.
 const VERIFY = {
   type: 'object',
-  properties: {baselinePassed: {type: 'boolean'}, caught: {type: 'boolean'}},
+  properties: {baselinePassed: {type: 'boolean'}, caught: {type: 'array', items: {type: 'string'}}},
   required: ['baselinePassed', 'caught'],
 }
 // Every chunk's tests-branch sha ('' when the branch does not exist).
@@ -780,9 +787,7 @@ async function land(chunk) {
 async function sabotage(chunk, entry) {
   const label = `sabotage:${chunk.id}`
   chunk.ledger = []
-  const [report] = await dispatchIsolated([
-    {label, prompt: sabotagePrompt(chunk), agentType: 'sdd:saboteur', schema: SABOTAGE, phase: 'Sabotage'},
-  ])
+  const report = await withBaseline({label, prompt: sabotagePrompt(chunk), agentType: 'sdd:saboteur', schema: SABOTAGE, phase: 'Sabotage'})
   if (!report.baselinePassed) {
     throw new Blocked('integrity', label, `the test command fails on the merged chunk before any edit:\n${report.baselineOutput}`)
   }
@@ -827,30 +832,44 @@ async function sabotage(chunk, entry) {
 }
 
 /**
- * Kill each of `real` (entries still `survived` after the classifier) in turn,
- * updating each in place: `test-added` once caught, or left `survived` with
- * the reason when the kill rounds run out. Returns null when a plan ruling
- * redid the chunk during a merge (the caller checks the new code again), else
- * true.
+ * Run a saboteur job whose report starts with the test command on the clean
+ * tree. A failing baseline is run once more before the caller blocks on it:
+ * the merge just before passed on this tree, so one failure is most often a
+ * flaky test, and the block rewinds the whole chunk.
+ */
+async function withBaseline(job) {
+  let [report] = await dispatchIsolated([job])
+  if (!report.baselinePassed) {
+    log(`${job.label}: the test command failed before any edit was planted; running it once more`)
+    ;[report] = await dispatchIsolated([job])
+  }
+  return report
+}
+
+/**
+ * Kill `real` (entries still `survived` after the classifier) together, a
+ * round at a time, updating each in place: `test-added` once caught, or left
+ * `survived` with the reason when the kill rounds run out. Returns null when a
+ * plan ruling redid the chunk during a merge (the caller checks the new code
+ * again), else true.
  */
 async function killAll(chunk, real, entry) {
-  // Each kill round merges onto the change branch, so survivors go one at a time.
-  for (const [i, e] of real.entries()) {
-    let killed
+  let open = real
+  for (let round = 1; round <= MAX_ATTEMPTS && open.length > 0; round++) {
+    let caught
     try {
-      killed = await kill(chunk, e, entry)
+      caught = await killRound(chunk, open, round, entry)
     } catch (err) {
       // A block from something else (a dead agent, an integrity finding, a
       // chunk out of repair rounds) still ends the run and rewinds the chunk.
-      e.reason = 'kill interrupted by a block'
-      for (const rest of real.slice(i + 1)) rest.reason = `not attempted: the run stopped at ${e.id}`
+      for (const e of open) e.reason = 'kill interrupted by a block'
       throw err
     }
-    if (killed === null) return null
-    if (killed) {
-      e.outcome = 'test-added'
-      continue
-    }
+    if (caught === null) return null
+    for (const e of open) if (caught.has(e.id)) e.outcome = 'test-added'
+    open = open.filter((e) => e.outcome === 'survived')
+  }
+  for (const e of open) {
     // Out of kill rounds: recorded `survived`, not a block (decision after the
     // final review). The chunk closes with it in the ledger, and gate check 4
     // fails on it until the operator settles it: they commit a test that
@@ -909,33 +928,27 @@ async function classify(chunk, survivors, label, context = '', schema = CLASSIFY
 }
 
 /**
- * Kill one surviving edit: a blind test from the chunk's tests sha, merged
- * like any test repair, then the edit planted again on the new tip. Returns
- * true once the re-planted edit is caught, false after `maxAttempts` rounds,
- * or null when a plan ruling redid the chunk during a merge.
+ * One kill round over the surviving edits in `open`: one blind test writer
+ * adds a test for each from the chunk's tests sha, one merge brings them in
+ * like any test repair, and one saboteur plants each edit again on the new
+ * tip. One merge and one baseline serve the whole round, where a round per
+ * edit ran the suite three times for each. Returns the set of ids caught, or
+ * null when a plan ruling redid the chunk during the merge.
  */
-async function kill(chunk, e, entry) {
-  // Kill tests never share a reset sha: survivors are killed one at a time and
-  // every round starts from the tests sha the previous merge reported, which
-  // already holds every earlier kill test. Two kill-test branches therefore
-  // never diverge from one commit, and cannot conflict with each other.
-  const suffix = `${chunk.id}:${e.id}`
-  for (let round = 1; round <= MAX_ATTEMPTS; round++) {
-    chunk.testsStart = chunk.testsHead
-    await dispatchIsolated([
-      {label: `kill-test:${suffix}`, prompt: killTestPrompt(chunk, e, round), agentType: 'sdd:test-writer', schema: WORK, phase: 'Sabotage'},
-    ])
-    if (await settle(chunk, await merge(chunk), entry)) return null
-    const label = `verify-kill:${suffix}`
-    const [check] = await dispatchIsolated([
-      {label, prompt: verifyKillPrompt(chunk, e), agentType: 'sdd:saboteur', schema: VERIFY, phase: 'Sabotage'},
-    ])
-    if (!check.baselinePassed) {
-      throw new Blocked('integrity', label, 'the test command fails on the clean tree before the edit is planted again')
-    }
-    if (check.caught) return true
+async function killRound(chunk, open, round, entry) {
+  // Every round starts from the tests sha the previous merge reported, which
+  // already holds every earlier kill test, so two rounds never diverge.
+  chunk.testsStart = chunk.testsHead
+  await dispatchIsolated([
+    {label: `kill-test:${chunk.id}`, prompt: killTestPrompt(chunk, open, round), agentType: 'sdd:test-writer', schema: WORK, phase: 'Sabotage'},
+  ])
+  if (await settle(chunk, await merge(chunk), entry)) return null
+  const label = `verify-kill:${chunk.id}`
+  const check = await withBaseline({label, prompt: verifyKillPrompt(chunk, open), agentType: 'sdd:saboteur', schema: VERIFY, phase: 'Sabotage'})
+  if (!check.baselinePassed) {
+    throw new Blocked('integrity', label, 'the test command fails on the clean tree before any edit is planted again')
   }
-  return false
+  return new Set(check.caught)
 }
 
 // --- Additive amendment -----------------------------------------------------
@@ -1931,44 +1944,49 @@ For each, run \`git rev-parse --verify --quiet refs/heads/<branch>\`:
 Return \`impl\` and \`tests\`: each the command's output, or an empty string when the branch does not exist.`
 }
 
-function killTestPrompt(chunk, e, round) {
+/** The planted edits of a kill round, one `- <id>: <behaviour>` line each. */
+function describeEdits(open) {
+  return open.map((e) => `- ${e.id}: ${e.behaviour}`).join('\n')
+}
+
+function killTestPrompt(chunk, open, round) {
   const again =
     round > 1
-      ? '\nA test added for this earlier did not catch the change when it was planted again; pin the behaviour more precisely.\n'
+      ? '\nA test added for each of these earlier did not catch its change when it was planted again; pin each behaviour more precisely.\n'
       : ''
   return `${resetTo(chunk.testsHead)}
-Add a test to chunk ${chunk.id} of the sdd change \`${CHANGE}\` (${sources()}). Your tree is this chunk's tests branch, without its implementation. Someone changed the chunk's code like this and no test noticed:
+Add tests to chunk ${chunk.id} of the sdd change \`${CHANGE}\` (${sources()}). Your tree is this chunk's tests branch, without its implementation. Someone changed the chunk's code in each of these ways, one at a time, and no test noticed:
 
-    ${e.behaviour}
+${describeEdits(open)}
 
-Write a test that pins the behaviour the spec requires here, so that this change would fail it.
+For each one, write a test that pins the behaviour the spec requires there, so that the change would fail it.
 ${again}
 Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
 
     git branch -f ${branchName(chunk, 'tests')} HEAD
 
-Return \`branch\` (${branchName(chunk, 'tests')}) and \`summary\`: the commit sha and each test you added.
+Return \`branch\` (${branchName(chunk, 'tests')}) and \`summary\`: the commit sha and each test you added, with the id of the change it is for.
 
 ${abortNote()}`
 }
 
-function verifyKillPrompt(chunk, e) {
+function verifyKillPrompt(chunk, open) {
   return `${resetTo(tip)}
-Your tree is the change branch of the sdd change \`${CHANGE}\` (${sources()}) with chunk ${chunk.id} merged, including a test just added to catch this change, which the suite earlier failed to notice:
+Your tree is the change branch of the sdd change \`${CHANGE}\` (${sources()}) with chunk ${chunk.id} merged, including tests just added to catch these changes, which the suite earlier failed to notice:
 
-    ${e.behaviour}
+${describeEdits(open)}
 
-${sabotageCommand()} First run it once on the clean tree. Report \`baselinePassed\`: true only if it exits 0; if it does not, plant nothing and return \`caught: false\`.
+${sabotageCommand()} First run it once on the clean tree. Report \`baselinePassed\`: true only if it exits 0; if it does not, plant nothing and return an empty \`caught\`.
 
 ${
   chunk.done
-    ? `Chunk ${chunk.id} was finished by an earlier run; the change was planted in its code, which the source files its Paths line names carry (${chunk.paths.join(', ')}).`
+    ? `Chunk ${chunk.id} was finished by an earlier run; the changes were planted in its code, which the source files its Paths line names carry (${chunk.paths.join(', ')}).`
     : chunk.sourceChanged === false
-    ? `The chunk changed no source file; the change was planted in one of the source files its Paths line names (${chunk.paths.join(', ')}).`
+    ? `The chunk changed no source file; the changes were planted in the source files its Paths line names (${chunk.paths.join(', ')}).`
     : `The chunk's source files are among those \`git diff --name-only ${chunk.preMerge}..${tip}\` lists.`
-} Plant that one change again, and only it, then run the same command again, then restore the file (\`git checkout -- <file>\`) and check no tracked changes remain.
+} Take the changes one at a time: plant that one change again, and only it, run the same command again, then restore the file (\`git checkout -- <file>\`) and check no tracked changes remain before the next.
 
-Return \`caught\`: true only if a test failed with the change in place. A crash before any test runs is not a catch. Commit nothing and publish no branch.`
+Return \`caught\`: the ids of the changes a test failed on while each was in place. A crash before any test runs is not a catch. Commit nothing and publish no branch.`
 }
 
 function refsPrompt(chunks) {
