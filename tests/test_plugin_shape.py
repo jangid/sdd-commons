@@ -242,6 +242,13 @@ class SkillShapeTest(unittest.TestCase):
                        "On a yes it becomes a draft change", "a line `Built under 1.x:`",
                        "their text as `spec.md` has it now", "the ticked chunks' `Paths:`"):
             self.assertIn(phrase, layout)
+        # A criterion the operator moves to unbuilt leaves the specification, so a test
+        # still naming it dangles; the backfill may only add comment lines to an existing
+        # test, so the mention has to go before the backfill's base.
+        for phrase in ("If the operator moves a built criterion to unbuilt",
+                       "a dangling token the backfill cannot remove",
+                       "in a commit of its own before step 3's `base:`"):
+            self.assertIn(phrase, layout)
         for phrase in ("Each `Built under 1.x:` list first becomes the area `<feature>`",
                        "verbatim with their ids", "`next:` above every id the feature had",
                        "take the list out of the note", "one left with no criteria is the operator's to delete"):

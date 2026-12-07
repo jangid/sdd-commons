@@ -92,7 +92,9 @@ tool recognises a migration only from tracked files, so until then every
   nothing. On a yes it becomes a draft change as above; after the unbuilt
   criteria its `## Notes` has a line `Built under 1.x:`, then the built ones
   with their ids, their text as `spec.md` has it now, and the ticked chunks'
-  `Paths:`.
+  `Paths:`. If the operator moves a built criterion to unbuilt, a file under
+  `test_globs` still naming it is a dangling token the backfill cannot remove:
+  have the mention taken out in a commit of its own before step 3's `base:`.
 - **From 0.x** (markers 1 to 4, or 0.x documents with no marker): each cycle in
   flight (a `kickoff.md` under `docs/ws/<id>/`, or `docs/handoff/`, whose
   verification is missing or not `status: pass`) becomes a draft change, with
