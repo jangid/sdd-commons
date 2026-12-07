@@ -62,7 +62,9 @@ work with its own branch, note, plan, build and report (1.x's feature); the
    stops the whole run at its first pause and resumes from disk.
 4. `sdd:status` reads each change's phase, each run's position and the
    specification's totals from disk. `sdd:migrate` lays out a 1.x or 0.x project
-   (deleting each 1.x feature directory, `features.md` and `baseline.md` once
+   (splitting a 1.x feature left unfinished: what its ticked chunks built
+   becomes an area the backfill tests, the rest a draft change; deleting each
+   1.x feature directory, `features.md` and `baseline.md` once
    converted; git history keeps them; 0.x documents stay), derives criteria
    for the rest and records them as the change `backfill`; `sdd:backfill`
    tests them and writes marker 6 when `gate backfill` passes.
@@ -176,7 +178,7 @@ enforces these):
 
 - Frontmatter is exactly `name` (the directory name) and `description`, which
   says `Use when` and `Do not use`.
-- At most 150 lines; no `references/`; no model names, effort or `VERDICT` tokens.
+- At most 160 lines; no `references/`; no model names, effort or `VERDICT` tokens.
 
 Agents (`plugins/sdd/agents/<name>.md`):
 

@@ -210,6 +210,76 @@ class MigrationWalkTests(unittest.TestCase):
                   retired={"docs/sdd/gadget": ["AC-gadget-1"], "docs/sdd/widget": ["AC-widget-1"],
                            "docs/sdd/features.md": [], "docs/sdd/baseline.md": []})
 
+    def test_an_unfinished_1x_feature_is_split_and_its_built_part_backfilled(self):
+        # 1.x left `gadget` blocked: chunk C1 ticked (AC-gadget-1, its test on the
+        # branch), C2 not (AC-gadget-2). Step 2 makes it a draft change whose note
+        # lists the unbuilt criterion and, under `Built under 1.x:`, the built one;
+        # step 3 writes the area `gadget` from that list, after the backfill's base,
+        # so the gate treats AC-gadget-1 as derived and judges it like any other.
+        repo = self.repo
+        commit(repo, "chore: a 1.x project", {
+            "docs/.sdd-version": "5\n",
+            ".sdd/config.toml": _toml({**DEFAULT_CONFIG, "test_command": COLLECTING_COMMAND}),
+            "docs/sdd/gadget/spec.md": "---\nfeature: gadget\nstatus: approved\n---\n\n"
+                                       "## Acceptance criteria\n\n- **AC-gadget-1** It hums.\n"
+                                       "- **AC-gadget-2** It glows.\n",
+            "docs/sdd/gadget/plan.md": "- [x] **C1** — hum\n  AC: AC-gadget-1\n  Paths: src/app.py\n"
+                                       "- [ ] **C2** — glow\n  AC: AC-gadget-2\n  Paths: src/app.py\n",
+            "docs/sdd/gadget/report.md": "---\nfeature: gadget\nstatus: blocked\n---\n",
+            "tests/test_gadget.py": "# AC-gadget-1\ndef test_hums():\n    assert True\n",
+        })
+        git(repo, "switch", "-q", "-c", "sdd-migrate")
+        # Step 2: the index and the draft note, then the feature directory goes.
+        notes = ("- AC-gadget-2: It glows.\n\nBuilt under 1.x:\n\n"
+                 "- AC-gadget-1: It hums.\n- Paths: src/app.py")
+        laid = ["docs/sdd/spec/README.md", "docs/sdd/changes/gadget/change.md"]
+        _write(repo, laid[0], "# Specification\n\nOne line per area.\n")
+        _write(repo, laid[1], DRAFT_NOTE.format(name="gadget", notes=notes))
+        git(repo, "add", *laid)
+        git(repo, "rm", "-r", "-q", "--", "docs/sdd/gadget")
+        git(repo, "commit", "-q", "-m", "chore(sdd): lay out the specification", "--", *laid, "docs/sdd/gadget")
+        self.assertEqual(self.cli("status").stdout.splitlines()[0], "migrating\t0\t0")
+        base = git(repo, "rev-parse", "HEAD")
+        # Step 3: the built list becomes the area, `next:` above both old ids, and
+        # leaves the note; the backfill note and plan follow as for any derived area.
+        write_area(repo, "gadget", {1: "It hums."}, next=3)
+        _write(repo, laid[0], (repo / laid[0]).read_text() + "\n- gadget: built under 1.x\n")
+        _write(repo, laid[1], DRAFT_NOTE.format(name="gadget", notes="- AC-gadget-2: It glows."))
+        note = "docs/sdd/changes/backfill/change.md"
+        _write(repo, note, (
+            f"---\nchange: backfill\nstatus: approved\nbase: {base}\n"
+            "approved_by: operator\n---\n\n# backfill\n\n## Intent\n\nPin what exists.\n\n"
+            "## Non-goals\n\nNone.\n\n## Assumptions\n\nNone.\n\n## Defects\n\nNone.\n\n"
+            "## Other tests that change\n\nNone.\n\n## Expected failures\n\nNone.\n"
+        ))
+        # The built criterion is the backfill's delta: it was written after the base.
+        self.assertIn("AC-gadget-1", self.cli("delta", "backfill").stdout)
+        digest = self.cli("contract-hash", "backfill").stdout.strip()
+        (repo / note).write_text((repo / note).read_text().replace(
+            "approved_by: operator\n", f"approved_by: operator\ncontract_sha256: {digest}\n"))
+        approved = ["docs/sdd/spec/gadget.md", *laid, note]
+        git(repo, "add", *approved)
+        git(repo, "commit", "-q", "-m", "docs(backfill): approve", "--", *approved)
+        plan = (
+            f"---\nchange: backfill\ncontract_sha256: {digest}\nbase: {base}\n---\n\n"
+            "- [ ] **C1** — gadget\n  AC: AC-gadget-1\n  Interface: existing code\n"
+            "  Paths: src/app.py\n  Depends on: none\n"
+        )
+        commit(repo, "chore(backfill): plan", {"docs/sdd/changes/backfill/plan.md": plan})
+        self.assertEqual(self.cli("status", "backfill").stdout, "backfill\tbuilding\n")
+        # The 1.x test already names the criterion, so the workflow adds no test.
+        write_ledger(repo, "backfill", [("C1-1", "caught", "")])
+        commit(repo, "chore(backfill): close C1", {
+            "docs/sdd/changes/backfill/plan.md": plan.replace("- [ ]", "- [x]"),
+        })
+        _write(repo, "docs/sdd/changes/backfill/report.md",
+               f"---\nchange: backfill\nbase: {base}\nhead: x\nstatus: fail\n---\n\n## Gate\n")
+        self.cli("gate", "backfill")
+        commit(repo, "chore(backfill): gate", {})
+        commit(repo, "chore(sdd): migrate to marker 6", {"docs/.sdd-version": "6\n"})
+        # After the marker the unbuilt part is an ordinary draft change.
+        self.assertIn("gadget\tdraft", self.cli("status").stdout.splitlines())
+
     def test_a_marker_five_project_with_no_passed_feature(self):
         # 1.x left one unbuilt feature and its config; nothing passed, so no area.
         commit(self.repo, "chore: a 1.x project", {

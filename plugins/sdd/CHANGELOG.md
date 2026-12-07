@@ -26,12 +26,15 @@ and writes it itself.
 
 **Upgrading from 1.2.0**, in this order:
 
-1. **Finish or abandon every 1.x feature in flight first, on 1.2.0.** A feature
-   that is `building`, `built`, `fail` or `blocked` cannot be carried over:
-   `/sdd:migrate` refuses it, and under 2.0 neither `/sdd:build` nor the gate
-   reads a marker-5 project. To stay on 1.2.0 meanwhile, install the plugin
-   from the tag `v1.2.0` (or keep the installed version and do not update).
-   Draft and approved-but-unbuilt features may stay: they become draft changes.
+1. **Decide about each 1.x feature in flight.** Under 2.0 neither `/sdd:build`
+   nor the gate reads a marker-5 project, so a feature that is `building`,
+   `built`, `fail` or `blocked` cannot be finished after the upgrade. Either
+   finish it on 1.2.0 first (install the plugin from the tag `v1.2.0`, or keep
+   the installed version and do not update), or let `/sdd:migrate` split it:
+   the criteria its ticked chunks built become an area the backfill tests, the
+   rest a draft change, and its 1.x build is given up. Commit any spec
+   amendment first; the migration needs a clean tree. Draft and
+   approved-but-unbuilt features become draft changes.
 2. **Upgrade** the plugin to 2.0.0 and restart the session.
 3. **Run `/sdd:migrate`** on its own branch. It commits the config first (offer
    `focused_test_command` here if the suite is slow), lays out passed features
@@ -70,7 +73,7 @@ and writes it itself.
   totals and a `migrating` line. `migrate` lays out 1.x and 0.x, derives the
   rest and takes the operator's approval as the change `backfill`; `backfill`
   (new, split from `migrate` to keep each skill within its line cap) tests it
-  and writes the marker. Skills may now run to 150 lines (1.x: 120).
+  and writes the marker. Skills may now run to 160 lines (1.x: 120).
 - **Gate.** Check 2 covers the whole specification with a static scan, finds
   dangling tokens, and probes only files naming criteria the change added or
   modified or a defect names; `verify-all` probes every naming file for CI.

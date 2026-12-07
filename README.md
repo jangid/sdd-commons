@@ -225,8 +225,10 @@ commit the migration started from, keeps them); reads the code, tests and 0.x
 documents to derive criteria for everything else; and shows you the whole
 derived specification. Your approval of it is the migration's human gate; it
 is recorded as the change `backfill`, one chunk per area. A 1.x feature still
-building, built, failed or blocked must be finished or abandoned under 1.x
-first. The 0.x documents stay where they are.
+building, built, failed or blocked is split, with your agreement: the criteria
+its ticked chunks built (or a test names) become an area the backfill tests,
+since no gate passed them, and the rest a draft change. Its 1.x build is given
+up. The 0.x documents stay where they are.
 
 `/sdd:backfill` then finishes it: per area a test writer adds the criterion's
 token as a comment line to existing tests that already pin it, and writes tests
