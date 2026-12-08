@@ -120,6 +120,10 @@ changes are made against it.
     poses. Answer it through `/sdd:spec`: a new criterion, or a line under the
     area's `## Left open on purpose`. Approve again and re-run `/sdd:build`; it
     builds what the answer added and re-classifies the open entries.
+    The two answers cost differently. A left-open line builds nothing. A
+    criterion becomes a chunk, and where it asks for new code that code gets
+    planted edits of its own, which can raise further questions; choose it when
+    the behaviour must be guaranteed, not to close the question.
   - Surviving sabotage edits (check 4): an edit no test caught after its kill
     rounds is recorded `survived`. If it cannot change any result the
     specification cares about, set its entry to `equivalent` with a reason;

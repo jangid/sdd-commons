@@ -54,9 +54,13 @@ export const meta = {
 //             sabotage check runs; finally `close:<C>` ticks the chunk in
 //             plan.md and records its sabotage ledger entries in one commit.
 //   Sabotage  Per chunk, after its merge passes and before it closes:
-//             `sabotage:<C>` plants edits in the chunk's code (or, when the
-//             merge reported that the chunk changed no source file, in the
-//             source files its Paths name, limited to its criteria); survivors
+//             `sabotage:<C>` plants edits in the code the chunk added or
+//             changed, never in code it left as it found it, even in a file it
+//             edited (or, when the merge reported that the chunk changed no
+//             source file, in the source files its Paths name, limited to its
+//             criteria; an implementer whose chunk the code already satisfies
+//             is told to commit nothing, so such a chunk stays tests-only);
+//             survivors
 //             go to `classify:<C>`: `equivalent` (with a reason), `unspecified`
 //             (with the question it poses; recorded, no kill, the build goes on,
 //             gate check 4 fails on it) or `test`. The `test` survivors (and those
@@ -1583,13 +1587,28 @@ ${describeContract()}
 
 Make the code do what this chunk's criteria say: an added criterion's text, a modified one's new text, and for a removed one whatever the change note intends. For each defect this chunk covers, fix the code so the criterion holds for the defect's input. Never change an existing test, the specification or the change note.
 
+${alreadyDoneNote()}
+
 Test command: \`${input.testCommand}\`. Commit your work with a subject starting \`feat(${CHANGE}):\`, then publish it with:
 
     git branch -f ${branchName(chunk, 'impl')} HEAD
 
-Return \`branch\` (${branchName(chunk, 'impl')}) and \`summary\`: the commit sha, the files you changed, the test command's last lines and exit status, and anything in the spec or plan you found wrong or ambiguous.
+Return \`branch\` (${branchName(chunk, 'impl')}) and \`summary\`: the commit sha, the files you changed (or that you changed none), the test command's last lines and exit status, and anything in the spec or plan you found wrong or ambiguous.
 
 ${abortNote()}`
+}
+
+/**
+ * What an implementer does when the code already meets its chunk's criteria
+ * (a criterion added to pin behaviour that exists, often the answer to an
+ * `unspecified` entry). A commit that changes no behaviour (a comment, a
+ * rewording) would still make the chunk read as one that changed source, and
+ * the saboteur would then plant in everything that commit touched: old code,
+ * whose unpinned details come back as new questions for the operator. With no
+ * commit the chunk is tests-only and is sabotaged through its criteria alone.
+ */
+function alreadyDoneNote() {
+  return 'First check whether the code already does everything this chunk\'s criteria say, for the inputs they give. If it does, change nothing and commit nothing: a comment, a rename or a rewording is not a reason for a commit. Publish the branch at your start commit with the command below and say in `summary` that the code already met the criteria. The chunk is then checked through its tests alone.'
 }
 
 function testsPrompt(chunk) {
@@ -1809,11 +1828,20 @@ and only in code that carries the behaviour its criteria describe:
 
 ${criteriaOf(chunk)}`
   }
+  // The chunk's own lines, not the whole of each file it touched: in a file
+  // that existed before the chunk, the code it left alone belongs to an earlier
+  // chunk (or to no change at all), was sabotaged then if at all, and every
+  // unpinned detail found in it again would go back to the operator as a new
+  // question about code this chunk never wrote.
   return `The chunk's changed files are those this command lists:
 
     git diff --name-only ${chunk.preMerge}..${tip}
 
-leaving out test files (\`test_globs\` in .sdd/config.toml) and everything under docs/sdd/. Plant edits only in the remaining source files.`
+leaving out test files (\`test_globs\` in .sdd/config.toml) and everything under docs/sdd/. Plant edits only in the remaining source files, and in each only in the code the chunk added or changed, which this shows:
+
+    git diff ${chunk.preMerge}..${tip} -- <file>
+
+A file the chunk created is the chunk's throughout. In a file that existed before it, code the chunk left as it found it is not this chunk's to test: plant nothing there, even where an edit would go unnoticed.`
 }
 
 function sabotagePrompt(chunk) {

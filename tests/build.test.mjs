@@ -930,6 +930,31 @@ test('the saboteur is told the tests, the chunk diff to compute and its role', a
   assert.ok(c.prompt.includes('git reset --hard sha-merge:C2-1'))
 })
 
+test('the saboteur plants only in what the chunk added or changed, not in the rest of a file it touched', async () => {
+  // Planting anywhere in an edited file re-tests old code, and each unpinned
+  // detail found there returns to the operator as a new question.
+  const { calls } = await build({ chunks: [C('C1'), C('C2')] })
+  const p = prompt(calls, 'sabotage:C2')
+  assert.ok(p.includes('git diff sha-close:C1-1..sha-merge:C2-1 -- <file>'))
+  assert.match(p, /only in the code the chunk added or changed/)
+  assert.match(p, /code the chunk left as it found it is not this chunk's to test: plant nothing there/)
+  assert.match(p, /A file the chunk created is the chunk's throughout/)
+})
+
+test('an implementer whose chunk the code already satisfies is told to commit nothing', async () => {
+  // A comment-only commit would make the chunk read as one that changed source,
+  // and it would be sabotaged through whole files instead of its criteria.
+  const { calls } = await build({ chunks: [C('C1')] })
+  const p = prompt(calls, 'impl:C1')
+  assert.match(p, /If it does, change nothing and commit nothing/)
+  assert.match(p, /a comment, a rename or a rewording is not a reason for a commit/)
+  assert.match(p, /Publish the branch at your start commit/)
+  assert.match(p, /checked through its tests alone/)
+  // Repairs are told the code is wrong, so they carry no such way out.
+  const repaired = await build({ chunks: [C('C1')] }, { 'merge:C1': (n) => (n === 1 ? FAIL : PASS) })
+  assert.ok(!prompt(repaired.calls, 'fix-code:C1').includes('commit nothing'))
+})
+
 test('a failing baseline blocks as integrity and records nothing', async () => {
   const { result, calls } = await build(
     { chunks: [C('C1')] },

@@ -173,6 +173,14 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("## Left open on purpose", flat)
         self.assertIn("sdd:spec", flat)
 
+    def test_build_skill_says_what_each_answer_to_a_question_costs(self):
+        # A criterion answering every question is what keeps a change in
+        # rebuild rounds: its new code is sabotaged and asks questions in turn.
+        flat = " ".join(skill_text("build").split())
+        self.assertIn("say what each answer costs", flat)
+        self.assertIn("a `## Left open on purpose` line builds nothing", flat)
+        self.assertIn("planted edits of its own, which can raise further questions", flat)
+
     def test_build_skill_measures_from_the_notes_base(self):
         # The gate and unfinished take the base from the note; a `--base` that
         # differs is refused, so the skill passes none.

@@ -111,7 +111,10 @@ If the run threw instead of returning a result, relay the error and stop.
    test file naming a criterion the change added or modified, or one a defect
    names; the `git checkout` it prints first recovers one a killed gate left.
 3. **Commit** the report by name as `chore(<change>): gate`. Relay the gate's
-   output, the summary, each unspecified question, and any `## Blocked`.
+   output, the summary, each unspecified question, and any `## Blocked`. With
+   the questions, say what each answer costs: a `## Left open on purpose` line
+   builds nothing; a criterion is a chunk, and new code it asks for gets
+   planted edits of its own, which can raise further questions.
 
 **Surviving sabotage edits** fail the gate. The operator marks one `equivalent`
 with a reason, or commits a catching test as `test(<change>):` and marks it
