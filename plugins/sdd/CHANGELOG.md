@@ -107,6 +107,10 @@ and writes it itself.
   whose test command fails before any edit is planted is run once more before
   it blocks: the merge before it passed on the same tree, so one flaky test
   no longer rewinds a whole chunk or area.
+  A kill test or a review finding's test is written from an older tree than
+  the change branch; it now lists the paths taken there since (names only)
+  and creates no file at one, where a reused name was a merge conflict that
+  blocked the run.
 - **Backfill.** The workflow runs the whole test command before its first
   area, in the checkout its merges use, and blocks (`suite`) if it fails. After
   a merge, a failing test in a file the area's merges did not change blocks the

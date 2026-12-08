@@ -61,7 +61,9 @@ export const meta = {
 //             (with the question it poses; recorded, no kill, the build goes on,
 //             gate check 4 fails on it) or `test`. The `test` survivors (and those
 //             with no usable ruling) are killed together, a round at a time:
-//             one blind `kill-test:<C>` writes a test for each, `merge:<C>`
+//             one blind `kill-test:<C>` writes a test for each (told to create
+//             no file at a path taken on the change branch since its tree was
+//             cut, which it lists by name only; so is a `finding-test`), `merge:<C>`
 //             merges them (a failing merge takes the arbiter path above) and
 //             one `verify-kill:<C>` plants each edit again in turn; those not
 //             caught go to the next round, up to `maxAttempts` rounds. A survivor
@@ -1082,7 +1084,9 @@ async function reclassify(chunk, open) {
   if (real.length === 0) return
 
   // The chunk was finished by an earlier run, so this run knows none of its
-  // shas. A kill test is written from its tests branch (blind to its code);
+  // shas. A kill test is written from its tests branch (blind to its code,
+  // and older than every later chunk: `killTestPrompt` has it put the tests in
+  // new files at paths still free on the change branch);
   // its implementation branch, which a kill round leaves alone, is checked
   // from its own sha, so the check finds nothing new on it unless a repair
   // moves `implStart` to the tip. Without either branch neither can be done.
@@ -1944,6 +1948,23 @@ For each, run \`git rev-parse --verify --quiet refs/heads/<branch>\`:
 Return \`impl\` and \`tests\`: each the command's output, or an empty string when the branch does not exist.`
 }
 
+/**
+ * How a test writer whose tree is older than the change branch keeps its new
+ * files from colliding with what has landed there since. A tests branch is cut
+ * from where its chunk (or the change) started, so it holds none of the test
+ * files later chunks, kill rounds or review findings added; a new file at a
+ * path one of those took is a conflict when the branch is merged, which blocks
+ * the run and rewinds the unit. The agent reads the names only: the commit
+ * holds the implementation it must not see. `extra` is appended.
+ */
+function freePathsNote(extra = '') {
+  return `The change branch has moved on since your tree was cut, and a file you create at a path taken there cannot be merged. Before you create any file, list the paths taken since:
+
+    git diff --name-only --diff-filter=A HEAD ${tip}
+
+Create no file at a path it lists; choose another name. Read the names only: never open, show or check out a file from that commit, which holds the implementation.${extra}`
+}
+
 /** The planted edits of a kill round, one `- <id>: <behaviour>` line each. */
 function describeEdits(open) {
   return open.map((e) => `- ${e.id}: ${e.behaviour}`).join('\n')
@@ -1961,6 +1982,8 @@ ${describeEdits(open)}
 
 For each one, write a test that pins the behaviour the spec requires there, so that the change would fail it.
 ${again}
+${freePathsNote(chunk.done ? ' Chunk ' + chunk.id + ' was finished by an earlier run and later chunks may have changed its test files on the change branch, so put these tests in new files of their own rather than adding to an existing one.' : '')}
+
 Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
 
     git branch -f ${branchName(chunk, 'tests')} HEAD
@@ -2060,7 +2083,11 @@ ${describeFinding(finding)}
 ${again}
 Your tree does not hold the code this is about. Write a test that pins the behaviour the spec requires for this input, so that it fails if the report is right and passes if the code already does what the spec requires.
 
-Put it in one new test file of its own whose name carries \`${file}\` (for example \`test_${file}\` with the project's usual extension), in a place the project's \`test_globs\` (in .sdd/config.toml) collect. Change no existing file. Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
+Put it in one new test file of its own whose name carries \`${file}\` (for example \`test_${file}\` with the project's usual extension), in a place the project's \`test_globs\` (in .sdd/config.toml) collect. Change no existing file.
+
+${freePathsNote()}
+
+Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
 
     git branch -f ${findingBranch(finding, 'tests')} HEAD
 

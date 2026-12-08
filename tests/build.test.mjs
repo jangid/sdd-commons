@@ -765,6 +765,19 @@ test('the kill test is given the surviving behaviours only, never what the sabot
   assert.ok(!kill.includes('B-OTHER') && !kill.includes('BASELINE-OUT'))
 })
 
+test('a kill test may not create a file at a path taken on the change branch since its tree was cut', async () => {
+  // Its tree is the chunk's tests branch, which holds none of the files that
+  // landed since; the same path created twice is a conflict that blocks.
+  const { calls } = await build({ chunks: [C('C1')] }, { sabotage: SAB(E('B-ONE', false)) })
+  const kill = prompt(calls, 'kill-test:C1')
+  // From its own tree (HEAD after the reset) to the tip the kill merge lands on.
+  assert.ok(kill.includes('git diff --name-only --diff-filter=A HEAD sha-merge:C1-1'))
+  assert.match(kill, /Create no file at a path it lists/)
+  assert.match(kill, /Read the names only: never open, show or check out a file from that commit/)
+  // Only a chunk finished by an earlier run is sent to new files.
+  assert.ok(!kill.includes('finished by an earlier run'))
+})
+
 test('a survivor no kill round catches is recorded survived, the chunk closes and the build goes on', async () => {
   // Decision: an unkillable survivor no longer blocks and rewinds the chunk. It is
   // written to the ledger as `survived`, where the operator can mark it equivalent
@@ -1378,6 +1391,9 @@ test('each finding test goes in a new file of its own, named after the finding',
     assert.match(p, /one new test file/)
     assert.match(p, /test_globs/)
     assert.match(p, /[Cc]hange no existing file/)
+    // Its tree is a chunk's tests sha, older than the tip it is merged onto.
+    assert.match(p, /git diff --name-only --diff-filter=A HEAD sha-\S+/)
+    assert.match(p, /Create no file at a path it lists/)
   }
   const retry = prompt(calls, 'finding-test:R1-2', 1)
   assert.match(retry, /same file/)
@@ -1799,6 +1815,9 @@ test('a criterion requiring the edited behaviour: the appended chunk builds it, 
   // The finished chunk's shas come from its branches; the kill test starts from its
   // tests branch, and the merge checks the implementation branch from itself.
   assert.ok(prompt(calls, 'kill-test:C1').includes('git reset --hard sha-branches:C1-tests'))
+  // That branch predates C2: the tests go in new files, at paths C2 left free.
+  assert.ok(prompt(calls, 'kill-test:C1').includes('git diff --name-only --diff-filter=A HEAD sha-close:C2-1'))
+  assert.match(prompt(calls, 'kill-test:C1'), /finished by an earlier run and later chunks may have changed its test files[^\n]*new files of their own/)
   assert.ok(prompt(calls, 'merge:C1').includes('--role implementer --start sha-branches:C1-impl --head sdd/f/C1/impl'))
   assert.ok(prompt(calls, 'merge:C1').includes('--role test-writer --start sha-branches:C1-tests --head sdd/f/C1/tests'))
   assert.match(prompt(calls, 'verify-kill:C1'), /finished by an earlier run/)
