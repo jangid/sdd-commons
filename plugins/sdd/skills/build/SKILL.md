@@ -83,7 +83,11 @@ pass its text as `script`, with the same `args`.
 
 ## After it returns
 
-If the run threw instead of returning a result, relay the error and stop.
+Once the workflow has ended, returned or thrown, first run
+`python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" clear-worktrees`: it removes
+the clean worktrees finished agents left under `.claude/worktrees/` (each holds
+a build's output; their branches stay). Never while a workflow is running, and
+remove none it reports `kept`. If the run threw, relay the error and stop.
 
 1. **Write `docs/sdd/changes/<change>/report.md`** afresh:
    - frontmatter `change:`, `base:` (as launched), `head:` (the result's),

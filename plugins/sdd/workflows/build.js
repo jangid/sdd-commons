@@ -1505,6 +1505,24 @@ function ownFilesNote() {
   return 'Then run `git status --porcelain`. Commit or remove only files you created in this job; never touch anything under `.claude/worktrees/` (other agents\' worktrees), and leave any other file you did not create as it is, naming it in your report.'
 }
 
+/**
+ * The clean-up a closing agent runs. Claude Code removes an agent's worktree only
+ * when the agent changed nothing in it, and every worktree agent here resets and
+ * commits, so none goes on its own: with build output in each they fill a disk
+ * within one long change. Each agent's work is on a named branch by now, and the
+ * command removes only worktrees a worktree agent marked and git holds clean. It
+ * is safe at a close and nowhere else in the middle of a run: a close is
+ * dispatched alone, with no worktree agent at work (a running agent's worktree
+ * is clean right after its reset and would be removed with the rest).
+ */
+function clearWorktreesNote() {
+  return `Last, remove the worktrees the finished agents left, which hold nothing but checked-out files and build output (their commits are on branches, which stay):
+
+    python3 "${input.pluginRoot}/tools/sddcheck.py" clear-worktrees
+
+This command is the one exception to leaving \`.claude/worktrees/\` alone. It prints a line per worktree and exits 0. A \`kept\` line or an error is not yours to act on: do not retry, and remove no worktree or branch by any other means.`
+}
+
 /** The chunk as the plan states it. */
 function describeChunk(chunk) {
   return [
@@ -1798,7 +1816,9 @@ ${JSON.stringify(entries, null, 2)}
 
 Commit both files together with the subject \`chore(${CHANGE}): close ${chunk.id}\`. The gate fails on uncommitted files. ${ownFilesNote()}
 
-Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.
+
+${clearWorktreesNote()}`
 }
 
 // The command a sabotage agent runs after each planted edit. With a focused

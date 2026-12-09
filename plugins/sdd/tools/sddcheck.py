@@ -50,6 +50,14 @@ Usage:
         depends on the runner: one when it reports every unparseable file with its
         offending line, one per file plus one when it reports none or stops at the
         first; never more than that
+    sddcheck.py [--root DIR] clear-worktrees
+        remove the worktrees finished workflow agents left under `.claude/worktrees/`:
+        each one carrying the ref `refs/worktree/sdd-start` that git holds clean
+        (nothing modified, nothing untracked that is not ignored). Prints
+        `removed\t<path>` or `kept\t<path>\t<reason>` per worktree and always exits
+        0. Branches stay, so no commit is lost. Needs only the repository root (no
+        marker, no config). Run it only while no worktree agent is at work: a
+        running agent's worktree can be clean too
     sddcheck.py --help
 
 `--root` is the repository root (default: the current directory). Every subcommand
@@ -2612,6 +2620,59 @@ def _update_report(
 
 
 # ---------------------------------------------------------------------------
+# Clearing finished agents' worktrees
+# ---------------------------------------------------------------------------
+
+# Where Claude Code puts a workflow agent's worktree, and the ref every sdd worktree
+# agent writes in it as its first step (the write guard reads it too). The ref is
+# what tells an sdd agent's worktree from one the operator made by hand.
+WORKTREES_DIR = ".claude/worktrees"
+AGENT_REF = "refs/worktree/sdd-start"
+
+
+def clear_worktrees(root: Path) -> list[tuple[str, str, str]]:
+    """Remove the worktrees finished sdd agents left; `(verdict, path, reason)` each.
+
+    Claude Code removes an agent's worktree only when the agent changed nothing in
+    it, and every sdd agent resets and commits, so none goes on its own: with build
+    output in each they fill a disk within one long change. An agent publishes its
+    work on a named branch before it ends, and branches are not touched here, so a
+    removed worktree loses no commit.
+
+    Only a worktree under `.claude/worktrees/` that carries `AGENT_REF` is
+    considered, and it is removed by `git worktree remove` without `--force`: git
+    itself refuses one with a modified or untracked file, a lock or a submodule,
+    and that refusal is reported as `kept`, never overridden. Ignored files (build
+    output, installed packages) go with the worktree.
+
+    Nothing here can tell a finished agent's worktree from a running one's, which
+    is clean right after its reset: the caller runs this only while no worktree
+    agent is at work (the workflows at a chunk's close, the skills around a launch).
+    """
+    listed = _git(root, "worktree", "list", "--porcelain")
+    if listed.returncode != 0:
+        raise SddError(f"git worktree list failed in {root}: {listed.stderr.decode().strip()}")
+    home = (root / WORKTREES_DIR).resolve()
+    results: list[tuple[str, str, str]] = []
+    for line in listed.stdout.decode("utf-8", errors="replace").splitlines():
+        if not line.startswith("worktree "):
+            continue
+        path = Path(line[len("worktree "):])
+        # Resolved on both sides: git prints the real path, `root` may hold a symlink.
+        if home not in path.resolve().parents or not path.is_dir():
+            continue  # the main checkout, a worktree elsewhere, or one already gone
+        if _git(path, "rev-parse", "--verify", "--quiet", AGENT_REF).returncode != 0:
+            continue  # not an sdd agent's: the operator's own, or another tool's
+        done = _git(root, "worktree", "remove", str(path))
+        if done.returncode == 0:
+            results.append(("removed", str(path), ""))
+        else:
+            lines = done.stderr.decode("utf-8", errors="replace").strip().splitlines()
+            results.append(("kept", str(path), lines[0] if lines else "git refused"))
+    return results
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -2665,6 +2726,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--base", help="the note's base: or an ancestor of it (default: the note's base:)"
     )
     sub.add_parser(
+        "clear-worktrees",
+        help="remove the clean worktrees finished workflow agents left under "
+        ".claude/worktrees/ (branches stay)",
+    )
+    sub.add_parser(
         "verify-all",
         help="coverage plus the collection probe, batched, over every test file naming "
         "a criterion",
@@ -2712,6 +2778,13 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:  # argparse exits 2 on usage errors and 0 on --help
         return exc.code if isinstance(exc.code, int) else 2
     try:
+        if args.command == "clear-worktrees":
+            # Housekeeping, not a check: it reads no specification, so it needs the
+            # repository root only and runs during a migration as well.
+            _require_toplevel(args.root)
+            for verdict, path, reason in clear_worktrees(args.root):
+                print("\t".join(part for part in (verdict, path, reason) if part))
+            return 0
         # A subdirectory project would lose check 3 silently; another marker is a
         # layout this tool would misread.
         _require_project(args.root, getattr(args, "change", None))

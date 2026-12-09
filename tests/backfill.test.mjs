@@ -104,6 +104,19 @@ const backfill = (args, over = {}) => runWorkflow(BACKFILL, { args: A(args), age
 // The brief's tests
 // ---------------------------------------------------------------------------
 
+test('an area\'s close clears finished worktrees after its commit', async () => {
+  const { calls } = await backfill({})
+  const text = prompt(calls, 'close:pricing')
+  const command = 'python3 "/plugin/tools/sddcheck.py" clear-worktrees'
+  assert.ok(text.includes(command))
+  assert.ok(text.indexOf(command) > text.indexOf('git rev-parse HEAD'))
+  assert.match(text, /remove no worktree or branch by any other means/)
+  // Areas run one after another, so only a close is ever alone in the run.
+  for (const c of calls.filter((x) => !x.label.startsWith('close:'))) {
+    assert.ok(!c.prompt.includes('clear-worktrees'), c.label)
+  }
+})
+
 test('one clean area runs tests, merge, sabotage and close, in that order', async () => {
   const { result, calls } = await backfill({})
   assert.deepEqual(labels(calls), ['suite:base', 'tests:pricing', 'merge:pricing', 'sabotage:pricing', 'close:pricing'])

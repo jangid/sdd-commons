@@ -181,6 +181,16 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("a `## Left open on purpose` line builds nothing", flat)
         self.assertIn("planted edits of its own, which can raise further questions", flat)
 
+    def test_skills_that_launch_a_workflow_clear_its_worktrees_once_it_has_ended(self):
+        # Claude Code keeps every worktree an agent committed in; uncleared, one
+        # long change fills a disk. Never during a run: a running agent's
+        # worktree can be clean and would go too.
+        for name in ("build", "backfill"):
+            flat = " ".join(skill_text(name).split())
+            self.assertIn('sddcheck.py" clear-worktrees', flat, name)
+            self.assertIn("Never while a workflow is running", flat, name)
+            self.assertIn("remove none it reports `kept`", flat, name)
+
     def test_build_skill_measures_from_the_notes_base(self):
         # The gate and unfinished take the base from the note; a `--base` that
         # differs is refused, so the skill passes none.

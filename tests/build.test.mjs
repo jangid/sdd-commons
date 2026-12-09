@@ -142,6 +142,42 @@ const build = (args, over = {}) => runWorkflow(BUILD, { args: A(args), agent: st
 // The brief's tests
 // ---------------------------------------------------------------------------
 
+test('a close clears finished worktrees, and no other agent is told to', async () => {
+  const { calls } = await build({ chunks: [C('C1'), C('C2')] })
+  const command = 'python3 "/plugin/tools/sddcheck.py" clear-worktrees'
+  for (const label of ['close:C1', 'close:C2']) {
+    const text = prompt(calls, label)
+    assert.ok(text.includes(command), label)
+    // After the commit whose sha it returns, and never by another route.
+    assert.ok(text.indexOf(command) > text.indexOf('git rev-parse HEAD'), label)
+    assert.match(text, /remove no worktree or branch by any other means/)
+  }
+  // A close runs alone. Any other agent may share the run with a worktree agent
+  // at work, whose clean worktree the command would remove.
+  for (const c of calls.filter((x) => !x.label.startsWith('close:'))) {
+    assert.ok(!c.prompt.includes('clear-worktrees'), c.label)
+  }
+})
+
+test('no worktree agent is at work while a close runs', async () => {
+  // Worktree agents are made to take a turn of the event loop, so one still
+  // running when a close starts would be counted.
+  const inner = stub({})
+  let running = 0
+  const seen = []
+  const agent = async (prompt, opts) => {
+    if (opts.label.startsWith('close:')) seen.push([opts.label, running])
+    if (opts.isolation !== 'worktree') return inner(prompt, opts)
+    running += 1
+    await new Promise((resolve) => setTimeout(resolve, 1))
+    running -= 1
+    return inner(prompt, opts)
+  }
+  const { result } = await runWorkflow(BUILD, { args: A({ chunks: [C('C1'), C('C2')] }), agent })
+  assert.equal(result.status, 'built')
+  assert.deepEqual(seen, [['close:C1', 0], ['close:C2', 0]])
+})
+
 test('happy path: two independent chunks build and close', async () => {
   const { result, calls } = await build({ chunks: [C('C1'), C('C2')] })
   assert.equal(result.status, 'built')

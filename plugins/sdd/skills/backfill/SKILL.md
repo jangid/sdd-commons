@@ -63,8 +63,11 @@ Workflow {name: "sdd:backfill", args: {
 ```
 
 Pass `maxAttempts` only if asked. If refused, Read `${CLAUDE_PLUGIN_ROOT}/workflows/backfill.js`
-and pass its text as `script`, with the same `args`. If the run threw, relay the
-error and stop.
+and pass its text as `script`, with the same `args`. Once the workflow has ended,
+returned or thrown, run `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py"
+clear-worktrees`: it removes the clean worktrees finished agents left under
+`.claude/worktrees/` (their branches stay). Never while a workflow is running,
+and remove none it reports `kept`. If the run threw, relay the error and stop.
 
 ## What the operator settles
 

@@ -123,6 +123,13 @@ and writes it itself.
   A disputed area's tests branch is kept, and the next run's test writer starts
   from it, redoing only what the operator's rulings changed, instead of writing
   the whole area again; a branch the merge's integrity check refused is deleted.
+- **Worktrees.** Agent worktrees no longer pile up. Each agent works in its
+  own, Claude Code keeps every one an agent committed in, and with build output
+  in each a single long change could fill a disk. A new
+  `sddcheck.py clear-worktrees` removes the worktrees under `.claude/worktrees/`
+  that an sdd agent marked and git holds clean (branches stay; a dirty or
+  unmarked one is left). The workflows run it as each chunk or backfilled area
+  closes, and the build and backfill skills when the workflow ends.
 - **Phase.** A passed change is judged at its report's head, and only while
   its note is still approved with the same hash, so a change stacked on it
   leaves it `pass`. `unfinished` reports a dead run's work on a fully ticked

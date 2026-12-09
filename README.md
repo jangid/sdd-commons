@@ -168,10 +168,17 @@ repairs and the gate, including its per-file probe, still use the whole
 as not caught, so the build may add a test the whole suite did not need; it
 never hides a gap. Left empty, nothing changes.
 
-**Leftovers.** Agent worktrees under `.claude/worktrees/` and branches
-`sdd/<change>/…` accumulate across runs. List and remove them with
-`git worktree list`, `git worktree remove <path>` (then `git worktree prune`),
-`git branch --list 'sdd/*'` and `git branch -D <branch>`.
+**Leftovers.** Every agent works in a worktree of its own under
+`.claude/worktrees/`, and Claude Code keeps one whose agent committed in it,
+which is all of them; with a build's output in each they can fill a disk within
+one long change. So the workflows clear them as each chunk (or backfilled area)
+closes, and the build and backfill skills once more when the workflow ends:
+`sddcheck.py clear-worktrees` removes each worktree an sdd agent marked that
+git holds clean, and reports any other as `kept`. A worktree of your own is
+never touched. Run it by hand only while no build is running. Branches stay
+(`sdd/<change>/…`, and the `worktree-…` branch Claude Code made for each
+agent): list them with `git branch --list 'sdd/*' 'worktree-*'` and delete
+with `git branch -D <branch>` once the change has merged.
 
 ## Start from a larger idea
 

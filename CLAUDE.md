@@ -121,7 +121,12 @@ root or not at marker 6, except while migrating (a marker below 6, or no marker,
 plus a tracked backfill note, `docs/sdd/spec/README.md` or area file with
 `area:` frontmatter; a 1.x feature named `spec` is none of these): only
 `backfill` may be named, and
-`status` prints a `migrating` line). `unfinished` finds the work a dead run left
+`status` prints a `migrating` line). `clear-worktrees` is the exception to all
+of that: it needs only the repository root, and removes the worktrees under
+`.claude/worktrees/` that an sdd agent marked (`refs/worktree/sdd-start`) and
+git holds clean, leaving branches; a close agent runs it in both workflows (the
+one point where no worktree agent is at work) and the build and backfill skills
+when the workflow has ended. `unfinished` finds the work a dead run left
 after the last boundary (`plan`, `close`, `amend plan`, `reclassify sabotage
 entries`, `land review finding <id>`, `re-plan`), also on a fully ticked plan. A
 passed change is judged at its report's head, and only while its note on disk
