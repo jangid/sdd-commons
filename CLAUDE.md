@@ -62,7 +62,9 @@ work with its own branch, note, plan, build and report (1.x's feature); the
    stops the whole run at its first pause and resumes from disk.
 4. `sdd:status` reads each change's phase, each run's position and the
    specification's totals from disk. `sdd:migrate` lays out a 1.x or 0.x project
-   (deleting each 1.x feature directory, `features.md` and `baseline.md` once
+   (splitting a 1.x feature left unfinished: what its ticked chunks built
+   becomes an area the backfill tests, the rest a draft change; deleting each
+   1.x feature directory, `features.md` and `baseline.md` once
    converted; git history keeps them; 0.x documents stay), derives criteria
    for the rest and records them as the change `backfill`; `sdd:backfill`
    tests them and writes marker 6 when `gate backfill` passes.
@@ -119,7 +121,12 @@ root or not at marker 6, except while migrating (a marker below 6, or no marker,
 plus a tracked backfill note, `docs/sdd/spec/README.md` or area file with
 `area:` frontmatter; a 1.x feature named `spec` is none of these): only
 `backfill` may be named, and
-`status` prints a `migrating` line). `unfinished` finds the work a dead run left
+`status` prints a `migrating` line). `clear-worktrees` is the exception to all
+of that: it needs only the repository root, and removes the worktrees under
+`.claude/worktrees/` that an sdd agent marked (`refs/worktree/sdd-start`) and
+git holds clean, leaving branches; a close agent runs it in both workflows (the
+one point where no worktree agent is at work) and the build and backfill skills
+when the workflow has ended. `unfinished` finds the work a dead run left
 after the last boundary (`plan`, `close`, `amend plan`, `reclassify sabotage
 entries`, `land review finding <id>`, `re-plan`), also on a fully ticked plan. A
 passed change is judged at its report's head, and only while its note on disk
@@ -176,7 +183,7 @@ enforces these):
 
 - Frontmatter is exactly `name` (the directory name) and `description`, which
   says `Use when` and `Do not use`.
-- At most 150 lines; no `references/`; no model names, effort or `VERDICT` tokens.
+- At most 160 lines; no `references/`; no model names, effort or `VERDICT` tokens.
 
 Agents (`plugins/sdd/agents/<name>.md`):
 

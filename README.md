@@ -102,7 +102,8 @@ changes are made against it.
   - `attempts`: a chunk or review finding still fails after its repair rounds.
     Read the detail; amend the change or re-run.
   - `integrity`: a branch broke its role's rules, a merge of tests conflicted,
-    or the tests fail before any sabotage edit. Inspect the named paths.
+    or the tests fail before any sabotage edit (the run tries that once more
+    first, so a single flaky failure does not block). Inspect the named paths.
     Two sabotage blocks are `integrity` too: "saboteur planted no edits" (the
     chunk changed no source the saboteur could edit: check its `Paths:` line,
     and re-plan if it is not a real chunk) and "no planted edit ran the tests"
@@ -119,6 +120,10 @@ changes are made against it.
     poses. Answer it through `/sdd:spec`: a new criterion, or a line under the
     area's `## Left open on purpose`. Approve again and re-run `/sdd:build`; it
     builds what the answer added and re-classifies the open entries.
+    The two answers cost differently. A left-open line builds nothing. A
+    criterion becomes a chunk, and where it asks for new code that code gets
+    planted edits of its own, which can raise further questions; choose it when
+    the behaviour must be guaranteed, not to close the question.
   - Surviving sabotage edits (check 4): an edit no test caught after its kill
     rounds is recorded `survived`. If it cannot change any result the
     specification cares about, set its entry to `equivalent` with a reason;
@@ -163,10 +168,17 @@ repairs and the gate, including its per-file probe, still use the whole
 as not caught, so the build may add a test the whole suite did not need; it
 never hides a gap. Left empty, nothing changes.
 
-**Leftovers.** Agent worktrees under `.claude/worktrees/` and branches
-`sdd/<change>/…` accumulate across runs. List and remove them with
-`git worktree list`, `git worktree remove <path>` (then `git worktree prune`),
-`git branch --list 'sdd/*'` and `git branch -D <branch>`.
+**Leftovers.** Every agent works in a worktree of its own under
+`.claude/worktrees/`, and Claude Code keeps one whose agent committed in it,
+which is all of them; with a build's output in each they can fill a disk within
+one long change. So the workflows clear them as each chunk (or backfilled area)
+closes, and the build and backfill skills once more when the workflow ends:
+`sddcheck.py clear-worktrees` removes each worktree an sdd agent marked that
+git holds clean, and reports any other as `kept`. A worktree of your own is
+never touched. Run it by hand only while no build is running. Branches stay
+(`sdd/<change>/…`, and the `worktree-…` branch Claude Code made for each
+agent): list them with `git branch --list 'sdd/*' 'worktree-*'` and delete
+with `git branch -D <branch>` once the change has merged.
 
 ## Start from a larger idea
 
@@ -225,14 +237,23 @@ commit the migration started from, keeps them); reads the code, tests and 0.x
 documents to derive criteria for everything else; and shows you the whole
 derived specification. Your approval of it is the migration's human gate; it
 is recorded as the change `backfill`, one chunk per area. A 1.x feature still
-building, built, failed or blocked must be finished or abandoned under 1.x
-first. The 0.x documents stay where they are.
+building, built, failed or blocked is split, with your agreement: the criteria
+its ticked chunks built (or a test names) become an area the backfill tests,
+since no gate passed them, and the rest a draft change. Its 1.x build is given
+up. The 0.x documents stay where they are.
 
 `/sdd:backfill` then finishes it: per area a test writer adds the criterion's
 token as a comment line to existing tests that already pin it, and writes tests
 for the rest; a new test that fails on the existing code is a dispute put to
 you (is the code wrong, or the criterion?), and sabotage runs over the area's
-source as in a build. A dispute you rule a code bug keeps its criterion and its
+source as in a build. It first runs the whole test command where the merges
+run, and stops if that fails; it stops too when a merged area's tests leave a
+test the area did not change failing, since neither is a question about a
+criterion (fix the suite or its environment, then run it again). A disputed
+area is rolled back, but its tests stay on the branch
+`sdd/backfill/<area>/tests`; after your rulings the next run starts from them
+and redoes only what the rulings changed (delete that branch to have the area
+written afresh). A dispute you rule a code bug keeps its criterion and its
 test, marked as an expected failure and listed in the report, for a later change
 to fix. Only when `gate backfill` passes does it write `6` to
 `docs/.sdd-version`. (When you agree nothing is left to derive, `/sdd:migrate`

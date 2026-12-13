@@ -46,13 +46,14 @@ class PluginShapeTest(unittest.TestCase):
         # 120 lines (design §11 allows a sixth skill for exactly that).
         self.assertEqual(len(entry["skills"]), 6)
 
-    def test_no_skill_has_references_dir_or_exceeds_150_lines(self):
-        # The operator raised the cap from 120 to 150 on 2026-12-06.
+    def test_no_skill_has_references_dir_or_exceeds_160_lines(self):
+        # The operator raised the cap from 120 to 150 on 2026-12-06, and to 160 on
+        # 2026-12-07 (the migrate skill splitting an unfinished 1.x feature).
         for d in sorted(p for p in (PLUGIN / "skills").glob("*") if p.is_dir()):
             self.assertFalse((d / "references").exists(), d)
             self.assertTrue((d / "SKILL.md").is_file(), d)
             lines = (d / "SKILL.md").read_text().splitlines()
-            self.assertLessEqual(len(lines), 150, d)
+            self.assertLessEqual(len(lines), 160, d)
 
     def test_no_budget_vocabulary(self):
         # Every shipped file; __pycache__ is generated locally and never shipped.
@@ -172,6 +173,24 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("## Left open on purpose", flat)
         self.assertIn("sdd:spec", flat)
 
+    def test_build_skill_says_what_each_answer_to_a_question_costs(self):
+        # A criterion answering every question is what keeps a change in
+        # rebuild rounds: its new code is sabotaged and asks questions in turn.
+        flat = " ".join(skill_text("build").split())
+        self.assertIn("say what each answer costs", flat)
+        self.assertIn("a `## Left open on purpose` line builds nothing", flat)
+        self.assertIn("planted edits of its own, which can raise further questions", flat)
+
+    def test_skills_that_launch_a_workflow_clear_its_worktrees_once_it_has_ended(self):
+        # Claude Code keeps every worktree an agent committed in; uncleared, one
+        # long change fills a disk. Never during a run: a running agent's
+        # worktree can be clean and would go too.
+        for name in ("build", "backfill"):
+            flat = " ".join(skill_text(name).split())
+            self.assertIn('sddcheck.py" clear-worktrees', flat, name)
+            self.assertIn("Never while a workflow is running", flat, name)
+            self.assertIn("remove none it reports `kept`", flat, name)
+
     def test_build_skill_measures_from_the_notes_base(self):
         # The gate and unfinished take the base from the note; a `--base` that
         # differs is refused, so the skill passes none.
@@ -220,14 +239,42 @@ class SkillShapeTest(unittest.TestCase):
         body = text[text.index("\n---\n", 4) :]  # past the frontmatter
         first_step = body.index("### 1.")
         for refusal in ("not a git repository", "already migrated", "no 0.x documents and no code",
-                        "finish or abandon it under 1.x first", "default branch", "uncommitted"):
+                        "renames it under 1.x", "default branch", "uncommitted"):
             self.assertLess(body.index(refusal), first_step, refusal)
         # A project with neither old documents nor code is pointed to sdd:spec.
         self.assertLess(body.index("sdd:spec"), first_step)
-        # A 1.x feature mid-build is refused, by phase (design §8.1).
-        refusal = " ".join(paragraph_with(body, "finish or abandon").split())
-        for phase in ("`building`", "`built`", "`fail`", "`blocked`"):
-            self.assertIn(phase, refusal)
+        # A 1.x feature mid-build is no longer refused (the operator, 2026-12-07: a
+        # build that keeps blocking is why a project leaves 1.x): step 2 splits it.
+        self.assertNotIn("finish or abandon", text)
+
+    def test_migrate_splits_an_unfinished_1x_feature(self):
+        # Its built criteria (a ticked chunk lists them, or a tracked test names them)
+        # passed no gate, so they go through the backfill as an area written after the
+        # backfill's base; the rest stay a draft change. The list travels in the draft
+        # note, so a resumed run finds it once the feature directory is deleted.
+        _config, layout, derive = (" ".join(body.split()) for _, _, body in migrate_steps())
+        for phrase in ("**An unfinished 1.x feature**", "`building`, `built`, `fail` or `blocked`",
+                       "is split, never refused", "a ticked chunk (`- [x] **C<n>**`) lists it under `AC:`",
+                       "or a tracked test names it", "Show the operator the split",
+                       "the 1.x build is given up", "the backfill tests the built part",
+                       "On a yes it becomes a draft change", "a line `Built under 1.x:`",
+                       "their text as `spec.md` has it now", "the ticked chunks' `Paths:`"):
+            self.assertIn(phrase, layout)
+        # A criterion the operator moves to unbuilt leaves the specification, so a test
+        # still naming it dangles; the backfill may only add comment lines to an existing
+        # test, so the mention has to go before the backfill's base.
+        for phrase in ("If the operator moves a built criterion to unbuilt",
+                       "a dangling token the backfill cannot remove",
+                       "in a commit of its own before step 3's `base:`"):
+            self.assertIn(phrase, layout)
+        for phrase in ("Each `Built under 1.x:` list first becomes the area `<feature>`",
+                       "verbatim with their ids", "`next:` above every id the feature had",
+                       "take the list out of the note", "one left with no criteria is the operator's to delete"):
+            self.assertIn(phrase, derive)
+        # The area is written in step 3, after the base, so it is in the backfill's delta.
+        self.assertLess(derive.index("Built under 1.x"), derive.index("before any derived area"))
+        # With one, there is always something to backfill.
+        self.assertIn("and none was unfinished", derive)
 
     def test_migrate_names_its_outputs_once_for_the_refusal_and_the_marker_commit(self):
         # A re-run must accept, and the marker commit must stage, whatever an earlier
@@ -413,7 +460,7 @@ class SkillShapeTest(unittest.TestCase):
         # sddcheck's `_has_migration_state` uses: `feature:` frontmatter is 1.x,
         # `area:` is 2.0 (an area named `spec` is docs/sdd/spec/spec.md).
         flat = " ".join(skill_text("migrate").split())
-        refusal = flat[flat.index("4. **No 1.x feature unfinished.**"):flat.index("5. **")]
+        refusal = flat[flat.index("4. **No 1.x feature has a 2.0 name.**"):flat.index("5. **")]
         self.assertIn("A 1.x feature is a `docs/sdd/<feature>/` whose `spec.md` has "
                       "`feature:` frontmatter (2.0's area files have `area:`)", refusal)
         self.assertNotIn("each `docs/sdd/<feature>/` is", refusal)

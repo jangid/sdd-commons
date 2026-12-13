@@ -63,8 +63,11 @@ Workflow {name: "sdd:backfill", args: {
 ```
 
 Pass `maxAttempts` only if asked. If refused, Read `${CLAUDE_PLUGIN_ROOT}/workflows/backfill.js`
-and pass its text as `script`, with the same `args`. If the run threw, relay the
-error and stop.
+and pass its text as `script`, with the same `args`. Once the workflow has ended,
+returned or thrown, run `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py"
+clear-worktrees`: it removes the clean worktrees finished agents left under
+`.claude/worktrees/` (their branches stay). Never while a workflow is running,
+and remove none it reports `kept`. If the run threw, relay the error and stop.
 
 ## What the operator settles
 
@@ -72,6 +75,11 @@ When a run returns `blocked`, relay kind, where, detail and whether it rewound.
 `agent-died`: launch again. `integrity`: inspect the paths with the operator; a
 wrong `Paths:` line is corrected in `plan.md` and committed as
 `chore(backfill): amend plan`.
+`suite`: the test command fails for a reason no area caused (before any merge,
+or in a test the merged area did not change): show the failing tests; the
+operator fixes the suite or its environment (a local file the tests read, a
+sandbox that blocks a port), never by a commit on this branch that changes
+source, a test or `.sdd/config.toml`; then launch again.
 
 When a run returns `done` or `disputed`, before any gate, read every open entry
 of `docs/sdd/changes/backfill/sabotage.json` (the result lists only this run's
@@ -84,7 +92,9 @@ areas) and put each, with each dispute, to the operator one at a time:
   `- <id>: <test> — <failure>`: its criterion stays, and the relaunched test
   writer keeps the test, marked as an expected failure in the project's own test
   framework. A later change fixes the code, with a `## Defects` entry naming
-  that criterion.
+  that criterion. The rewind keeps the area's branch `sdd/backfill/<area>/tests`:
+  the relaunched test writer starts from it and redoes only what the rulings
+  changed. Never delete it; to have an area written afresh, the operator does.
 - **`unspecified` entries**: the question, answered with a new criterion or a
   line under the area's `## Left open on purpose`. A new criterion takes the
   area's `next:` number, and `next:` then increases by one.

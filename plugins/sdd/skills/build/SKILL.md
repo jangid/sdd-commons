@@ -83,7 +83,11 @@ pass its text as `script`, with the same `args`.
 
 ## After it returns
 
-If the run threw instead of returning a result, relay the error and stop.
+Once the workflow has ended, returned or thrown, first run
+`python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" clear-worktrees`: it removes
+the clean worktrees finished agents left under `.claude/worktrees/` (each holds
+a build's output; their branches stay). Never while a workflow is running, and
+remove none it reports `kept`. If the run threw, relay the error and stop.
 
 1. **Write `docs/sdd/changes/<change>/report.md`** afresh:
    - frontmatter `change:`, `base:` (as launched), `head:` (the result's),
@@ -111,7 +115,10 @@ If the run threw instead of returning a result, relay the error and stop.
    test file naming a criterion the change added or modified, or one a defect
    names; the `git checkout` it prints first recovers one a killed gate left.
 3. **Commit** the report by name as `chore(<change>): gate`. Relay the gate's
-   output, the summary, each unspecified question, and any `## Blocked`.
+   output, the summary, each unspecified question, and any `## Blocked`. With
+   the questions, say what each answer costs: a `## Left open on purpose` line
+   builds nothing; a criterion is a chunk, and new code it asks for gets
+   planted edits of its own, which can raise further questions.
 
 **Surviving sabotage edits** fail the gate. The operator marks one `equivalent`
 with a reason, or commits a catching test as `test(<change>):` and marks it

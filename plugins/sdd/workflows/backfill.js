@@ -19,26 +19,44 @@ export const meta = {
 // report, and only `sddcheck.py gate backfill`, run by the sdd:backfill skill
 // afterwards, decides the result.
 //
+// Before any area:
+//   suite:base       runs the whole test command on the branch as it stands, in
+//                    the checkout the merges use. A failure blocks the run
+//                    (kind `suite`): on a suite that is already red every area
+//                    would be rolled back as a dispute it did not cause.
+//
 // Per area not yet done:
 //   tests:<area>     a test writer, in a worktree reset to the branch tip, adds
 //                    each criterion's token to existing tests that already pin
 //                    it (comment lines only: the one licence check 3 grants the
 //                    change named `backfill`, §7.5) and writes tests for the
 //                    criteria nothing pins; commits `test(backfill):` on
-//                    `sdd/backfill/<area>/tests`.
+//                    `sdd/backfill/<area>/tests`. Where an earlier run left
+//                    that branch behind (a dispute rolled the area back), its
+//                    work is applied first and only what the operator's rulings
+//                    changed is redone, in one commit as before.
 //   merge:<area>     checks that branch with `sddcheck.py test-integrity`,
 //                    merges it and runs the whole test command. A failing test
-//                    is a dispute (the code is wrong or the criterion is, and
-//                    the script never guesses which): `rewind:<area>` resets
-//                    the branch to before the area's merge, the area stays
-//                    unclosed, and the run goes on with the next area.
+//                    in a file the area's merges changed is a dispute (the code
+//                    is wrong or the criterion is, and the script never guesses
+//                    which): `rewind:<area>` resets the branch to before the
+//                    area's merge, the area stays unclosed, and the run goes on
+//                    with the next area. A failing test in any other file is
+//                    not the area's to dispute (the suite passed before the
+//                    merge, so the new tests disturb it or the environment
+//                    changed): the run blocks, kind `suite`.
 //   sabotage:<area>  a saboteur plants edits in the area's `paths`, limited to
 //                    the behaviour its criteria describe; survivors go to
 //                    `classify:<area>` (`equivalent`, `unspecified`, `test`, as
-//                    in build.js), and each `test` survivor gets a blind
-//                    `kill-test:<area>:<id>`, merged by `merge:<area>` (a
-//                    failure there is a dispute too) and re-planted by
-//                    `verify-kill:<area>:<id>`, up to `maxAttempts` rounds.
+//                    in build.js), and the `test` survivors are killed
+//                    together, a round at a time: one blind `kill-test:<area>`
+//                    writes a test for each, `merge:<area>` merges them (a
+//                    failure there is a dispute too) and one
+//                    `verify-kill:<area>` plants each edit again in turn; those
+//                    not caught go to the next round, up to `maxAttempts`. A
+//                    `sabotage` or `verify-kill` whose test command fails
+//                    before any edit is planted is run once more before it
+//                    blocks, as in build.js.
 //   close:<area>     ticks the area's chunk in docs/sdd/changes/backfill/plan.md
 //                    and writes its sabotage ledger entries, in one commit.
 //
@@ -80,7 +98,8 @@ export const meta = {
 // Returns:
 //   {status: 'done' | 'disputed' | 'blocked',
 //    head,                       the branch tip the run ended at
-//    blocked: null | {kind: 'agent-died' | 'integrity', where, detail, rewound},
+//    blocked: null | {kind: 'agent-died' | 'integrity' | 'suite', where, detail,
+//              rewound},
 //    areas: [{name, disputes: [{id, test, failure}], closed}],
 //                                one per area given, in order; `closed` means
 //                                its chunk is ticked when the run ends; a
@@ -170,7 +189,8 @@ const WORK = {
   required: ['branch', 'summary', 'aborted', 'reason'],
 }
 // The merge's report. Each failing test carries the criterion ids it names, so
-// a dispute says which criterion is in question.
+// a dispute says which criterion is in question, and the file it is in, so the
+// script can tell the area's own tests (`changedFiles`) from the rest.
 const MERGE = {
   type: 'object',
   properties: {
@@ -182,12 +202,17 @@ const MERGE = {
         type: 'object',
         properties: {
           test: {type: 'string'},
+          // The test file's path from the repository root; '' when the
+          // failure names no file.
+          file: {type: 'string'},
           message: {type: 'string'},
           criteria: {type: 'array', items: {type: 'string'}},
         },
-        required: ['test', 'message', 'criteria'],
+        required: ['test', 'file', 'message', 'criteria'],
       },
     },
+    // Every path the area's merges changed so far (`preMerge..HEAD`).
+    changedFiles: {type: 'array', items: {type: 'string'}},
     conflict: {type: 'boolean'},
     conflictPaths: {type: 'array', items: {type: 'string'}},
     // Every expected-failure or skip marker in the area's test changes, with the
@@ -205,7 +230,7 @@ const MERGE = {
     testsHead: {type: 'string'},
     head: {type: 'string'},
   },
-  required: ['integrityViolations', 'testsPass', 'failures', 'conflict', 'conflictPaths', 'expectedFailures', 'testsHead', 'head'],
+  required: ['integrityViolations', 'testsPass', 'failures', 'changedFiles', 'conflict', 'conflictPaths', 'expectedFailures', 'testsHead', 'head'],
 }
 const HEAD = {
   type: 'object',
@@ -250,9 +275,16 @@ const CLASSIFY = {
   },
   required: ['rulings'],
 }
+// The whole test command on the branch before any area lands.
+const SUITE = {
+  type: 'object',
+  properties: {passed: {type: 'boolean'}, output: {type: 'string'}},
+  required: ['passed', 'output'],
+}
 const VERIFY = {
   type: 'object',
-  properties: {baselinePassed: {type: 'boolean'}, caught: {type: 'boolean'}},
+  // `caught`: the ids of the edits a test failed on; an id left out was not caught.
+  properties: {baselinePassed: {type: 'boolean'}, caught: {type: 'array', items: {type: 'string'}}},
   required: ['baselinePassed', 'caught'],
 }
 
@@ -324,6 +356,16 @@ async function merge(area) {
     throw new Blocked('integrity', label, `conflict merging ${testsBranch(area)}: ${result.conflictPaths.join(', ')}`)
   }
   if (!result.testsPass) {
+    // The suite passed before this merge. A failing test in a file the area's
+    // merges did not change is therefore not a question about the area's
+    // criteria: the new tests disturb it, or the environment changed under the
+    // run. Rolling the area back and going on would repeat it for every area.
+    const own = new Set(result.changedFiles)
+    const foreign = result.failures.filter((f) => f.file !== '' && !own.has(f.file))
+    if (foreign.length > 0) {
+      const list = foreign.map((f) => `${f.file}: ${f.test}: ${f.message}`).join('\n')
+      throw new Blocked('suite', label, `after merging ${testsBranch(area)}, tests the area did not change fail:\n${list}`)
+    }
     // A failure that names no test (a collection error) is still a dispute.
     const failures = result.failures.length > 0
       ? result.failures
@@ -359,7 +401,10 @@ async function rewind(block = null) {
   const command = `git reset --hard ${area.preMerge}`
   let result = null
   try {
-    result = await agent(rewindPrompt(area), {label, phase: 'Backfill', schema: HEAD})
+    // An integrity finding or a conflict at the merge is about the tests
+    // branch itself; a dispute, or any other block, leaves it for the next run.
+    const discard = block !== null && block.kind === 'integrity' && block.where === `merge:${area.name}`
+    result = await agent(rewindPrompt(area, discard), {label, phase: 'Backfill', schema: HEAD})
   } catch {
     result = null
   }
@@ -397,7 +442,7 @@ async function land(area) {
 /** The area's sabotage check; returns its ledger entries. */
 async function sabotage(area) {
   const label = `sabotage:${area.name}`
-  const report = await isolated(label, sabotagePrompt(area), 'sdd:saboteur', SABOTAGE, 'Sabotage')
+  const report = await withBaseline(label, sabotagePrompt(area), SABOTAGE)
   if (!report.baselinePassed) {
     throw new Blocked('integrity', label, `the test command fails on the merged area before any edit:\n${report.baselineOutput}`)
   }
@@ -419,17 +464,33 @@ async function sabotage(area) {
   const survivors = entries.filter((e) => e.outcome === 'survived')
   if (survivors.length === 0) return entries
   await classify(area, survivors)
-  // Survivors go one at a time: each kill round merges onto the branch.
-  for (const e of survivors.filter((x) => x.outcome === 'survived')) {
-    if (await kill(area, e)) {
-      e.outcome = 'test-added'
-    } else {
-      // Recorded, not a block: gate check 4 fails on it until the operator
-      // settles it, as in build.js.
-      e.reason = `no test caught it in ${MAX_ATTEMPTS} kill rounds`
-    }
+  // The survivors are killed together, a round at a time: one merge and one
+  // baseline serve the whole round.
+  let open = survivors.filter((x) => x.outcome === 'survived')
+  for (let round = 1; round <= MAX_ATTEMPTS && open.length > 0; round++) {
+    const caught = await killRound(area, open, round)
+    for (const e of open) if (caught.has(e.id)) e.outcome = 'test-added'
+    open = open.filter((e) => e.outcome === 'survived')
   }
+  // Recorded, not a block: gate check 4 fails on it until the operator
+  // settles it, as in build.js.
+  for (const e of open) e.reason = `no test caught it in ${MAX_ATTEMPTS} kill rounds`
   return entries
+}
+
+/**
+ * Run a saboteur job whose report starts with the test command on the clean
+ * tree. A failing baseline is run once more before the caller blocks on it:
+ * the merge just before passed on this tree, so one failure is most often a
+ * flaky test, and the block rewinds the whole area.
+ */
+async function withBaseline(label, prompt, schema) {
+  let report = await isolated(label, prompt, 'sdd:saboteur', schema, 'Sabotage')
+  if (!report.baselinePassed) {
+    log(`${label}: the test command failed before any edit was planted; running it once more`)
+    report = await isolated(label, prompt, 'sdd:saboteur', schema, 'Sabotage')
+  }
+  return report
 }
 
 /** Rule on survivors with the classifier, updating each entry in place. */
@@ -457,23 +518,20 @@ async function classify(area, survivors) {
 }
 
 /**
- * Kill one surviving edit: a test from the area's tests sha, merged, then the
- * edit planted again. True once caught, false after `maxAttempts` rounds.
+ * One kill round over the surviving edits in `open`: one test writer adds a
+ * test for each from the area's tests sha, one merge brings them in, and one
+ * saboteur plants each edit again. Returns the set of ids caught.
  */
-async function kill(area, e) {
-  const suffix = `${area.name}:${e.id}`
-  for (let round = 1; round <= MAX_ATTEMPTS; round++) {
-    area.testsStart = area.testsHead
-    await isolated(`kill-test:${suffix}`, killTestPrompt(area, e, round), 'sdd:test-writer', WORK, 'Sabotage')
-    await merge(area)
-    const label = `verify-kill:${suffix}`
-    const check = await isolated(label, verifyKillPrompt(area, e), 'sdd:saboteur', VERIFY, 'Sabotage')
-    if (!check.baselinePassed) {
-      throw new Blocked('integrity', label, 'the test command fails on the clean tree before the edit is planted again')
-    }
-    if (check.caught) return true
+async function killRound(area, open, round) {
+  area.testsStart = area.testsHead
+  await isolated(`kill-test:${area.name}`, killTestPrompt(area, open, round), 'sdd:test-writer', WORK, 'Sabotage')
+  await merge(area)
+  const label = `verify-kill:${area.name}`
+  const check = await withBaseline(label, verifyKillPrompt(area, open), VERIFY)
+  if (!check.baselinePassed) {
+    throw new Blocked('integrity', label, 'the test command fails on the clean tree before any edit is planted again')
   }
-  return false
+  return new Set(check.caught)
 }
 
 // --- Main flow --------------------------------------------------------------
@@ -484,7 +542,17 @@ const summary = () => AREAS.map((a) => ({name: a.name, disputes: a.disputes, clo
 
 try {
   phase('Backfill')
-  for (const area of AREAS.filter((a) => !a.done)) {
+  const open = AREAS.filter((a) => !a.done)
+  if (open.length > 0) {
+    // The skill checks this too, but in its own session; here it runs where
+    // the merges do, so a sandbox or a local file that breaks the suite shows
+    // before any area is spent on it.
+    const suite = await dispatch('suite:base', suitePrompt(), {phase: 'Backfill', schema: SUITE})
+    if (!suite.passed) {
+      throw new Blocked('suite', 'suite:base', `the test command fails on the branch before any area is merged:\n${suite.output}`)
+    }
+  }
+  for (const area of open) {
     try {
       await land(area)
     } catch (err) {
@@ -583,6 +651,8 @@ Make every criterion of the area \`${area.name}\` (${SPEC_DIR}${area.name}.md, c
 
 ${criteriaOf(area)}
 
+${earlierWorkNote(area)}
+
 Read the code and the existing tests to find what already pins each criterion, but write every new assertion from the criterion's text above, never from what the code happens to return.
 
 - Where an existing test already pins a criterion, add the criterion's token to that test file on a comment line of its own. ${annotationRule(area)}
@@ -591,13 +661,21 @@ Read the code and the existing tests to find what already pins each criterion, b
 
 Run the tests you wrote. A test that fails because of a mistake in the test itself (an import, a fixture, a name) you fix. A test that fails because the code does not do what the criterion says you keep exactly as written and name in your summary: that is a dispute for the operator, never something to make pass. Never copy a criterion's text into a file, and never edit source files, docs/sdd/ or .sdd/.
 
-Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
+Commit everything as one commit with a subject starting \`test(${CHANGE}):\`, then publish with:
 
     git branch -f ${testsBranch(area)} HEAD
 
-Return \`branch\` (${testsBranch(area)}) and \`summary\`: the commit sha, each criterion with the test that pins it (an existing test you annotated, or a new one), and each test that fails on the code, with why.
+Return \`branch\` (${testsBranch(area)}) and \`summary\`: the commit sha, whether you started from earlier work, each criterion with the test that pins it (an existing test you annotated, or a new one), and each test that fails on the code, with why.
 
 ${abortNote()}`
+}
+
+function suitePrompt() {
+  return `You check that the test suite passes before the backfill of the sdd change \`${CHANGE}\` starts. You work in the session's checkout, on the branch, from the repository root; do not switch branches, push, commit or edit any file. Run the whole test command exactly as written, with no change to its environment:
+
+    ${input.testCommand}
+
+Return \`passed\`: true only if it exits 0. Return \`output\`: the empty string when it passed; otherwise each failing test with one line of its failure, then the last lines of the command's output, and, where the output shows it, what the failures have in common (a blocked network port, a local environment file, a missing dependency). You fix nothing and re-run nothing.`
 }
 
 function mergePrompt(area) {
@@ -621,19 +699,59 @@ function mergePrompt(area) {
 
     ${input.testCommand}
 
-   \`testsPass\` is true only if it exits 0. List each failing test in \`failures\` with its failure message and, in \`criteria\`, the criterion ids (\`AC-<area>-<n>\`) the test names: in its name, its docstring, or the comment lines just above it (an empty list if none). If it fails with no identifiable failing test, report one failure whose \`test\` is \`${input.testCommand}\`, whose \`message\` is the last lines of its output, with empty \`criteria\`.
+   \`testsPass\` is true only if it exits 0. List each failing test in \`failures\` with its failure message, in \`file\` the path of the test file it is in, from the repository root (the empty string only if the failure names no file), and, in \`criteria\`, the criterion ids (\`AC-<area>-<n>\`) the test names: in its name, its docstring, or the comment lines just above it (an empty list if none). If it fails with no identifiable failing test, report one failure whose \`test\` is \`${input.testCommand}\`, whose \`file\` is the empty string, whose \`message\` is the last lines of its output, with empty \`criteria\`.
+
+   Also report \`changedFiles\`: every path \`git diff --name-only ${area.preMerge}..HEAD\` prints (an empty list if you merged nothing).
 
 4. Whether or not the tests passed, run \`git diff ${area.preMerge}..HEAD\` over the test files and list, in \`expectedFailures\`, every test it marks as an expected failure, skipped or otherwise disabled (an \`xfail\`, a \`skip\`, a \`todo\`, an ignore attribute, or the like), each as {test, criteria}: \`criteria\` the criterion ids the test names (empty if none). An empty list if there are none. You judge nothing: report them all.
 
 ${ownFilesNote()} Return \`head\`: the output of \`git rev-parse HEAD\` when you finish.`
 }
 
-function rewindPrompt(area) {
+/**
+ * What a test writer does with the tests branch an earlier run left behind.
+ * A dispute rolls an area back but keeps that branch, so the next run redoes
+ * only what the operator's rulings changed instead of the whole area. The work
+ * comes back uncommitted and is committed once: check 3 judges each commit to an
+ * existing test on its own, and a second commit could not take a token line out.
+ */
+function earlierWorkNote(area) {
+  const branch = testsBranch(area)
+  const spec = `${SPEC_DIR}${area.name}.md`
+  return `Earlier work. A previous run may have written this area's tests and been rolled back because one of them failed on the code; the operator has since ruled on each. Before you write anything, check for that work:
+
+    git rev-parse -q --verify refs/heads/${branch}
+    git merge-base HEAD ${branch}
+
+If the first command prints nothing, or both print the same sha, there is none: start from nothing and skip the rest of this paragraph. Otherwise, with \`<fork>\` the sha the second printed, list what the branch holds and bring it back without committing it:
+
+    git log --format=%s <fork>..${branch}
+    git cherry-pick -n <fork>..${branch}
+
+Every subject the first prints must start \`test(${CHANGE}):\`. If one does not (the branch is left from a history since rewritten), or the second stops on a conflict or fails for any other reason, give the earlier work up: run \`git cherry-pick --abort\` (it may say there is nothing to abort), then \`git reset --hard ${area.start}\`, and start from nothing. If it applies, the earlier tests are your starting point. Keep them as they are, and change only what no longer holds:
+
+- \`git diff <fork>..HEAD -- ${spec}\` shows each criterion whose text changed since: rewrite its test from the text above. Take out the token, and a test written only for it, of any id no longer in the list above.
+- A criterion in the list above that no test names yet gets one, as below.
+- The rules below on expected failures and on existing tests apply to the earlier work too: add a marker now allowed, take out any marker or other change they do not allow.
+
+Do not rewrite a test for any other reason.`
+}
+
+function rewindPrompt(area, discardTests = false) {
+  // A tests branch the merge refused would be refused again if the next run
+  // started from it.
+  const discard = discardTests
+    ? `
+
+Then delete the area's tests branch, whose work the merge refused, so that the next run writes it afresh (it is not an error if the branch does not exist):
+
+    git branch -D ${testsBranch(area)}`
+    : ''
   return `The backfill of the area \`${area.name}\` (sdd change \`${CHANGE}\`) has stopped unfinished. You work in the session's checkout, on the branch; do not switch branches or push. Discard its merges by running exactly:
 
-    git reset --hard ${area.preMerge}
+    git reset --hard ${area.preMerge}${discard}
 
-Return \`head\`: the output of \`git rev-parse HEAD\` afterwards.`
+Return \`head\`: the output of \`git rev-parse HEAD\` after the reset.`
 }
 
 /** The test command a saboteur runs after each planted edit. */
@@ -687,44 +805,67 @@ Give one ruling per id, with \`reason\` and \`question\` always present (empty w
 When in doubt between \`equivalent\` and the others, it is not equivalent; when a criterion can fairly be read to decide the behaviour, it is \`test\`.`
 }
 
-function killTestPrompt(area, e, round) {
+/** The planted edits of a kill round, one `- <id>: <behaviour>` line each. */
+function describeEdits(open) {
+  return open.map((e) => `- ${e.id}: ${e.behaviour}`).join('\n')
+}
+
+function killTestPrompt(area, open, round) {
   const again =
     round > 1
-      ? '\nA test added for this earlier did not catch the change when it was planted again; pin the behaviour more precisely.\n'
+      ? '\nA test added for each of these earlier did not catch its change when it was planted again; pin each behaviour more precisely.\n'
       : ''
   return `${resetTo(area.testsHead)}
 ${backfillNote()}
 
-Add a test to the area \`${area.name}\` (chunk ${area.chunk}). Your tree is the area's tests branch. Someone changed the code behind these criteria like this and no test noticed:
+Add tests to the area \`${area.name}\` (chunk ${area.chunk}). Your tree is the area's tests branch. Someone changed the code behind these criteria in each of these ways, one at a time, and no test noticed:
 
-    ${e.behaviour}
+${describeEdits(open)}
 
 ${criteriaOf(area)}
 
-Write a test that pins the behaviour the specification requires here, naming the criterion it pins by its token, so that this change would fail it. Write the assertion from the criterion, not from what the code returns, and mark no test as an expected failure, skipped or disabled. Put it in a test file this backfill added, or a new one; ${annotationRule(area).replace(/^An existing/, 'an existing')}
+For each one, write a test that pins the behaviour the specification requires there, naming the criterion it pins by its token, so that the change would fail it. Write each assertion from the criterion, not from what the code returns, and mark no test as an expected failure, skipped or disabled. Put them in a test file this backfill added, or a new one; ${annotationRule(area).replace(/^An existing/, 'an existing')}
 ${again}
 Commit with a subject starting \`test(${CHANGE}):\`, then publish with:
 
     git branch -f ${testsBranch(area)} HEAD
 
-Return \`branch\` (${testsBranch(area)}) and \`summary\`: the commit sha and each test you added.
+Return \`branch\` (${testsBranch(area)}) and \`summary\`: the commit sha and each test you added, with the id of the change it is for.
 
 ${abortNote()}`
 }
 
-function verifyKillPrompt(area, e) {
+function verifyKillPrompt(area, open) {
   return `${resetTo(tip)}
 ${backfillNote()}
 
-Your tree is the branch with the area \`${area.name}\` merged, including a test just added to catch this change, which the suite earlier failed to notice:
+Your tree is the branch with the area \`${area.name}\` merged, including tests just added to catch these changes, which the suite earlier failed to notice:
 
-    ${e.behaviour}
+${describeEdits(open)}
 
-${sabotageCommand(area)} First run it once on the clean tree. Report \`baselinePassed\`: true only if it exits 0; if it does not, plant nothing and return \`caught: false\`.
+${sabotageCommand(area)} First run it once on the clean tree. Report \`baselinePassed\`: true only if it exits 0; if it does not, plant nothing and return an empty \`caught\`.
 
-The change was planted in one of the area's source files (${area.paths.join(', ')}). Plant that one change again, and only it, then run the same command again, then restore the file (\`git checkout -- <file>\`) and check no tracked changes remain.
+The changes were planted in the area's source files (${area.paths.join(', ')}). Take the changes one at a time: plant that one change again, and only it, run the same command again, then restore the file (\`git checkout -- <file>\`) and check no tracked changes remain before the next.
 
-Return \`caught\`: true only if a test failed with the change in place. A crash before any test runs is not a catch. Commit nothing and publish no branch.`
+Return \`caught\`: the ids of the changes a test failed on while each was in place. A crash before any test runs is not a catch. Commit nothing and publish no branch.`
+}
+
+/**
+ * The clean-up a closing agent runs. Claude Code removes an agent's worktree only
+ * when the agent changed nothing in it, and every worktree agent here resets and
+ * commits, so none goes on its own: with build output in each they fill a disk
+ * within one long change. Each agent's work is on a named branch by now, and the
+ * command removes only worktrees a worktree agent marked and git holds clean. It
+ * is safe at a close and nowhere else in the middle of a run: a close is
+ * dispatched alone, with no worktree agent at work (a running agent's worktree
+ * is clean right after its reset and would be removed with the rest).
+ */
+function clearWorktreesNote() {
+  return `Last, remove the worktrees the finished agents left, which hold nothing but checked-out files and build output (their commits are on branches, which stay):
+
+    python3 "${input.pluginRoot}/tools/sddcheck.py" clear-worktrees
+
+This command is the one exception to leaving \`.claude/worktrees/\` alone. It prints a line per worktree and exits 0. A \`kept\` line or an error is not yours to act on: do not retry, and remove no worktree or branch by any other means.`
 }
 
 /**
@@ -742,5 +883,7 @@ ${JSON.stringify(entries, null, 2)}
 
 Commit both files together with the subject \`chore(${CHANGE}): close ${area.chunk}\`. The gate fails on uncommitted files. ${ownFilesNote()}
 
-Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.
+
+${clearWorktreesNote()}`
 }

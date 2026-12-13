@@ -26,12 +26,15 @@ and writes it itself.
 
 **Upgrading from 1.2.0**, in this order:
 
-1. **Finish or abandon every 1.x feature in flight first, on 1.2.0.** A feature
-   that is `building`, `built`, `fail` or `blocked` cannot be carried over:
-   `/sdd:migrate` refuses it, and under 2.0 neither `/sdd:build` nor the gate
-   reads a marker-5 project. To stay on 1.2.0 meanwhile, install the plugin
-   from the tag `v1.2.0` (or keep the installed version and do not update).
-   Draft and approved-but-unbuilt features may stay: they become draft changes.
+1. **Decide about each 1.x feature in flight.** Under 2.0 neither `/sdd:build`
+   nor the gate reads a marker-5 project, so a feature that is `building`,
+   `built`, `fail` or `blocked` cannot be finished after the upgrade. Either
+   finish it on 1.2.0 first (install the plugin from the tag `v1.2.0`, or keep
+   the installed version and do not update), or let `/sdd:migrate` split it:
+   the criteria its ticked chunks built become an area the backfill tests, the
+   rest a draft change, and its 1.x build is given up. Commit any spec
+   amendment first; the migration needs a clean tree. Draft and
+   approved-but-unbuilt features become draft changes.
 2. **Upgrade** the plugin to 2.0.0 and restart the session.
 3. **Run `/sdd:migrate`** on its own branch. It commits the config first (offer
    `focused_test_command` here if the suite is slow), lays out passed features
@@ -70,7 +73,7 @@ and writes it itself.
   totals and a `migrating` line. `migrate` lays out 1.x and 0.x, derives the
   rest and takes the operator's approval as the change `backfill`; `backfill`
   (new, split from `migrate` to keep each skill within its line cap) tests it
-  and writes the marker. Skills may now run to 150 lines (1.x: 120).
+  and writes the marker. Skills may now run to 160 lines (1.x: 120).
 - **Gate.** Check 2 covers the whole specification with a static scan, finds
   dangling tokens, and probes only files naming criteria the change added or
   modified or a defect names; `verify-all` probes every naming file for CI.
@@ -97,6 +100,36 @@ and writes it itself.
   observable that the specification neither requires nor releases. It carries
   a question, is answered through `/sdd:spec` with a criterion or a
   `## Left open on purpose` line, and is re-classified by the next build.
+  The planted edits no test caught are killed together: one test writer adds
+  a test for each, one merge brings them in, and one saboteur plants each edit
+  again, a round at a time, so a chunk or area costs a few whole-suite runs
+  for its kill tests where a run per edit cost three each. A sabotage step
+  whose test command fails before any edit is planted is run once more before
+  it blocks: the merge before it passed on the same tree, so one flaky test
+  no longer rewinds a whole chunk or area.
+  A chunk's edits are planted only in the code it added or changed, not in
+  the rest of a file it touched, and an implementer whose chunk the code
+  already satisfies commits nothing, so a criterion that pins existing
+  behaviour is checked through its tests alone. Both keep an amendment from
+  raising questions about code it never wrote. A kill test or a review
+  finding's test is written from an older tree than the change branch; it now
+  lists the paths taken there since (names only) and creates no file at one,
+  where a reused name was a merge conflict that blocked the run.
+- **Backfill.** The workflow runs the whole test command before its first
+  area, in the checkout its merges use, and blocks (`suite`) if it fails. After
+  a merge, a failing test in a file the area's merges did not change blocks the
+  run the same way; only the area's own failing tests are disputes. A suite
+  that a local file or a sandbox breaks no longer rolls back every area in turn.
+  A disputed area's tests branch is kept, and the next run's test writer starts
+  from it, redoing only what the operator's rulings changed, instead of writing
+  the whole area again; a branch the merge's integrity check refused is deleted.
+- **Worktrees.** Agent worktrees no longer pile up. Each agent works in its
+  own, Claude Code keeps every one an agent committed in, and with build output
+  in each a single long change could fill a disk. A new
+  `sddcheck.py clear-worktrees` removes the worktrees under `.claude/worktrees/`
+  that an sdd agent marked and git holds clean (branches stay; a dirty or
+  unmarked one is left). The workflows run it as each chunk or backfilled area
+  closes, and the build and backfill skills when the workflow ends.
 - **Phase.** A passed change is judged at its report's head, and only while
   its note is still approved with the same hash, so a change stacked on it
   leaves it `pass`. `unfinished` reports a dead run's work on a fully ticked
