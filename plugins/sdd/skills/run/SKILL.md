@@ -81,7 +81,10 @@ Each change starts only after the one before it has reached `pass`.
    the tip of the last change that passed if it does not exist. The first
    change's branch starts at the plan's commit on the branch `<run>`; `sdd:spec`
    may already have created it there, in which case switch to it. Changes are
-   stacked in one line.
+   stacked in one line. A draft written ahead elsewhere while the change
+   before it built is put on that change's tip as commits of its own (a
+   cherry-pick), never merged with it: the gate refuses for good a merge whose
+   parent does not descend from the change's `base:`.
 2. **Draft** the change as `sdd:spec` would, within the plan's heading for it,
    `base:` the commit the branch left from. Follow `sdd:spec`'s sections "The
    change note" and "Editing the specification". Answer each question under the

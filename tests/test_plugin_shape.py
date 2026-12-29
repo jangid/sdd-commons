@@ -193,6 +193,13 @@ class SkillShapeTest(unittest.TestCase):
             self.assertIn("Never while a workflow is running", flat, name)
             self.assertIn("remove none it reports `kept`", flat, name)
 
+    def test_run_skill_says_how_a_draft_written_ahead_joins_the_line(self):
+        # Merged with the change before it, it fails that gate's history check
+        # for good, which was found only after a whole build.
+        flat = " ".join(skill_text("run").split())
+        self.assertIn("A draft written ahead elsewhere", flat)
+        self.assertIn("(a cherry-pick), never merged with it", flat)
+
     def test_build_skill_asks_for_the_history_findings_before_it_launches(self):
         # A merge the gate refuses for good is otherwise found after the whole build.
         text = skill_text("build")
