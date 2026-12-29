@@ -756,7 +756,7 @@ class SkillShapeTest(unittest.TestCase):
         text = skill_text("run")
         approval = " ".join(paragraph_with(text, "approved_by: run").split())
         self.assertIn("lists only paths the plan named in this change's `Other tests` cell", approval)
-        self.assertIn("never edit the plan to widen it", approval)
+        self.assertIn("never edit an approved run plan yourself", approval)
         self.assertIn("no `## Left open on purpose` line the plan did not name", approval)
         self.assertIn("only criteria the plan named", approval)
         self.assertIn("no question under the ask rule is open", approval)

@@ -105,7 +105,8 @@ Each change starts only after the one before it has reached `pass`.
    plan intended; `## Other tests that change` lists only paths the plan named
    in this change's `Other tests` cell, else `None.` (the gate fails a run's
    approval of any other, reading the plan as it stood at the change's
-   `base:`; never edit the plan to widen it). Otherwise pause. When they
+   `base:`; never edit an approved run plan yourself: the gate fails a change
+   under which it changed). Otherwise pause. When they
    hold, approve as
    `sdd:spec`'s "Approval" says, `base:` already written and unmoved (the hash
    covers it): set `status: approved` and `approved_by: run` first (the hash

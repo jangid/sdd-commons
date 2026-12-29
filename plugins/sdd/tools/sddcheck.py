@@ -1981,6 +1981,29 @@ def check_branch(
     return sorted(found)
 
 
+def changed_run_plans(root: Path, base_sha: str, head_sha: str) -> list[str]:
+    """The run plans that existed at `base_sha` and read differently at `head_sha`.
+
+    A run plan says what a run may approve by itself (the changes, their defects,
+    the old tests they may alter). It is the operator's, approved once, and the stable
+    point to amend it is between two changes: the one before has passed its gate and
+    the next has no base yet, so the edit lies in no change's range. An edit inside a
+    run-approved change's range is the run rewriting its own licence, or the operator
+    moving the ground under a change being built; either way the gate refuses it. A
+    plan created in the range existed at no base and licenses nothing there.
+    """
+    diff = _git(root, "diff", "--name-only", "--no-renames", base_sha, head_sha, "--", RUNS_DIR)
+    if diff.returncode != 0:
+        raise SddError(f"git diff failed in {root}: {diff.stderr.decode().strip()}")
+    depth = len(Path(RUNS_DIR).parts) + 2
+    return [
+        rel
+        for rel in diff.stdout.decode("utf-8", errors="replace").splitlines()
+        if Path(rel).name == "plan.md" and len(Path(rel).parts) == depth
+        and _exists_at(root, base_sha, rel)
+    ]
+
+
 def check_history(
     root: Path, cfg: Config, change: Change, base: str, head: str, delta: Delta | None = None
 ) -> list[str]:
@@ -2016,6 +2039,10 @@ def check_history(
     where it did not, its creation is not. The id rules (`check_ids`: the working
     tree, which the gate requires to be HEAD, against `base`) follow. `head` must
     descend from `base`; otherwise the single finding says so.
+
+    For a note `approved_by: run`, a run plan that existed at `base` and differs at
+    `head` is a finding (`changed_run_plans`): a run's plan is the operator's word on
+    what the run may approve, so it changes only between changes, never under one.
     """
     base_sha, head_sha = _require_commit(root, base), _require_commit(root, head)
     if _git(root, "merge-base", "--is-ancestor", base_sha, head_sha).returncode != 0:
@@ -2107,6 +2134,11 @@ def check_history(
             findings.append(
                 f"{sha[:7]} {old} (existed at the base and the change does not license it)"
             )
+    if change.approved_by == "run":
+        findings += [
+            f"{rel} (a run's plan may not change while a change it approves is built)"
+            for rel in changed_run_plans(root, base_sha, head_sha)
+        ]
     return findings + check_ids(root, base_sha)
 
 

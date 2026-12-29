@@ -466,6 +466,42 @@ class ApprovedStateTests(GateBase):
                 found = self.run_change(name, "tests/test_app.py", ["tests/test_app.py"], **kwargs)
                 self.assertEqual(found, [self.RUN_OTHER_TESTS])
 
+    def test_a_run_plan_may_not_change_under_a_change_the_run_approves(self):
+        # Widening the plan mid-change does not license the path (the plan is read at
+        # the base), and the edit itself is a finding: the plan changes between
+        # changes, never under one.
+        self.passing()
+        self.assertEqual(self.run_change("a", "none", []), [])
+        write_run(self.repo, "r", ["a"], other_tests={"a": "tests/test_app.py"})
+        commit(self.repo, "docs(r): widen", {})
+        self.assertEqual(self.integrity("a"), [
+            "docs/sdd/runs/r/plan.md (a run's plan may not change while a change it approves is built)"
+        ])
+        history = run_cli("--root", self.repo, "history", "a")
+        self.assertEqual(history.returncode, 1)
+        self.assertIn("docs/sdd/runs/r/plan.md", history.stdout)
+        # The same edit made before the next change's base is in no change's range.
+        write_change(self.repo, "b", defects=["AC-p-1 fails for 0"],
+                     other_tests=["tests/test_app.py"])
+        write_run(self.repo, "r", ["a", "b"],
+                  other_tests={"a": "tests/test_app.py", "b": "tests/test_app.py"})
+        commit(self.repo, "docs(r): plan run", {})
+        _set_frontmatter(self.repo / "docs/sdd/changes/b/change.md",
+                         {"base": git(self.repo, "rev-parse", "HEAD")})
+        approve(self.repo, "b", by="run")
+        write_plan(self.repo, "b", chunks=1, ticked=1)
+        write_ledger(self.repo, "b", CAUGHT)
+        commit(self.repo, "chore(b): plan", {})
+        self.assertEqual(self.integrity("b"), [])
+        # An operator-approved change is not held to it.
+        write_change(self.repo, "o", defects=["AC-p-1 fails for 0"])
+        approve(self.repo, "o")
+        write_run(self.repo, "r", ["a", "b", "o"])
+        write_plan(self.repo, "o", chunks=1, ticked=1)
+        write_ledger(self.repo, "o", CAUGHT)
+        commit(self.repo, "chore(o): plan", {})
+        self.assertEqual(self.integrity("o"), [])
+
     def test_prose_in_an_other_tests_cell_is_an_error(self):
         write_run(self.repo, "r", ["a"], other_tests={"a": "whatever the build needs"})
         with self.assertRaises(SddError):
