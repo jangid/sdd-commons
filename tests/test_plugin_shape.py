@@ -208,6 +208,15 @@ class SkillShapeTest(unittest.TestCase):
         self.assertLess(text.index('sddcheck.py" history'), text.index("## Launching"))
         self.assertIn("never by you", paragraph_with(text, 'sddcheck.py" history'))
 
+    def test_a_block_naming_several_chunks_is_reported_and_answered_whole(self):
+        # A blocked chunk is parked and the build goes on, so the result may name
+        # several: leaving one out of the report costs another whole build.
+        build = " ".join(skill_text("build").split())
+        self.assertIn("the result's `blocked` and then every other entry of `parked`", build)
+        self.assertIn("then the `waiting` chunks", build)
+        run = " ".join(skill_text("run").split())
+        self.assertIn("go on only if these rules settle every one, in one amendment; else pause", run)
+
     def test_a_go_ahead_block_is_the_operators_to_lift(self):
         # The plan is committed and resuming builds it, so a resume the operator
         # did not ask for would be the go-ahead given by the wrong party.

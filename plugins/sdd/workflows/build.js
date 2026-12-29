@@ -149,6 +149,14 @@ export const meta = {
 //                                       only the operator can allow; the plan
 //                                       is committed, nothing is built, and
 //                                       building again is the go-ahead
+//    parked: [{chunk, kind, where, detail, rewound}],
+//                                       on a block only: every chunk whose
+//                                       landing blocked and was rewound, while
+//                                       the chunks not depending on it were
+//                                       built (`blocked` is the first of them,
+//                                       or the block that stopped the build)
+//    waiting: [chunk id],               on a block only: chunks not attempted
+//                                       because they depend on a parked one
 //    chunks: [{id, attempts}],          one entry per chunk this run worked on
 //    sabotage: [{id, chunk, behaviour, outcome, reason}],
 //                                       an `unspecified` entry also carries
@@ -1378,6 +1386,80 @@ async function rewind(block) {
   return true
 }
 
+// --- Parking -----------------------------------------------------------------
+//
+// A block inside one chunk's landing does not end the build. The chunk is
+// rewound and parked, the chunks that do not depend on it are built, and the
+// run then returns `blocked` with every parked chunk, so the operator settles
+// them in one amendment. Stopping at the first one meant a build that ran for
+// hours found the next chunk's block only after the first had been answered
+// and the build resumed: two old tests an amendment had not listed cost two
+// stops, two approvals and most of a day apart.
+//
+// Not parked: a dead agent (whatever killed it, a permission prompt nobody
+// answered or a spent limit, would kill the next chunk's agents too), and a
+// chunk whose rewind failed (its half-landed work is still on the change
+// branch, and the next chunk would be built on it). Those stop the build as
+// before, with the chunks parked so far in the result.
+//
+// The cost: an answer that is not additive re-plans, and discards the chunks
+// built after the park along with the rest. An answer that only adds (a
+// criterion, a left-open line, an old test's path) keeps them.
+
+// Each parked chunk's block, in the order they were parked.
+const parked = []
+// The parked chunks and those waiting on one: nothing that needs them is built.
+const held = new Set()
+// The chunks not attempted because they depend on a parked one.
+const waiting = []
+// The ledger entries, and crashed edits, of chunks rewound before they closed.
+const unfinished = []
+let unfinishedCrashed = 0
+
+/**
+ * Park `chunk` after `block` stopped its landing: keep what its sabotage check
+ * found for the report, rewind the change branch to before the chunk, and
+ * record the block. Throws the block on, marked, when the build cannot go on.
+ */
+async function park(chunk, block) {
+  unfinished.push(...(chunk.ledger ?? []))
+  unfinishedCrashed += chunk.crashed ?? 0
+  const rewound = await rewind(block)
+  const record = {chunk: chunk.id, kind: block.kind, where: block.where, detail: block.detail, rewound}
+  if (block.kind === 'agent-died' || !rewound) {
+    block.stopped = record
+    throw block
+  }
+  log(`parked ${chunk.id} (${block.kind}) at ${block.where}`)
+  landing = null // rewound: nothing of this chunk is left on the change branch
+  parked.push(record)
+  held.add(chunk.id)
+}
+
+/**
+ * The result of a run that did not finish. `first` is the block the report
+ * leads with: the one that stopped the build, else the first parked chunk's.
+ */
+function blockedResult(first) {
+  return {
+    status: 'blocked',
+    head: tip,
+    blocked: {kind: first.kind, where: first.where, detail: first.detail, rewound: first.rewound},
+    parked: parked.map((p) => ({...p})),
+    waiting: [...waiting],
+    chunks: chunkLog,
+    // The unfinished chunks' entries too, so the report can show what survived.
+    sabotage: [...ledger, ...unfinished],
+    // Recorded survivors are in sabotage.json; an unfinished chunk's were
+    // rewound with it and never written, so they are reported apart.
+    survivors: survivorsOf(ledger),
+    unfinishedSurvivors: survivorsOf(unfinished),
+    crashed: crashed + unfinishedCrashed,
+    review: reviewLog,
+    note: '',
+  }
+}
+
 // --- Main flow --------------------------------------------------------------
 
 // The sabotage ledger: the starting ledger's entries first (re-classified once
@@ -1428,11 +1510,32 @@ try {
   // straight to the review.
   phase('Build')
   for (const group of schedule) {
-    log(`wave: ${group.map((c) => c.id).join(', ')}`)
-    await dispatchWork(group)
+    // A chunk that needs a parked one cannot be built: its start would lack
+    // what it depends on. It waits too, and so does whatever needs it.
+    const live = group.filter((c) => !(c.dependsOn ?? []).some((d) => held.has(d)))
+    for (const c of group.filter((x) => !live.includes(x))) {
+      held.add(c.id)
+      waiting.push(c.id)
+    }
+    if (live.length === 0) continue
+    log(`wave: ${live.map((c) => c.id).join(', ')}`)
+    await dispatchWork(live)
     // Merges run one chunk at a time: each starts from wherever the previous
     // one left the tip, so no two agents commit on the change branch at once.
-    for (const chunk of group) await land(chunk)
+    for (const chunk of live) {
+      try {
+        await land(chunk)
+      } catch (err) {
+        if (!(err instanceof Blocked)) throw err
+        await park(chunk, err)
+      }
+    }
+  }
+  // Parked chunks end the run here, all reported together: the review and the
+  // re-classification judge a finished change.
+  if (parked.length > 0) {
+    log(`blocked: ${parked.map((p) => `${p.chunk} (${p.kind})`).join(', ')}`)
+    return blockedResult(parked[0])
   }
 
   // Every chunk is done: settle what the starting ledger left open, if the
@@ -1443,26 +1546,14 @@ try {
 } catch (err) {
   if (!(err instanceof Blocked)) throw err // a bug in this script: fail loudly
   log(`blocked (${err.kind}) at ${err.where}`)
-  // Read before the rewind: the unfinished unit is what `landing` names.
-  const unfinished = landing?.ledger ?? []
-  const unfinishedCrashed = landing?.crashed ?? 0
-  const rewound = await rewind(err)
-  // The unfinished chunk's entries too, so the report can show what survived.
-  const sabotage = [...ledger, ...unfinished]
-  return {
-    status: 'blocked',
-    head: tip,
-    blocked: {kind: err.kind, where: err.where, detail: err.detail, rewound},
-    chunks: chunkLog,
-    sabotage,
-    // Recorded survivors are in sabotage.json; the unfinished chunk's were
-    // rewound with it and never written, so they are reported apart.
-    survivors: survivorsOf(ledger),
-    unfinishedSurvivors: survivorsOf(unfinished),
-    crashed: crashed + unfinishedCrashed,
-    review: reviewLog,
-    note: '',
+  // A block `park` could not carry on from has been rewound, or not, already.
+  if (err.stopped === undefined) {
+    // Read before the rewind: the unfinished unit is what `landing` names.
+    unfinished.push(...(landing?.ledger ?? []))
+    unfinishedCrashed += landing?.crashed ?? 0
+    err.stopped = {kind: err.kind, where: err.where, detail: err.detail, rewound: await rewind(err)}
   }
+  return blockedResult(err.stopped)
 }
 
 // ---------------------------------------------------------------------------

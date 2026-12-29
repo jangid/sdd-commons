@@ -58,7 +58,10 @@ work with its own branch, note, plan, build and report (1.x's feature); the
    left-open line releases. A blocked build's report gets no gate run. A
    planner that finds a chunk needs something only the operator can allow
    returns it as `goAhead`, and the build blocks (`go-ahead`) after the plan
-   commit; building again is the go-ahead. Never pushes, never opens a pull request. **Gate 2: the operator
+   commit; building again is the go-ahead. A block inside one chunk's landing
+   rewinds and parks that chunk and the build goes on with the chunks not
+   depending on it, returning `blocked` with `parked` and `waiting` (no review,
+   no re-classification); a dead agent or a failed rewind stops at once. Never pushes, never opens a pull request. **Gate 2: the operator
    reviews the pull request.**
 3. `sdd:run <input>` — writes and takes approval of the run plan, then per
    change, stacked on the one before: drafts it as `sdd:spec` would under the
@@ -230,7 +233,8 @@ the gate for good and need a rebase, moved `base:` and re-approval (exempting
 that merge is open), while changes in different areas need nothing; a run's
 defects staying within its plan rests on the skill; any `.sdd/config.toml` edit after
 a change's base fails the gate (in a backfill only a branch rewrite can put it
-before the base); the run stops at its first pause; `verify-all` is not part
+before the base); the run stops at its first pause; a build goes on past a
+parked chunk, so a non-additive answer discards what was built after it too; `verify-all` is not part
 of the gate; the batched probe accepts a file whose content anything in the
 test command printed without failing on it (a `cat`, a verbose log, a
 report-only linter, a runner that only warns) when another file fails the

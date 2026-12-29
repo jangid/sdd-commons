@@ -86,8 +86,11 @@ remove none it reports `kept`. If the run threw, relay the error and stop.
    - `## Summary`: what was built, what to look at first, the result's `note`;
    - `## Counts`: chunk attempts, test files added in `base..head`, sabotage
      edits by outcome and `crashed`, review rounds, findings by kind;
-   - `## Blocked`, only when blocked: kind, where, the detail verbatim, whether
-     the branch was rewound, and the next action: `spec`, amend with `sdd:spec`
+   - `## Blocked`, only when blocked: the result's `blocked` and then every
+     other entry of `parked` (a chunk whose landing blocked was rewound and
+     the chunks not needing it were built, so one amendment can answer them
+     all), then the `waiting` chunks; for each: kind, where, the detail
+     verbatim, whether the branch was rewound, and the next action: `spec`, amend with `sdd:spec`
      and approve again; `plan`, the detail says which of four cases and whether
      to build again, amend `plan.md` or re-plan; `attempts`, read the detail and
      re-run or amend; `integrity`, inspect the paths; `agent-died`, re-run;

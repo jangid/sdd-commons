@@ -123,7 +123,9 @@ Each change starts only after the one before it has reached `pass`.
    relays its message. `pass`: go straight on to the next change in this same
    invocation, without waiting for the operator; if a further
    workflow launch is refused, stop and tell the operator to run `sdd:run <run>`.
-6. **On `blocked`**, by the report's `## Blocked` kind: a `spec` question, and
+6. **On `blocked`**, by the report's `## Blocked` kind (with several parked
+   chunks, go on only if these rules settle every one, in one amendment; else
+   pause): a `spec` question, and
    on **`fail`** each `unspecified` entry, goes to the ask rule; an answer the
    run may give is an amendment as `sdd:spec`'s "Amending an approved change"
    says (the note back to draft first; for an entry, a new criterion or a

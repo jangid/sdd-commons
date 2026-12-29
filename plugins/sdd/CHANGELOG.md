@@ -28,6 +28,13 @@ nothing to migrate.
   it releases and records them, before any chunk. A build that blocks again
   no longer reports them as open. Entries a new criterion decides are still
   ruled on after the last chunk, when the code they need exists.
+- **A blocked chunk no longer stops the build.** The chunk is rewound and
+  parked, the chunks that do not depend on it are built, and the build then
+  returns `blocked` with every parked chunk, so one amendment answers them
+  all. Before, a long build met its second block only after the first had
+  been answered and the build resumed, hours later. A dead agent or a failed
+  rewind still stops at once. The cost: an answer that is not additive
+  re-plans and discards the chunks built after the park as well.
 - **A run may approve a change that alters old tests the plan named.** A run
   plan's table takes an optional `Other tests` column: per change, the old
   tests naming no criterion it may list under `## Other tests that change`.

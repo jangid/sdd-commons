@@ -94,9 +94,11 @@ changes are made against it.
   `## Other tests that change` extends the plan and keeps the finished chunks;
   any other amendment re-plans. What a new left-open line settles in the
   sabotage ledger is recorded as soon as the build resumes, before any chunk.
-- **`blocked`**: the workflow stopped on something an unattended build may not
-  settle, and rewound the branch to before the unfinished chunk. The
-  `## Blocked` section gives the kind:
+- **`blocked`**: the workflow met something an unattended build may not
+  settle. It rewound the branch to before that chunk, parked it, and built the
+  chunks that do not depend on it, so `## Blocked` may list several chunks:
+  settle them in one amendment. A dead agent, or a rewind that failed, stops
+  the build at once. For each, the section gives the kind:
   - `spec`: the specification is silent or ambiguous; its question is in the
     detail. Amend with `/sdd:spec`, approve again, re-run `/sdd:build`.
   - `plan`: the plan cannot be carried out as written; the detail says whether
@@ -394,6 +396,9 @@ is what enforces the rule.
   the base (for a migration, in `/sdd:migrate`'s first step); otherwise the
   config edit has to be placed before the base by rewriting the branch.
 - A run stops at its first pause, whatever the later changes depend on.
+- A build carries on past a blocked chunk, so an answer that is not additive
+  (a modified or removed criterion) re-plans and discards the chunks built
+  after it too. An answer that only adds keeps them.
 - `verify-all` is not part of the gate; schedule it in CI.
 - A backfill annotation line added inside a multi-line string literal is not
   detected: it changes that string.

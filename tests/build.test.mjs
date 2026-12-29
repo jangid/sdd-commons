@@ -2003,6 +2003,89 @@ test('a plan ruling on a finished chunk blocks instead of redoing it', async () 
   assert.ok(labels(calls).includes('rewind:reclassify'))
 })
 
+// --- Parking -----------------------------------------------------------------
+
+/** A merge whose tests branch changed an old test it may not. */
+const OLD_TEST = (path) => ({ ...PASS, integrityViolations: [path] })
+
+test('a chunk that blocks is parked and the chunks that do not need it are built', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1'), C('C2'), C('C3')] },
+    { 'merge:C1': OLD_TEST('tests/old_a.py'), 'merge:C3': OLD_TEST('tests/old_c.py') },
+  )
+  assert.equal(result.status, 'blocked')
+  // Both blocks come back together, each rewound, in the order they were met.
+  assert.deepEqual(result.parked.map((p) => [p.chunk, p.kind, p.where, p.rewound]), [
+    ['C1', 'integrity', 'merge:C1', true],
+    ['C3', 'integrity', 'merge:C3', true],
+  ])
+  assert.ok(result.parked[0].detail.includes('tests/old_a.py') && result.parked[1].detail.includes('tests/old_c.py'))
+  assert.deepEqual(result.blocked, { kind: 'integrity', where: 'merge:C1', detail: result.parked[0].detail, rewound: true })
+  assert.deepEqual(result.waiting, [])
+  // C2 was merged, checked and closed after C1 was rewound.
+  const order = labels(calls)
+  assert.ok(order.indexOf('rewind:C1') < order.indexOf('merge:C2'))
+  assert.ok(order.includes('close:C2') && !order.includes('close:C1') && !order.includes('close:C3'))
+  assert.deepEqual(result.sabotage.map((e) => e.chunk), ['C2'])
+  // C2 starts from the tip the rewind left, and its close is under C3's rewind.
+  assert.ok(prompt(calls, 'rewind:C3').includes('git reset --hard sha-close:C2-1'))
+  assert.equal(result.head, 'sha-close:C2-1')
+  // A change with a chunk missing is not reviewed or re-classified.
+  assert.ok(!order.some((l) => l === 'refs' || l.startsWith('review:') || l.startsWith('reclassify:')))
+})
+
+test('what needs a parked chunk waits, and so does what needs that', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1'), C('C2'), C('C3', { dependsOn: ['C1'] }), C('C4', { dependsOn: ['C3'] }), C('C5', { dependsOn: ['C2'] })] },
+    { 'merge:C1': OLD_TEST('tests/old_a.py') },
+  )
+  assert.deepEqual(result.parked.map((p) => p.chunk), ['C1'])
+  assert.deepEqual(result.waiting, ['C3', 'C4'])
+  const order = labels(calls)
+  for (const id of ['C3', 'C4']) assert.ok(!order.some((l) => l.endsWith(`:${id}`)), id)
+  // C5 needs only C2, which closed.
+  assert.ok(order.includes('close:C2') && order.includes('close:C5'))
+})
+
+test('a dead agent stops the build, with the chunks parked before it', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1'), C('C2'), C('C3')] },
+    { 'merge:C1': OLD_TEST('tests/old_a.py'), 'merge:C2': null },
+  )
+  assert.equal(result.status, 'blocked')
+  assert.equal(result.blocked.kind, 'agent-died')
+  assert.equal(result.blocked.where, 'merge:C2')
+  assert.deepEqual(result.parked.map((p) => p.chunk), ['C1'])
+  // Whatever killed it would kill C3's agents too: C3 is not merged.
+  assert.ok(!labels(calls).includes('merge:C3'))
+})
+
+test('a chunk whose rewind failed stops the build: the next would be built on its work', async () => {
+  const { result, calls } = await build(
+    { chunks: [C('C1'), C('C2')] },
+    { 'merge:C1': OLD_TEST('tests/old_a.py'), rewind: null },
+  )
+  assert.equal(result.blocked.where, 'merge:C1')
+  assert.equal(result.blocked.rewound, false)
+  assert.match(result.blocked.detail, /rewind it with: git reset --hard/)
+  assert.deepEqual(result.parked, [])
+  assert.ok(!labels(calls).includes('merge:C2'))
+  // The rewind is tried once, not again when the build ends.
+  assert.equal(labels(calls).filter((l) => l === 'rewind:C1').length, 1)
+})
+
+test('a parked chunk\'s surviving edits are reported apart from the recorded ledger', async () => {
+  // C1 passes its merge, a planted edit survives, and its kill test breaks a rule.
+  const { result } = await build(
+    { chunks: [C('C1'), C('C2')] },
+    { 'sabotage:C1': SAB(E('B-SURVIVES', false)), classify: { rulings: [] }, 'merge:C1': (n) => (n === 1 ? PASS : OLD_TEST('tests/old_a.py')) },
+  )
+  assert.deepEqual(result.parked.map((p) => p.chunk), ['C1'])
+  assert.deepEqual(result.unfinishedSurvivors.map((e) => e.chunk), ['C1'])
+  assert.deepEqual(result.survivors, [])
+  assert.deepEqual(result.sabotage.map((e) => e.chunk).sort(), ['C1', 'C2'])
+})
+
 test('a plan that needs the operator\'s go-ahead stops after its commit, once', async () => {
   const need = 'C2: pulls the postgres:16 image, which no project file declares'
   const first = await build({ chunks: null }, { plan: { chunks: [C('C1'), C('C2')], head: 'sha-plan', goAhead: [need, '  '] } })
