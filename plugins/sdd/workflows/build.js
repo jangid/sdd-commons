@@ -234,16 +234,30 @@ const CHANGE = input.change
 // added criteria or added left-open lines since its plan was written. `added`
 // is the criteria the amendment added ({id, text}). The existing plan is kept,
 // so `chunks` must hold it.
+//
+// A scoped amendment (sddcheck.py's `amendment`) is not additive, but what it
+// changed is pinned to criteria: `redo` names the chunks to plan again (those
+// naming a changed criterion, and their dependants) and `cover` the criteria
+// the appended chunks must cover. Every other chunk stands, finished ones with
+// their ticks and ledger entries, so an answer that rewords one parked chunk's
+// criterion costs that chunk and not the hours of building around it.
 const AMEND = input.amend ?? null
 if (AMEND !== null) {
   const criterion = (c) => typeof c === 'object' && c !== null && typeof c.id === 'string' && typeof c.text === 'string'
   if (typeof AMEND !== 'object' || !Array.isArray(AMEND.added) || !AMEND.added.every(criterion)) {
     throw new Error('build: args.amend must be null or {added: [{id, text}, ...]}')
   }
+  const strings = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string')
+  if ((AMEND.redo !== undefined || AMEND.cover !== undefined) && !(strings(AMEND.redo) && strings(AMEND.cover))) {
+    throw new Error('build: args.amend.redo and args.amend.cover must both be lists of strings')
+  }
   if (!Array.isArray(input.chunks)) {
     throw new Error('build: args.chunks must hold the existing plan when args.amend is set')
   }
 }
+// The chunks a scoped amendment plans again, and the criteria needing chunks.
+const REDO = new Set(AMEND?.redo ?? [])
+const COVER = AMEND?.redo !== undefined ? AMEND.cover : (AMEND?.added ?? []).map((c) => c.id)
 // sabotage.json's entries when the run starts. Those already `unspecified`
 // are re-classified once every chunk is done, on any run, so a run that dies
 // before recording their rulings is recovered by the next (design §7.6).
@@ -998,14 +1012,17 @@ async function killRound(chunk, open, round, entry) {
  * done) after the existing ones.
  */
 async function amendPlan(chunks) {
-  const appending = AMEND.added.length > 0
+  const appending = COVER.length > 0
   const label = appending ? 'plan-amend' : 'record-amend'
-  // Appended chunks are numbered on from the highest existing one.
+  // Appended chunks are numbered on from the highest existing one, the ones
+  // planned again included: an id is never reused, since branches, commits
+  // and ledger entries of the old chunk carry it.
   const last = Math.max(0, ...chunks.map((c) => Number(/^C(\d+)$/.exec(c.id)?.[1] ?? 0)))
   const before = tip
-  const done = await dispatch(label, amendPrompt(`C${last + 1}`), {phase: 'Plan', schema: appending ? PLAN_AMEND : HEAD})
+  const done = await dispatch(label, amendPrompt(`C${last + 1}`, chunks), {phase: 'Plan', schema: appending ? PLAN_AMEND : HEAD})
   tip = done.head
-  if (!appending) return chunks
+  const standing = chunks.filter((c) => !REDO.has(c.id))
+  if (!appending) return standing
   const ids = new Set(chunks.map((c) => c.id))
   const clash = done.chunks.filter((c) => ids.has(c.id)).map((c) => c.id)
   if (done.chunks.length === 0 || clash.length > 0) {
@@ -1013,11 +1030,11 @@ async function amendPlan(chunks) {
     // added criterion and plan nothing for it, so the block rewinds it.
     landing = rewindUnit('amend', 'the amendment', before)
     const why = clash.length > 0 ? `reused the ids of existing chunks: ${clash.join(', ')}` : 'appended no chunk'
-    throw new Blocked('plan', label, `the amending planner ${why} for the added criteria ${AMEND.added.map((c) => c.id).join(', ')}; build again`)
+    throw new Blocked('plan', label, `the amending planner ${why} for the criteria ${COVER.join(', ')}; build again`)
   }
   landing = null
   checkGoAhead(done, label)
-  return [...chunks, ...done.chunks.map((c) => ({...c, done: false}))]
+  return [...standing, ...done.chunks.map((c) => ({...c, done: false}))]
 }
 
 /**
@@ -2006,6 +2023,68 @@ Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.
 ${clearWorktreesNote()}`
 }
 
+/**
+ * The amend commit's prompt for a scoped amendment: take the `redo` chunks out
+ * of plan.md and their entries out of the ledger, append chunks for `COVER`,
+ * and write the new contract_sha256. Everything else in the plan stands.
+ */
+function scopedAmendPrompt(first, chunks) {
+  const redo = chunks.filter((c) => REDO.has(c.id))
+  const built = redo.filter((c) => c.done).map((c) => c.id)
+  const ids = redo.map((c) => `**${c.id}**`).join(', ')
+  const appending = COVER.length > 0
+  const takeOut = redo.length === 0 ? 'Every existing chunk stands: leave each chunk line, its checkbox and its indented lines exactly as they are.' : `What these chunks were planned for has changed, so they are planned again: ${ids}. Delete each one's chunk line and its indented lines from ${planPath()}. Every other chunk stands, built or not: leave its line, its checkbox and its indented lines exactly as they are, and never untick one.
+
+In ${changeDir()}/sabotage.json, if it exists, remove every entry of the \`entries\` array whose \`"chunk"\` is one of ${redo.map((c) => `\`"${c.id}"\``).join(', ')} and keep all other entries as they are.`
+  const onBranch = built.length === 0 ? '' : `
+
+${built.join(', ')} ${built.length === 1 ? 'was' : 'were'} already built: that code and those tests are on the change branch, written for the contract as it was. The chunks you append change that work to follow the contract as it now stands; they do not start again, and their titles say what changes.`
+  const head = `You are amending the plan of the sdd change \`${CHANGE}\`. You work in the session's checkout, on the change branch; do not switch branches or push, and edit neither the specification (${SPEC_DIR}) nor the change note (${notePath()}).
+
+${describeContract()}
+
+The change was amended and approved again after ${planPath()} was written. The amendment changed part of the contract, and only the chunks that part belongs to are planned again; the rest of the plan, and everything already built for it, is kept.
+
+${takeOut}${onBranch}
+
+In ${planPath()}'s frontmatter, replace the \`contract_sha256:\` value with the output of:
+
+    python3 "${input.pluginRoot}/tools/sddcheck.py" contract-hash ${CHANGE}
+
+and change nothing else in the frontmatter.`
+  const commit = `Commit ${planPath()}${redo.length > 0 ? ` and ${changeDir()}/sabotage.json (if you changed it) together` : ' alone'} with the subject \`chore(${CHANGE}): amend plan\`. Leave the working tree clean.`
+  if (!appending) {
+    return `${head}
+
+No criterion of the contract is left without a chunk, so append none.
+
+${commit}
+
+Return \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+  }
+  return `${head}
+
+These criteria and defects of the contract now have no chunk: ${COVER.join(', ')}.
+
+Read the change note, the area files they belong to and the codebase, then append to ${planPath()}, after its last chunk, the chunks that build them, numbered on from \`**${first}**\` (never reuse the id of a chunk you deleted), each in the plan's format:
+
+    - [ ] **${first}** — <title>
+      AC: AC-<area>-<n>, ...
+      Interface: <the public signatures this chunk exposes>
+      Paths: <the source files that carry this chunk's criteria, and files it is expected to touch>
+      Depends on: <ids of chunks still in the plan, or none>
+
+- Every criterion and defect listed above is covered by at least one appended chunk, and an appended chunk covers only those. Each appended chunk's \`AC:\` line names them by id (a defect by the id of the criterion it violates); never copy a criterion's text into plan.md. A modified or removed criterion's chunk changes or deletes the existing tests that name it and makes the code follow.
+- \`Interface:\` fixes the public names and signatures the chunk exposes. An implementer and a test writer will work from it separately, neither seeing the other's work, so it must be exact enough for both. Keep the interfaces the standing chunks were built against.
+- Every appended chunk's \`Paths:\` names the source files that carry its criteria's behaviour, whether or not the chunk edits them, as well as the files it is expected to touch. \`Depends on:\` names only chunks whose interface this one uses, and never a deleted one.
+- No chunk may change .sdd/config.toml: the gate fails a change that edits it.
+- ${goAheadNote()}
+
+${commit}
+
+Return \`chunks\`: only the chunks you appended, in plan order, each as {id, title, acs, interface, paths, dependsOn, done: false}, \`head\`: the output of \`git rev-parse HEAD\` after your commit, and \`goAhead\` as above.`
+}
+
 // The command a sabotage agent runs after each planted edit. With a focused
 // command it is run over every test file the change has added or changed so
 // far, not the whole suite: an edit that only an unrelated test would notice is
@@ -2104,7 +2183,8 @@ function releaseContext() {
  * for them, the first numbered `first`) or `record-amend` (no criterion
  * added: left-open lines, or only an edit of the note's prose; append none). Both write the new contract_sha256 into plan.md.
  */
-function amendPrompt(first) {
+function amendPrompt(first, chunks = []) {
+  if (AMEND.redo !== undefined) return scopedAmendPrompt(first, chunks)
   const appending = AMEND.added.length > 0
   const hash = `In ${planPath()}'s frontmatter, replace the \`contract_sha256:\` value with the output of:
 

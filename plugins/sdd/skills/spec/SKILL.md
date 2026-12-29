@@ -132,4 +132,13 @@ or an `## Unspecified behaviour` entry, settled by a new criterion or a
 `## Left open on purpose` line): first set the note's `status: draft`, then edit
 as above; passed or not, it reads `draft` (`blocked` while a blocked report
 stands) until approved again the same way, which writes the new hash; the build
-then extends the plan if the amendment only adds, else re-plans.
+then extends the plan if the amendment only adds, plans again only the chunks
+naming a criterion it changed when that can be pinned down, else re-plans.
+
+**Amending an approved run plan** is the operator's alone, and only between
+two changes: the last one built has passed its gate and the next has no note
+yet. Set the plan to `status: draft`, edit it, and on a clear yes approve and
+commit it as `docs(<run>): plan run` on the tip of the run's line, before the
+next change branches. The gate fails a run-approved change under which a run
+plan changed; a change already drafted that needs more than its row allows
+takes the operator's own approval instead.

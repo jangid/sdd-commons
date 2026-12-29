@@ -164,7 +164,7 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn('sddcheck.py" amendment <change>', text)
         self.assertIn("for an additive amendment, `amend`", flat)
         self.assertLess(text.index('sddcheck.py" amendment'), text.index("git rm"))
-        self.assertIn("Otherwise ask whether to re-plan", flat)
+        self.assertIn("and ask whether to re-plan", flat)
 
     def test_build_report_lists_unspecified_behaviour_between_sabotage_and_review(self):
         text = skill_text("build")
@@ -216,6 +216,21 @@ class SkillShapeTest(unittest.TestCase):
         self.assertIn("then the `waiting` chunks", build)
         run = " ".join(skill_text("run").split())
         self.assertIn("go on only if these rules settle every one, in one amendment; else pause", run)
+
+    def test_a_scoped_amendment_keeps_the_plan_without_asking(self):
+        # Hours of built chunks are lost only when nothing else is possible, and
+        # then only on the operator's word.
+        build = " ".join(skill_text("build").split())
+        self.assertIn('On `"scoped": true` it is kept too, without asking', build)
+        self.assertIn("Otherwise (both false) nothing built can be kept", build)
+        self.assertLess(build.index('"scoped": true'), build.index("git rm"))
+
+    def test_an_approved_run_plan_is_amended_only_between_two_changes(self):
+        spec = " ".join(skill_text("spec").split())
+        self.assertIn("**Amending an approved run plan** is the operator's alone, and only between two changes", spec)
+        self.assertIn("the last one built has passed its gate and the next has no note yet", spec)
+        run = " ".join(skill_text("run").split())
+        self.assertIn("never edit an approved run plan yourself", run)
 
     def test_a_go_ahead_block_is_the_operators_to_lift(self):
         # The plan is committed and resuming builds it, so a resume the operator
@@ -788,7 +803,9 @@ class SkillShapeTest(unittest.TestCase):
         # §7.6), and an `unfinished` refusal or any exit 2 is a pause.
         build = " ".join(paragraph_with(skill_text("run"), "**Build and gate**").split())
         self.assertIn("re-plan", build)
-        self.assertIn("answers yes", build)
+        # A full re-plan discards every chunk built: never the run's to accept.
+        self.assertIn("neither additive nor scoped), pause", build)
+        self.assertNotIn("answers yes", build)
         self.assertIn("`unfinished`", build)
         self.assertIn("exit 2", build)
 

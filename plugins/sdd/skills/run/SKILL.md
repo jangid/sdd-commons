@@ -119,8 +119,8 @@ Each change starts only after the one before it has reached `pass`.
    prints; only if the named launch is refused, it Reads
    `${CLAUDE_PLUGIN_ROOT}/workflows/build.js` and passes its text as `script`;
    it writes the report, runs the gate and commits). Where it would ask
-   whether to re-plan, the run answers yes (any amendment that is not additive
-   re-plans); an `unfinished` refusal, or exit 2 from any check, is a pause that
+   whether to re-plan (an amendment neither additive nor scoped), pause: a full
+   re-plan discards every chunk built, which is the operator's to accept; an `unfinished` refusal, or exit 2 from any check, is a pause that
    relays its message. `pass`: go straight on to the next change in this same
    invocation, without waiting for the operator; if a further
    workflow launch is refused, stop and tell the operator to run `sdd:run <run>`.

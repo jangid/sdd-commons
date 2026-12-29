@@ -46,7 +46,12 @@ refusals come first and change nothing tracked; refuse unless each holds:
 Only then, on `plan-stale` (or `blocked` with a plan whose `contract_sha256` is
 not the note's: approved again after `plan.md` was written), run
 `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" amendment <change>`. On
-`"additive": true` the plan is kept (`build-input` adds `amend`). Otherwise ask
+`"additive": true` the plan is kept (`build-input` adds `amend`). On
+`"scoped": true` it is kept too, without asking: only the chunks under `redo`
+(those naming a criterion the amendment changed, and their dependants) are
+planned again, and every other finished chunk keeps its tick and its ledger
+entries; say which chunks are planned again. Otherwise (both false) nothing
+built can be kept: say why that costs every chunk, and ask
 whether to re-plan. On no, stop. On yes, `git rm` exactly
 `docs/sdd/changes/<change>/plan.md` and its `sabotage.json` (if it exists),
 `git commit -m "chore(<change>): re-plan" -- <those paths>`. Exit 2 from
@@ -60,7 +65,7 @@ the workflow's `args` as JSON, read from disk: `base` and `head`, the
 `contract` (the delta, plus the note's `## Defects`), the `ledger`
 (`sabotage.json`'s entries), the config's commands, `pluginRoot`, `chunks`
 (`null` with no `plan.md`, else each with its tick as `done`) and, for an
-additive amendment, `amend`. Pass that object unchanged, on a first launch and
+additive amendment, `amend` (for a scoped one, with `redo` and `cover`). Pass that object unchanged, on a first launch and
 on every resume; never put it together by hand:
 
 ```

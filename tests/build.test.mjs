@@ -2003,6 +2003,54 @@ test('a plan ruling on a finished chunk blocks instead of redoing it', async () 
   assert.ok(labels(calls).includes('rewind:reclassify'))
 })
 
+// --- A scoped amendment ------------------------------------------------------
+
+test('a scoped amendment plans only the touched chunks again and keeps the rest', async () => {
+  // C1 and C2 are built, C3 was parked; the answer reworded C3's criterion.
+  const { result, calls } = await build(
+    {
+      chunks: [C('C1', { done: true }), C('C2', { done: true }), C('C3')],
+      contract: AMENDED,
+      amend: { added: [], redo: ['C3'], cover: ['AC-f-3'] },
+      ledger: [L('C1-1', 'caught'), L('C2-1', 'caught')],
+    },
+    { 'plan-amend': { chunks: [C('C4', { acs: ['AC-f-3'] })], head: 'sha-amend' } },
+  )
+  assert.equal(result.status, 'built')
+  const order = labels(calls)
+  assert.equal(order[0], 'plan-amend')
+  // Only the appended chunk is built: nothing of C1, C2 or the deleted C3.
+  assert.deepEqual(order.filter((l) => /^(impl|tests|merge|close):/.test(l)), ['impl:C4', 'tests:C4', 'merge:C4', 'close:C4'])
+  assert.deepEqual(result.chunks.map((c) => c.id), ['C4'])
+  // The kept chunks' entries stand in the result.
+  assert.deepEqual(result.sabotage.map((e) => e.chunk), ['C1', 'C2', 'C4'])
+  const p = prompt(calls, 'plan-amend')
+  assert.match(p, /they are planned again: \*\*C3\*\*\. Delete each one's chunk line/)
+  assert.match(p, /never untick one/)
+  assert.match(p, /whose `"chunk"` is one of `"C3"`/)
+  assert.match(p, /now have no chunk: AC-f-3\./)
+  assert.ok(p.includes('numbered on from `**C4**`'), 'a deleted chunk\'s id is not reused')
+  assert.ok(p.includes('`chore(f): amend plan`'))
+  // C3 was never built, so there is no built work to speak of.
+  assert.ok(!/(was|were) already built/.test(p))
+})
+
+test('a scoped amendment says which built chunks it plans again, and may append none', async () => {
+  const args = { chunks: [C('C1', { done: true }), C('C2', { done: true })], contract: AMENDED, ledger: [L('C2-1', 'caught')] }
+  const redone = await build({ ...args, amend: { added: [], redo: ['C1'], cover: ['AC-f-1'] } }, { 'plan-amend': { chunks: [C('C3', { acs: ['AC-f-1'] })], head: 'h' } })
+  assert.match(prompt(redone.calls, 'plan-amend'), /C1 was already built: that code and those tests are on the change branch/)
+  assert.deepEqual(redone.result.chunks.map((c) => c.id), ['C3'])
+  // Reusing the deleted chunk's id is refused like any clash.
+  const clash = await build({ ...args, amend: { added: [], redo: ['C1'], cover: ['AC-f-1'] } }, { 'plan-amend': { chunks: [C('C1')], head: 'h' } })
+  assert.equal(clash.result.blocked.kind, 'plan')
+  // A criterion withdrawn before its chunk was built: the chunk goes, nothing is appended.
+  const none = await build({ chunks: [C('C1', { done: true }), C('C2')], contract: AMENDED, amend: { added: [], redo: ['C2'], cover: [] }, ledger: [L('C1-1', 'caught')] })
+  assert.equal(none.result.status, 'built')
+  assert.equal(labels(none.calls)[0], 'record-amend')
+  assert.match(prompt(none.calls, 'record-amend'), /append none/)
+  assert.ok(!labels(none.calls).some((l) => l.endsWith(':C2')))
+})
+
 // --- Parking -----------------------------------------------------------------
 
 /** A merge whose tests branch changed an old test it may not. */

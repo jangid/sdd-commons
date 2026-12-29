@@ -29,7 +29,7 @@ from sddcheck import (  # noqa: E402
     SABOTAGE_OUTCOMES,
     GateResult,
     SddError,
-    amendment,
+    amendment as full_amendment,
     check_sabotage,
     load_config,
     run_gate,
@@ -88,6 +88,12 @@ def area_q(repo):
     runs: covered by the static scan, caught only by a probe that reaches it."""
     write_area(repo, "q", {1: "Q holds."})
     commit(repo, "test: q", {"tests/notes_q.md": "AC-q-1 is checked by hand\n"})
+
+
+def amendment(root, change):
+    """The additive part of `amendment`'s verdict; `ScopedAmendmentTests` reads the rest."""
+    got = full_amendment(root, change)
+    return {k: got[k] for k in ("additive", "added", "left_open_added")}
 
 
 class SabotageTests(GateBase):
@@ -1076,6 +1082,69 @@ class AmendmentTests(GateBase):
         with self.assertRaisesRegex(SddError, "no committed plan.md"):
             amendment(self.repo, "c")
         self.assertEqual(run_cli("--root", self.repo, "amendment", "c").returncode, 2)
+
+
+class ScopedAmendmentTests(GateBase):
+    """What a non-additive amendment costs: only the chunks naming what it changed."""
+
+    TEXTS = {1: "Behaviour 1 holds.", 2: "Behaviour 2 holds.", 3: "Behaviour 3 holds.",
+             4: "Behaviour 4 holds."}
+
+    def planned(self, ticked, depends=None, left_open=None):
+        """Change `c` adding AC-p-1..4, a chunk each, those in `ticked` built."""
+        write_area(self.repo, "p", self.TEXTS, left_open=left_open or ())
+        _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"status": "draft"})
+        approve(self.repo, "c")
+        write_plan(self.repo, "c", chunks=4, ticked=ticked,
+                   acs=[f"AC-p-{n}" for n in range(1, 5)],
+                   depends=depends or ["none"] * 4)
+        commit(self.repo, "chore(c): plan", {})
+
+    def scope(self, texts=None, **kwargs):
+        if texts is not None:
+            write_area(self.repo, "p", texts, **kwargs)
+            commit(self.repo, "docs(c): amend", {})
+        got = full_amendment(self.repo, "c")
+        return got["scoped"], got["redo"], got["cover"]
+
+    def test_rewording_a_parked_chunks_criterion_costs_only_that_chunk(self):
+        self.planned(ticked=[1, 2, 4])
+        got = self.scope({**self.TEXTS, 3: "Behaviour 3 holds, reworded."})
+        self.assertEqual(got, (True, ["C3"], ["AC-p-3"]))
+        self.assertFalse(full_amendment(self.repo, "c")["additive"])
+
+    def test_a_chunk_depending_on_one_planned_again_goes_with_it(self):
+        self.planned(ticked=[1, 2, 3], depends=["none", "C1", "none", "C2"])
+        got = self.scope({**self.TEXTS, 1: "Behaviour 1 holds, reworded."})
+        self.assertEqual(got, (True, ["C1", "C2", "C4"], ["AC-p-1", "AC-p-2", "AC-p-4"]))
+
+    def test_a_new_criterion_alongside_is_covered_too(self):
+        self.planned(ticked=[1, 2])
+        got = self.scope({**self.TEXTS, 3: "Behaviour 3 holds, reworded.", 5: "Behaviour 5 holds."})
+        self.assertEqual(got, (True, ["C3"], ["AC-p-3", "AC-p-5"]))
+
+    def test_withdrawing_what_no_chunk_built_is_scoped_and_what_one_built_is_not(self):
+        self.planned(ticked=[1, 2])
+        three = {n: t for n, t in self.TEXTS.items() if n != 3}
+        # AC-p-3's chunk was never built: nothing of it is on the branch.
+        self.assertEqual(self.scope(three, next=5), (True, ["C3"], []))
+        # AC-p-1's was: its code and tests are there, and no chunk would take them out.
+        gone = {n: t for n, t in three.items() if n != 1}
+        self.assertEqual(self.scope(gone, next=5), (False, [], []))
+
+    def test_nothing_built_that_would_be_kept_is_a_full_re_plan(self):
+        self.planned(ticked=[1])
+        got = self.scope({**self.TEXTS, 1: "Behaviour 1 holds, reworded."})
+        self.assertEqual(got, (False, [], []))
+
+    def test_removing_a_left_open_line_cannot_be_pinned_to_a_chunk(self):
+        self.planned(ticked=[1, 2], left_open=["the order"])
+        got = self.scope({**self.TEXTS, 3: "Behaviour 3 holds, reworded."})
+        self.assertEqual(got, (False, [], []))
+
+    def test_an_additive_amendment_is_not_scoped(self):
+        self.planned(ticked=[1, 2])
+        self.assertEqual(self.scope({**self.TEXTS, 5: "Behaviour 5 holds."}), (False, [], []))
 
 
 class WriteGateTests(GateBase):

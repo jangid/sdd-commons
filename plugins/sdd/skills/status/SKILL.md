@@ -51,7 +51,7 @@ For each change, say its phase in plain words and the one next command:
 | `draft` | The change is being written and is not approved | `sdd:spec` to finish it and get the operator's approval |
 | `approval-stale` | A criterion, a left-open line, the note or its `approved_by` label changed after approval | `sdd:spec` to show the operator the edit and approve again |
 | `approved` | Approved, never planned | `sdd:build` plans it, then builds every chunk |
-| `plan-stale` | Approved again after `plan.md` was written | `sdd:build` extends the plan if the amendment only adds (criteria, left-open lines, licensed old tests), else asks whether to re-plan |
+| `plan-stale` | Approved again after `plan.md` was written | `sdd:build` extends the plan if the amendment only adds (criteria, left-open lines, licensed old tests), plans again only the chunks it touched when it is scoped, else asks whether to re-plan |
 | `building` | Some chunks in `plan.md` are unticked | `sdd:build` resumes from the first unticked chunk |
 | `built` | Every chunk ticked (or nothing to build), no report yet | `sdd:build` runs the review, writes the report and runs the gate |
 | `pass` | Built and gated | Read `report.md`; the operator pushes and opens the pull request |

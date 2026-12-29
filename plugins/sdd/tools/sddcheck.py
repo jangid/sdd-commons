@@ -1008,6 +1008,22 @@ def amendment(root: Path, change: str) -> dict:
     `left_open_added` the `[area, line]` pairs it opens beyond the plan; both are
     reported whether or not the amendment is additive. SddError when the change has no
     `base:`, no committed plan, or a plan at HEAD with no `contract_sha256`.
+
+    An amendment that is not additive need not cost the chunks already built. It is
+    `scoped` when what changed can be pinned to criteria: `redo` then lists the plan's
+    chunks to plan again, and every other chunk stands, ticks and ledger entries
+    included. A criterion is touched when its part of the contract differs from the
+    plan's (a planned addition reworded or withdrawn, a modification or removal that
+    is new, changed or withdrawn, a defect added or dropped). `redo` is every chunk
+    whose `AC:` names a touched criterion, and every chunk depending on one of those
+    (it was built, or planned, against an interface that may change). `cover` lists
+    the criteria of the contract as it stands that no remaining chunk names: the
+    chunks an amending planner appends cover exactly those. Not scoped, so a full
+    re-plan: a left-open line the plan relied on is gone or one it left standing was
+    removed, or an old test's licence was withdrawn (neither can be pinned to a
+    chunk); a criterion withdrawn from the contract that a ticked chunk built (its
+    code and tests are on the branch and no chunk of the new contract would take
+    them out); or no ticked chunk would be kept (a full re-plan then loses nothing).
     """
     note = load_change(root, change)
     base_sha = _require_base(root, note)
@@ -1067,8 +1083,43 @@ def amendment(root: Path, change: str) -> dict:
         and set(note.defects) == set(planned_note.defects)
         and set(planned_note.other_tests) <= set(note.other_tests)
     )
+    # --- What a non-additive amendment touches, by criterion ---------------------
+    def differing(before: dict, after: dict) -> set[str]:
+        return {i for i in set(before) | set(after) if before.get(i) != after.get(i)}
+
+    touched = {i for i, t in planned_added.items() if current_added.get(i) != t}
+    touched |= differing(changes(planned), changes(current))
+    touched |= differing(texts(planned.removed), texts(current.removed))
+    touched |= set(note.defects) ^ set(planned_note.defects)
+    in_contract = (
+        list(current_added) + list(changes(current)) + list(texts(current.removed))
+        + list(note.defects)
+    )
+    # Changes no chunk can be held to account for: they bear on a whole area's tests.
+    area_wide = not (
+        set(planned.left_open_added) <= set(current.left_open_added)
+        and set(current.left_open_removed) == set(planned.left_open_removed)
+        and set(planned_note.other_tests) <= set(note.other_tests)
+    )
+    shown = _git(root, "show", f"HEAD:{rel}")
+    chunks = _plan_chunks(shown.stdout.decode("utf-8", errors="replace"))
+    redo = {c["id"] for c in chunks if touched & set(c["acs"])}
+    while True:  # and whatever depends on a chunk planned again
+        more = {c["id"] for c in chunks if c["id"] not in redo and redo & set(c["dependsOn"])}
+        if not more:
+            break
+        redo |= more
+    withdrawn = touched - set(in_contract)
+    built_withdrawn = any(c["done"] and withdrawn & set(c["acs"]) for c in chunks)
+    kept_ticked = any(c["done"] and c["id"] not in redo for c in chunks)
+    scoped = not additive and not area_wide and not built_withdrawn and kept_ticked
+    named = {i for c in chunks if c["id"] not in redo for i in c["acs"]}
+    cover = [i for i in dict.fromkeys(in_contract) if i not in named]
     return {
         "additive": additive,
+        "scoped": scoped,
+        "redo": [c["id"] for c in chunks if c["id"] in redo] if scoped else [],
+        "cover": cover if scoped else [],
         "added": [c.id for c in current.added if c.id not in planned_added],
         "left_open_added": [
             [area, line]
@@ -2791,8 +2842,11 @@ def build_input(root: Path, change: str, plugin_root: Path) -> dict:
     config, `pluginRoot`, and `chunks` (`None` with no plan.md, else `_plan_chunks`).
 
     When the plan was written against another contract than the note now holds, the
-    plan is kept only for an additive amendment (`amendment`): `amend` then carries
-    the criteria added since, as `{id, text}`. Any other amendment is SddError: the
+    plan is kept for an additive amendment (`amendment`): `amend` then carries
+    the criteria added since, as `{id, text}`. It is kept too for a scoped one: `amend`
+    then also carries `redo` (the chunks to plan again) and `cover` (the criteria the
+    appended chunks must cover), and the ledger is passed without the entries of the
+    `redo` chunks, which the amend commit removes. Any other amendment is SddError: the
     operator decides on a re-plan, which removes plan.md, and this is then called
     again. Nothing here judges whether the change may be built (approved, clean
     tree, no unfinished work): those refusals are the skill's, made first.
@@ -2847,14 +2901,20 @@ def build_input(root: Path, change: str, plugin_root: Path) -> dict:
         args["chunks"] = _plan_chunks(text)
         if _frontmatter(text).get("contract_sha256", "") != note.contract_sha256:
             grown = amendment(root, change)
-            if not grown["additive"]:
+            if not grown["additive"] and not grown["scoped"]:
                 raise SddError(
                     f"change {change!r}: plan.md was written for another contract and the "
-                    "amendment since is not additive; the operator decides on a re-plan "
-                    "(see sdd:build)"
+                    "amendment since is neither additive nor scoped to some chunks; the "
+                    "operator decides on a re-plan (see sdd:build)"
                 )
             texts = {c.id: c.text for c in delta.added}
             args["amend"] = {"added": [{"id": i, "text": texts[i]} for i in grown["added"]]}
+            if grown["scoped"]:
+                args["amend"]["redo"] = grown["redo"]
+                args["amend"]["cover"] = grown["cover"]
+                args["ledger"] = [
+                    e for e in args["ledger"] if e.get("chunk") not in grown["redo"]
+                ]
     return args
 
 

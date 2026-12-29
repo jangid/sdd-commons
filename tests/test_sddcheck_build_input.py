@@ -99,14 +99,41 @@ class BuildInputTests(unittest.TestCase):
         self.assertEqual(got["amend"], {"added": [{"id": "AC-p-2", "text": "Behaviour 2 holds."}]})
         self.assertEqual([c["id"] for c in got["chunks"]], ["C1"])
 
+    def test_a_scoped_amendment_keeps_the_untouched_chunks_and_their_ledger(self):
+        # C1 built AC-p-1, C2 built AC-p-2, C3 (AC-p-3) was parked. The answer rewords
+        # AC-p-3: only C3 is planned again, and C1 and C2 keep their ticks and entries.
+        texts = {1: "Behaviour 1 holds.", 2: "Behaviour 2 holds.", 3: "Behaviour 3 holds."}
+        write_area(self.repo, "p", texts, left_open=["the order"])
+        approve(self.repo, "c")
+        write_plan(self.repo, "c", chunks=3, ticked=2, acs=["AC-p-1, AC-app-1", "AC-p-2", "AC-p-3"],
+                   depends=["none", "none", "none"])
+        write_ledger(self.repo, "c", [("C1-1", "caught", ""), ("C2-1", "caught", "")])
+        commit(self.repo, "chore(c): close C2", {})
+        write_area(self.repo, "p", {**texts, 3: "Behaviour 3 holds, reworded."},
+                   left_open=["the order"])
+        approve(self.repo, "c")
+        got = self.args()
+        self.assertEqual(got["amend"], {"added": [], "redo": ["C3"], "cover": ["AC-p-3"]})
+        self.assertEqual([(c["id"], c["done"]) for c in got["chunks"]],
+                         [("C1", True), ("C2", True), ("C3", False)])
+        self.assertEqual([e["id"] for e in got["ledger"]], ["C1-1", "C2-1"])
+        # Rewording what a finished chunk built plans that chunk again, and drops its
+        # entries from the ledger passed on; the other finished chunk still stands.
+        write_area(self.repo, "p", {**texts, 1: "Behaviour 1 holds, reworded."},
+                   left_open=["the order"])
+        approve(self.repo, "c")
+        got = self.args()
+        self.assertEqual(got["amend"], {"added": [], "redo": ["C1"], "cover": ["AC-p-1", "AC-app-1"]})
+        self.assertEqual([e["id"] for e in got["ledger"]], ["C2-1"])
+
     def test_an_amendment_that_is_not_additive_is_refused(self):
-        write_plan(self.repo, "c", chunks=1, ticked=1)
+        write_plan(self.repo, "c", chunks=1, ticked=1, acs=["AC-p-1"])
         commit(self.repo, "chore(c): plan", {})
         write_area(self.repo, "p", {1: "Behaviour 1 holds, reworded."}, left_open=["the order"])
         approve(self.repo, "c")
         done = run_cli("--root", self.repo, "build-input", "c")
         self.assertEqual(done.returncode, 2)
-        self.assertIn("not additive", done.stderr)
+        self.assertIn("neither additive nor scoped", done.stderr)
 
     def test_a_wrapped_interface_and_backticked_paths_are_read_whole(self):
         chunks = _plan_chunks(
