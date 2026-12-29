@@ -109,8 +109,8 @@ Each change starts only after the one before it has reached `pass`.
    prints as `contract_sha256: <hex>`, and commit the area files, index and
    note by name as `docs(<change>): approve`.
 5. **Build and gate** exactly as `sdd:build` does: invoke it for the change
-   (it launches the `sdd:build` workflow by name, with `ledger` on every
-   launch; only if the named launch is refused, it Reads
+   (it launches the `sdd:build` workflow by name with the args `build-input`
+   prints; only if the named launch is refused, it Reads
    `${CLAUDE_PLUGIN_ROOT}/workflows/build.js` and passes its text as `script`;
    it writes the report, runs the gate and commits). Where it would ask
    whether to re-plan, the run answers yes (any amendment that is not additive
