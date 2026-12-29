@@ -737,6 +737,21 @@ class DefaultBranchMergeTests(GateBase):
         integrity = run_gate(self.repo, "c").checks["integrity"]
         self.assertTrue(any(unseen in f for f in integrity), integrity)
 
+    def test_history_reports_such_a_merge_without_running_a_test(self):
+        # What a build asks before it launches: a draft written ahead and merged with
+        # the change it follows is otherwise found only by the gate, after the build.
+        self.branches(
+            before=lambda repo: commit(repo, "chore: set up", {"docs/setup.md": "set up\n"})
+        )
+        clean = run_cli("--root", self.repo, "history", "c")
+        self.assertEqual((clean.returncode, clean.stdout), (0, ""), clean.stderr)
+        self.merge_main({})
+        # A test command that cannot pass: `history` must not need it.
+        set_test_command(self.repo, "false")
+        found = run_cli("--root", self.repo, "history", "c")
+        self.assertEqual(found.returncode, 1, found.stderr)
+        self.assertIn("which does not descend from the base", found.stdout)
+
     def test_merging_an_edit_of_an_existing_test_or_the_config_fails(self):
         for rel, text in (
             ("tests/test_app.py", "def test_app():\n    assert 1\n"),

@@ -50,6 +50,19 @@ Usage:
         depends on the runner: one when it reports every unparseable file with its
         offending line, one per file plus one when it reports none or stops at the
         first; never more than that
+    sddcheck.py [--root DIR] history CHANGE
+        print what the gate's history check (check 3) finds in the change's commits
+        so far, from the note's `base:` to HEAD (exit 1 if any): a merge whose parent
+        does not descend from the base, an existing test changed outside the rules,
+        a config or id-rule breach. It runs no test, so a build can ask before it
+        launches for what the gate would otherwise find only after it
+    sddcheck.py [--root DIR] build-input CHANGE
+        print, as JSON, the `args` the `sdd:build` workflow takes for CHANGE: base,
+        head, the contract (the delta plus the note's defects), the ledger, the
+        config's commands, the plugin's directory, and the chunks of plan.md with
+        their ticks (`null` with no plan). For a plan written before an additive
+        amendment it adds `amend`; after any other amendment it refuses (exit 2)
+        until the operator has decided on a re-plan
     sddcheck.py [--root DIR] clear-worktrees
         remove the worktrees finished workflow agents left under `.claude/worktrees/`:
         each one carrying the ref `refs/worktree/sdd-start` that git holds clean
@@ -2624,6 +2637,132 @@ def _update_report(
 
 
 # ---------------------------------------------------------------------------
+# The build workflow's input, from disk
+# ---------------------------------------------------------------------------
+
+# The indented lines under a chunk line of plan.md, and the key each fills.
+_CHUNK_FIELDS = {"AC": "acs", "Interface": "interface", "Paths": "paths", "Depends on": "dependsOn"}
+_CHUNK_FIELD_RE = re.compile(r"^[ \t]+(AC|Interface|Paths|Depends on):[ \t]*(.*)$")
+_CHUNK_TITLE_RE = re.compile(r"^- \[[ xX]\] \*\*C\d+\*\*\s*(?:[—–-]\s*)?(.*)$")
+
+
+def _plan_chunks(text: str) -> list[dict]:
+    """The chunks of a plan.md as the build workflow takes them.
+
+    Each is `{id, title, acs, interface, paths, dependsOn, done}`: the lists split on
+    commas with backticks removed (`none` is the empty list), `interface` the text as
+    written, `done` whether the chunk is ticked. An indented line under a field that
+    starts no field of its own continues that field (a wrapped interface).
+    """
+    chunks: list[dict] = []
+    field = None
+    for line in text.splitlines():
+        head = _CHUNK_RE.match(line)
+        if head:
+            title = _CHUNK_TITLE_RE.match(line)
+            chunks.append({
+                "id": head.group(2), "title": title.group(1).strip() if title else "",
+                "acs": "", "interface": "", "paths": "", "dependsOn": "",
+                "done": head.group(1) != " ",
+            })
+            field = None
+            continue
+        if not chunks:
+            continue
+        named = _CHUNK_FIELD_RE.match(line)
+        if named:
+            field = _CHUNK_FIELDS[named.group(1)]
+            chunks[-1][field] = named.group(2).strip()
+        elif field and line[:1] in (" ", "\t") and line.strip():
+            chunks[-1][field] += " " + line.strip()
+        else:
+            field = None
+    for chunk in chunks:
+        for key in ("acs", "paths", "dependsOn"):
+            items = [i.strip().strip("`").strip() for i in chunk[key].split(",")]
+            chunk[key] = [i for i in items if i and i.lower() != "none"]
+    return chunks
+
+
+def build_input(root: Path, change: str, plugin_root: Path) -> dict:
+    """The `args` of the `sdd:build` workflow for `change`, read from disk.
+
+    What the build skill used to put together by hand on every launch and resume:
+    `base` (the note's, as a full sha), `head` (HEAD), the `contract` (the delta from
+    the base to the working tree in the workflow's key names, plus `defects` as
+    `{id, detail}` per item under the note's `## Defects`), the `ledger`
+    (sabotage.json's entries, `[]` when it is absent), the three commands of the
+    config, `pluginRoot`, and `chunks` (`None` with no plan.md, else `_plan_chunks`).
+
+    When the plan was written against another contract than the note now holds, the
+    plan is kept only for an additive amendment (`amendment`): `amend` then carries
+    the criteria added since, as `{id, text}`. Any other amendment is SddError: the
+    operator decides on a re-plan, which removes plan.md, and this is then called
+    again. Nothing here judges whether the change may be built (approved, clean
+    tree, no unfinished work): those refusals are the skill's, made first.
+    """
+    cfg = load_config(root)
+    note = load_change(root, change)
+    base_sha = _require_base(root, note)
+    delta = compute_delta(root, base_sha)
+    contract = json.loads(delta_json(delta))
+    for key in ("added", "removed", "left_open_added", "left_open_removed"):
+        contract.setdefault(key, [])
+    note_path = _change_dir(root, change) / "change.md"
+    defects = []
+    for item in _list_items(_read_text(note_path), "Defects", note_path):
+        found = TOKEN_RE.search(item)
+        if found:  # load_change has already refused an item naming none or several
+            defects.append({"id": found.group(0), "detail": item})
+    args: dict = {
+        "change": change,
+        "base": base_sha,
+        "head": _require_commit(root, "HEAD"),
+        "contract": {
+            "added": contract["added"],
+            "modified": contract["modified"],
+            "removed": contract["removed"],
+            "leftOpenAdded": [{"area": a, "line": ln} for a, ln in contract["left_open_added"]],
+            "leftOpenRemoved": [
+                {"area": a, "line": ln} for a, ln in contract["left_open_removed"]
+            ],
+            "defects": defects,
+        },
+        "ledger": [],
+        "testCommand": cfg.test_command,
+        "mutationCommand": cfg.mutation_command,
+        "focusedTestCommand": cfg.focused_test_command,
+        "pluginRoot": str(plugin_root),
+        "chunks": None,
+    }
+    ledger = _change_dir(root, change) / "sabotage.json"
+    if ledger.is_file():
+        try:
+            data = json.loads(_read_text(ledger))
+        except json.JSONDecodeError as exc:
+            raise SddError(f"invalid JSON in {ledger}: {exc}") from None
+        entries = data.get("entries") if isinstance(data, dict) else None
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            raise SddError(f"{ledger}: expected an object with an `entries` list of objects")
+        args["ledger"] = entries
+    plan_path = _change_dir(root, change) / "plan.md"
+    if plan_path.exists():
+        text = _read_text(plan_path)
+        args["chunks"] = _plan_chunks(text)
+        if _frontmatter(text).get("contract_sha256", "") != note.contract_sha256:
+            grown = amendment(root, change)
+            if not grown["additive"]:
+                raise SddError(
+                    f"change {change!r}: plan.md was written for another contract and the "
+                    "amendment since is not additive; the operator decides on a re-plan "
+                    "(see sdd:build)"
+                )
+            texts = {c.id: c.text for c in delta.added}
+            args["amend"] = {"added": [{"id": i, "text": texts[i]} for i in grown["added"]]}
+    return args
+
+
+# ---------------------------------------------------------------------------
 # Clearing finished agents' worktrees
 # ---------------------------------------------------------------------------
 
@@ -2730,6 +2869,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--base", help="the note's base: or an ancestor of it (default: the note's base:)"
     )
     sub.add_parser(
+        "history", help="print the gate's history findings for the change's commits so far"
+    ).add_argument("change")
+    sub.add_parser(
+        "build-input", help="print the sdd:build workflow's args for the change as JSON"
+    ).add_argument("change")
+    sub.add_parser(
         "clear-worktrees",
         help="remove the clean worktrees finished workflow agents left under "
         ".claude/worktrees/ (branches stay)",
@@ -2802,6 +2947,20 @@ def main(argv: list[str] | None = None) -> int:
             print(contract_hash(args.root, args.change))
         elif args.command == "amendment":
             print(json.dumps(amendment(args.root, args.change), sort_keys=True))
+        elif args.command == "history":
+            note = load_change(args.root, args.change)
+            base_sha = _require_base(args.root, note)
+            found = check_history(
+                args.root, cfg, note, base_sha, _require_commit(args.root, "HEAD"),
+                compute_delta(args.root, base_sha),
+            )
+            for line in found:
+                print(line)
+            return 1 if found else 0
+        elif args.command == "build-input":
+            # The plugin's directory is where this file is installed: tools/ sits in it.
+            plugin_root = Path(__file__).resolve().parent.parent
+            print(json.dumps(build_input(args.root, args.change, plugin_root), indent=2))
         elif args.command == "coverage":
             found = check_coverage(args.root, cfg, load_system_spec(args.root))
             for line in found:
