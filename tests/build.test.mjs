@@ -87,6 +87,9 @@ const DEFAULTS = {
   reclassify: () => ({ rulings: [] }),
   branches: (n, label) => ({ tests: `sha-${label}-tests`, impl: `sha-${label}-impl` }),
   'record-ledger': () => ({ head: 'sha-record-ledger' }),
+  // Releases nothing unless a test says otherwise.
+  release: () => ({ rulings: [] }),
+  'record-release': () => ({ head: 'sha-record-release' }),
   land: (n, label) => ({ head: `sha-${label}-${n}` }),
   impl: () => WORKED,
   tests: () => WORKED,
@@ -1947,7 +1950,7 @@ test('a resumed run with a current hash still re-classifies the ledger\'s open e
   assert.deepEqual(result.sabotage.map((e) => [e.id, e.outcome]), [['C1-1', 'equivalent'], ['C2-1', 'caught']])
   // With the contract unchanged it stays open, and nothing is recorded.
   const same = await build({ chunks: [C('C1', { done: true })], ledger: [U('C1-1')] }, { reclassify: { rulings: [RULE('C1-1', 'unspecified', { question: 'Q-OLD-C1-1', reason: 'R-OLD' })] } })
-  assert.deepEqual(labels(same.calls), ['reclassify:C1', 'refs', 'review:1'])
+  assert.deepEqual(labels(same.calls), ['release:C1', 'reclassify:C1', 'refs', 'review:1'])
   assert.deepEqual(same.result.sabotage, [U('C1-1')])
 })
 
@@ -2000,6 +2003,63 @@ test('a plan ruling on a finished chunk blocks instead of redoing it', async () 
   assert.ok(labels(calls).includes('rewind:reclassify'))
 })
 
+test('what a left-open line settles is recorded before any chunk is built', async () => {
+  // Two finished chunks with open entries, one still to build. The operator
+  // has opened a left-open line that names C1-1's behaviour.
+  const args = {
+    chunks: [C('C1', { done: true }), C('C2', { done: true }), C('C3')],
+    ledger: [U('C1-1'), U('C1-2'), U('C2-1')],
+  }
+  const over = {
+    'release:C1': { rulings: [RULE('C1-1', 'equivalent', { reason: 'LEFT-OPEN-LINE' }), RULE('C1-2', 'unspecified', { question: 'Q-NEW' })] },
+    // A test ruling is not acted on this early: its criterion may not be built yet.
+    'release:C2': { rulings: [TEST('C2-1')] },
+  }
+  const { result, calls } = await build(args, over)
+  assert.equal(result.status, 'built')
+  const order = labels(calls)
+  assert.deepEqual(order.slice(0, 3), ['release:C1', 'release:C2', 'record-release'])
+  assert.ok(order.indexOf('record-release') < order.indexOf('impl:C3'))
+  // The classifier is told to release only, and sees the contract's left-open line.
+  const asked = prompt(calls, 'release:C1')
+  assert.match(asked, /Rule `equivalent` on an edit only when a `## Left open on purpose` line now names/)
+  assert.match(asked, /Give no `test` ruling here/)
+  assert.ok(asked.includes('LEFT-OPEN-LINE'))
+  // Only the released entry is written, without its question, in a boundary commit.
+  const rec = prompt(calls, 'record-release')
+  assert.ok(rec.includes('"C1-1"') && !rec.includes('"C1-2"') && !rec.includes('"C2-1"'))
+  assert.ok(!rec.includes('Q-OLD-C1-1'))
+  assert.ok(rec.includes('`chore(f): reclassify sabotage entries`'))
+  // The others keep their recorded question and are asked about again at the end.
+  assert.ok(order.indexOf('reclassify:C1') > order.indexOf('close:C3'))
+  assert.ok(prompt(calls, 'reclassify:C1').includes('C1-2') && !prompt(calls, 'reclassify:C1').includes('C1-1'))
+  assert.deepEqual(result.sabotage.slice(0, 3).map((e) => [e.id, e.outcome, e.question]), [
+    ['C1-1', 'equivalent', undefined],
+    ['C1-2', 'unspecified', 'Q-OLD-C1-2'],
+    ['C2-1', 'unspecified', 'Q-OLD-C2-1'],
+  ])
+  // The end pass records nothing the early one already wrote.
+  assert.ok(!order.includes('record-ledger'))
+})
+
+test('a build that blocks after the release reports the released entry as settled', async () => {
+  const { result } = await build(
+    { chunks: [C('C1', { done: true }), C('C2')], ledger: [U('C1-1')] },
+    { 'release:C1': { rulings: [RULE('C1-1', 'equivalent', { reason: 'LEFT-OPEN-LINE' })] }, 'impl:C2': null },
+  )
+  assert.equal(result.status, 'blocked')
+  assert.deepEqual(result.sabotage.map((e) => [e.id, e.outcome, e.reason]), [['C1-1', 'equivalent', 'LEFT-OPEN-LINE']])
+  assert.equal(result.head, 'sha-record-release')
+})
+
+test('with no left-open line in the contract nothing is asked before the build', async () => {
+  const { calls } = await build(
+    { chunks: [C('C1', { done: true }), C('C2')], ledger: [U('C1-1')], contract: { ...CONTRACT, leftOpenAdded: [] } },
+  )
+  assert.ok(!labels(calls).some((l) => l.startsWith('release:') || l === 'record-release'))
+  assert.ok(labels(calls).includes('reclassify:C1'))
+})
+
 test('an amendment that adds only left-open lines plans nothing', async () => {
   const contract = { ...NONE, added: [{ id: 'AC-f-1', text: 'ADDED-TEXT' }], leftOpenAdded: CONTRACT.leftOpenAdded }
   const { result, calls } = await build(
@@ -2008,7 +2068,7 @@ test('an amendment that adds only left-open lines plans nothing', async () => {
   )
   assert.equal(result.status, 'built')
   // No planner: the plan only takes the new hash; then the entry is re-classified.
-  assert.deepEqual(labels(calls), ['record-amend', 'reclassify:C1', 'record-ledger', 'refs', 'review:1'])
+  assert.deepEqual(labels(calls), ['record-amend', 'release:C1', 'reclassify:C1', 'record-ledger', 'refs', 'review:1'])
   const p = prompt(calls, 'record-amend')
   assert.ok(p.includes('sddcheck.py" contract-hash f') && p.includes('`chore(f): amend plan`'))
   assert.match(p, /append no chunk/i)

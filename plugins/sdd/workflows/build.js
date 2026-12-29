@@ -34,6 +34,12 @@ export const meta = {
 //             `plan-amend` appends chunks for the added criteria, or
 //             `record-amend` (no criterion added) appends none; either writes
 //             the new contract_sha256 into plan.md in one `amend plan` commit.
+//   Release   Before any chunk is built, when the contract opens a left-open
+//             line: `release:<C>` asks, per finished chunk with an
+//             `unspecified` entry in `args.ledger`, which entries such a line
+//             now names; `record-release` commits those as `equivalent`
+//             (`chore(<change>): reclassify sabotage entries`). So a run that
+//             blocks later does not report settled entries as open.
 //   Re-classify  After the last chunk closes, on any run: the ledger entries
 //             that were `unspecified` when the run started (`args.ledger`) go to
 //             `reclassify:<C>` against the specification and code as they now
@@ -1007,7 +1013,8 @@ function rewindUnit(id, noun, preMerge) {
 // started are put to the classifier again (`reclassify:<C>`) against the
 // specification and the code as they now stand: an amendment may settle them.
 // Entries this run's own classifier recorded are not: nothing has changed
-// since. A `test` ruling restates the edit as a departure from what the
+// since. (What a new left-open line releases is recorded earlier, before any
+// chunk is built: `releaseSettled`.) A `test` ruling restates the edit as a departure from what the
 // specification now requires, so that whichever result an operator's new
 // criterion chose, the planted edit breaks it, and the kill flow runs on it.
 // One commit, `record-ledger` (`chore(<change>): reclassify sabotage entries`,
@@ -1030,11 +1037,55 @@ function checkStartLedger(chunks) {
   }
 }
 
+/**
+ * Before any chunk is built: release the starting ledger's open entries that a
+ * `## Left open on purpose` line of the contract now names, and record them
+ * (`release:<C>`, then `record-release`, the same boundary commit as
+ * `record-ledger`). Nothing else is settled this early. A `test` ruling needs
+ * a kill test that passes on the finished code, and the criterion that decides
+ * it may be one an appended chunk has yet to build, so those wait for
+ * `reclassifyAll`, which asks again about every entry still open.
+ *
+ * Without this a build that blocks again before its last chunk reports every
+ * entry the operator has already settled as still open, in its report and at
+ * the gate. It costs one classifier call per finished chunk with an open
+ * entry, and only when the contract opens a left-open line at all.
+ */
+async function releaseSettled(chunks) {
+  if (CONTRACT.leftOpenAdded.length === 0) return
+  const open = new Map()
+  ledger.slice(0, START_LEDGER.length).forEach((e, i) => {
+    if (e.outcome !== 'unspecified') return
+    if (!open.has(e.chunk)) open.set(e.chunk, [])
+    open.get(e.chunk).push(i)
+  })
+  const released = []
+  for (const [id, indexes] of open) {
+    // Copies put to the classifier as survivors; only an `equivalent` ruling
+    // with a reason is taken from them, and the ledger entry is otherwise left
+    // exactly as recorded (its question included).
+    const asked = indexes.map((i) => ({...ledger[i], outcome: 'survived'}))
+    await classify(chunks.find((c) => c.id === id), asked, `release:${id}`, releaseContext(), RECLASSIFY)
+    asked.forEach((e, n) => {
+      if (e.outcome !== 'equivalent') return
+      const {question, ...entry} = e // released: it no longer asks anything
+      released.push([indexes[n], entry])
+    })
+  }
+  if (released.length === 0) return
+  const recorded = await dispatch('record-release', recordLedgerPrompt(released.map(([, e]) => e)), {phase: 'Sabotage', schema: HEAD})
+  tip = recorded.head
+  for (const [i, e] of released) ledger[i] = e
+}
+
 /** Re-classify the starting ledger's open entries, chunk by chunk, and record them. */
 async function reclassifyAll(chunks) {
   // Copies to work on: `ledger` keeps what sabotage.json holds until the
   // record commit, so a block reports the ledger as it stands.
   const work = ledger.slice(0, START_LEDGER.length).map((e) => ({...e}))
+  // What sabotage.json holds now: the starting ledger, less what
+  // `releaseSettled` has already recorded.
+  const recorded = work.map((e) => JSON.stringify(e))
   const open = new Map()
   for (const e of work.filter((x) => x.outcome === 'unspecified')) {
     if (!open.has(e.chunk)) open.set(e.chunk, [])
@@ -1043,10 +1094,10 @@ async function reclassifyAll(chunks) {
   if (open.size === 0) return
   for (const [id, entries] of open) await reclassify(chunks.find((c) => c.id === id), entries)
   // Only entries whose ruling changed something are rewritten in sabotage.json.
-  const changed = work.filter((e, i) => JSON.stringify(e) !== JSON.stringify(START_LEDGER[i]))
+  const changed = work.filter((e, i) => JSON.stringify(e) !== recorded[i])
   if (changed.length > 0) {
-    const recorded = await dispatch('record-ledger', recordLedgerPrompt(changed), {phase: 'Sabotage', schema: HEAD})
-    tip = recorded.head
+    const done = await dispatch('record-ledger', recordLedgerPrompt(changed), {phase: 'Sabotage', schema: HEAD})
+    tip = done.head
   }
   landing = null // recorded: the kill merges are no longer unfinished work
   ledger.splice(0, work.length, ...work)
@@ -1340,6 +1391,10 @@ try {
   // Copies, so the bookkeeping fields added below never touch the caller's args.
   chunks = chunks.map((c) => ({...c, dependsOn: [...(c.dependsOn ?? [])]}))
   const schedule = waves(chunks)
+
+  // What a new left-open line has settled is recorded before anything is
+  // built, so a block further on does not report it as still open.
+  await releaseSettled(chunks)
 
   // A resumed run whose chunks are all done has an empty schedule and goes
   // straight to the review.
@@ -1907,6 +1962,11 @@ When in doubt between \`equivalent\` and the others, it is not equivalent; when 
 /** What a re-classifier is told about the entries it is given (design §7.6). */
 function reclassifyContext() {
   return 'An earlier run of this build recorded each of these edits `unspecified`: the specification then neither required nor released what it changes. The specification may have been amended since, and the code may have changed with it; the contract below is what the change holds now. Rule on each again against the specification and the code as it now stands: a `## Left open on purpose` line that names the behaviour makes it `equivalent` (name the line in `reason`); a criterion that decides it makes it `test`; one the specification still does not decide stays `unspecified`. For `test`, also give `behaviour`: a change to the code as it now stands that the specification now forbids, in your own words and never quoting a criterion: the input, the result the specification requires, and the wrong result the change would give. If the criterion requires the very result the earlier edit produced, describe the opposite change, so the planted change always breaks what is now required. For the other rulings, `behaviour` is empty.'
+}
+
+/** What the classifier is told when asked only what a left-open line releases. */
+function releaseContext() {
+  return 'An earlier run of this build recorded each of these edits `unspecified`: the specification then neither required nor released what it changes. The specification has been amended since; the contract below is what the change holds now. Rule `equivalent` on an edit only when a `## Left open on purpose` line now names the behaviour it changes, and name that line in `reason`. Rule `unspecified` on every other edit, with its question as it stands, whether or not a criterion now decides it: those are ruled on again once the build has finished its chunks. Give no `test` ruling here; `behaviour` is empty.'
 }
 
 /**
