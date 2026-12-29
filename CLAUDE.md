@@ -113,7 +113,9 @@ the authority. It first requires the note approved, `contract_sha256` current an
    separated by spaces or commas; and `backfill` may not change source. A change
    that builds nothing (it only adds or removes left-open lines) may not change
    source or test files, and has a chunkless plan and no ledger. A note
-   `approved_by: run` may not list `## Other tests that change`.
+   `approved_by: run` may list under `## Other tests that change` only paths an
+   approved run plan named for it in its `Other tests` column, read at the
+   note's `base:`.
 4. `sabotage.json` has no entry left `survived` or `unspecified`, and an entry
    for every ticked chunk.
 
@@ -173,9 +175,10 @@ Check 3 is what enforces the rule; never describe the hook as a guarantee.
   report also has `## Expected failures` (each marked test, its criterion, and
   that a later change takes it as a `## Defects` entry).
 - `docs/sdd/runs/<run>/plan.md`: frontmatter `run:`, `status: draft | approved`,
-  `base:`; the source's path, `| Change | Scope | Source | Depends on | Defects |`
-  in build order (`Defects`: the ids a change may fix as `## Defects` entries, or
-  `none`; a run self-approves no other defect), a heading per change with the
+  `base:`; the source's path, `| Change | Scope | Source | Depends on | Defects |
+  Other tests |` in build order (`Defects`: the ids a change may fix as
+  `## Defects` entries, or `none`; a run self-approves no other defect; `Other
+  tests`: the old tests it may list, or `none`, an optional column), a heading per change with the
   criteria it intends to touch, the assumptions, and what no change covers. No
   status per change; `status` reads a draft plan as `awaiting approval`.
 - Names of areas, changes and runs match `[a-z0-9]+(-[a-z0-9]+)*`. Branches

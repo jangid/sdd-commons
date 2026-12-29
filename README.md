@@ -199,10 +199,11 @@ run. Then, one change after another, each on a branch stacked on the one
 before, it drafts the change as `/sdd:spec` would, has the reviewer cold-check
 the edit once, approves it itself (`approved_by: run`) only when the edit stays
 within what the plan named (its defects included: the plan's `Defects` column
-names, per change, the criteria it may fix as defects; a change listing other
-tests to change is always yours to approve), and builds and gates it as
+names, per change, the criteria it may fix as defects, and its `Other tests`
+column the old tests it may alter; a change listing any other old test is
+yours to approve), and builds and gates it as
 `/sdd:build` does. The gate checks only that a note marked `approved_by: run`
-lists no other tests; the label is inside the contract hash, so after a note
+lists no old test beyond those its run plan named for it; the label is inside the contract hash, so after a note
 is relabelled the gate refuses the change until it is approved again (a change
 not yet passed reads `approval-stale`). That a run's defects are ones its
 plan named rests on the `sdd:run` skill, not the gate.
@@ -378,8 +379,10 @@ is what enforces the rule.
   approving again; whether such a merge should be exempt is an open decision.
   Runs avoid all of this by stacking.
 - That a run's `## Defects` entries are ones its plan named rests on the
-  `sdd:run` skill, not the gate (the gate fails only a note marked
-  `approved_by: run` that lists other tests to change).
+  `sdd:run` skill, not the gate. The gate does fail a note marked
+  `approved_by: run` that lists an old test its run plan did not name for it,
+  reading the plan as it stood at the change's base; a plan the run edited
+  while building an earlier change of the same run would be read as edited.
 - Any edit to `.sdd/config.toml` after a change's base fails the gate, adding
   `focused_test_command` included, and inside a backfill the base cannot move
   forward past the derived areas (they are its delta). Set the commands before

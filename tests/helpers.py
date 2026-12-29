@@ -189,16 +189,29 @@ def approve(repo: Path, name: str, by: str = "operator") -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
-def write_run(repo: Path, name: str, changes: list[str], status: str = "approved") -> Path:
-    """Write docs/sdd/runs/<name>/plan.md listing `changes` in build order; base is HEAD."""
-    rows = "".join(
-        f"| {c} | scope of {c} | request.md | {changes[i - 1] if i else 'none'} |\n"
-        for i, c in enumerate(changes)
-    )
+def write_run(
+    repo: Path, name: str, changes: list[str], status: str = "approved",
+    other_tests: dict[str, str] | None = None,
+) -> Path:
+    """Write docs/sdd/runs/<name>/plan.md listing `changes` in build order; base is HEAD.
+
+    `other_tests` maps a change to its `Other tests` cell as written; given, the table
+    has that column (`none` for a change it does not name).
+    """
+    def row(i: int, c: str) -> str:
+        cells = [c, f"scope of {c}", "request.md", changes[i - 1] if i else "none"]
+        if other_tests is not None:
+            cells.append(other_tests.get(c, "none"))
+        return "| " + " | ".join(cells) + " |\n"
+
+    titles = ["Change", "Scope", "Source", "Depends on"]
+    if other_tests is not None:
+        titles.append("Other tests")
+    rows = "".join(row(i, c) for i, c in enumerate(changes))
     text = (
         f"---\nrun: {name}\nstatus: {status}\nbase: {git(repo, 'rev-parse', 'HEAD')}\n---\n\n"
         f"# {name}\n\nSource: request.md\n\n"
-        "| Change | Scope | Source | Depends on |\n|---|---|---|---|\n" + rows
+        "| " + " | ".join(titles) + " |\n|" + "---|" * len(titles) + "\n" + rows
     )
     return _write(repo, f"docs/sdd/runs/{name}/plan.md", text)
 

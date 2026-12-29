@@ -617,7 +617,8 @@ def contract_hash(root: Path, change: str) -> str:
     (`compute_delta`). The base is in the hash because every check measures from it:
     moving it after approval would narrow what the gate inspects. Spelling the same
     commit differently (a short sha) changes nothing. The label is in it because it
-    decides what the gate allows (a run may not license `## Other tests that change`):
+    decides what the gate allows (a run licenses under `## Other tests that change` only
+    what its plan named):
     relabelling after approval is an edit to the contract. The rest of the
     frontmatter is left out, so writing `status` and the hash itself at approval does
     not change the hash; any other edit to the note, to a criterion or to a
@@ -690,6 +691,9 @@ class Run:
     # Per change, the criterion ids the plan names it may fix as `## Defects` entries
     # (the table's `Defects` column; every change maps to [] when there is none).
     defects: dict[str, list[str]] = field(default_factory=dict)
+    # Per change, the old tests the plan names it may list under `## Other tests that
+    # change` (the table's `Other tests` column; [] when there is none).
+    other_tests: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _run_dir(root: Path, run: str) -> Path:
@@ -721,13 +725,19 @@ def load_run(root: Path, run: str) -> Run:
     a change name (backticks allowed). A header cell `Defects` names the column of the
     criteria each change may fix as `## Defects` entries: criterion ids (backticks and
     commas allowed) or `none`; an empty or missing cell, or no such column, is none.
-    SddError when the plan is missing, has no such table, a row names an invalid
-    change, or a `Defects` cell is anything else.
+    A header cell `Other tests` names the column of the old tests each change may
+    list under `## Other tests that change`: paths (backticks and commas allowed) or
+    `none`, read the same way. SddError when the plan is missing, has no such table,
+    a row names an invalid change, or a `Defects` cell is anything else.
     """
     path = _run_dir(root, run) / "plan.md"
     if not path.is_file():
         raise SddError(f"no run plan for {run!r}: {path}")
-    text = _read_text(path)
+    return _parse_run(run, _read_text(path), path)
+
+
+def _parse_run(run: str, text: str, path: Path | str) -> Run:
+    """Parse the text of run `run`'s plan (see `load_run`); `path` names it in errors."""
     meta = _frontmatter(text)
     lines = text.splitlines()
     header = next(
@@ -739,8 +749,10 @@ def load_run(root: Path, run: str) -> Run:
         raise SddError(f"{path}: no `| Change | ... |` table")
     titles = [c.lower() for c in _cells(lines[header])]
     column = titles.index("defects") if "defects" in titles else None
+    tests_column = titles.index("other tests") if "other tests" in titles else None
     changes: list[str] = []
     defects: dict[str, list[str]] = {}
+    other_tests: dict[str, list[str]] = {}
     for line in lines[header + 1 :]:
         if not line.lstrip().startswith("|"):
             break  # the table ends at its first non-row line
@@ -761,7 +773,48 @@ def load_run(root: Path, run: str) -> Run:
                 f"{path}: the Defects cell of {first} must hold criterion ids or `none`: {cell!r}"
             )
         defects[first] = ids
-    return Run(run, meta.get("status", ""), meta.get("base", ""), changes, defects)
+        cell = cells[tests_column] if tests_column is not None and tests_column < len(cells) else ""
+        paths = [p.strip().strip("`").strip() for p in cell.split(",")]
+        paths = [p for p in paths if p and p.lower() != "none"]
+        # A path holds no space: prose in the cell must not read as a licence.
+        if any(" " in p for p in paths):
+            raise SddError(
+                f"{path}: the Other tests cell of {first} must hold paths or `none`: {cell!r}"
+            )
+        other_tests[first] = paths
+    return Run(
+        run, meta.get("status", ""), meta.get("base", ""), changes, defects, other_tests
+    )
+
+
+def run_licensed_tests(root: Path, change: str, base_sha: str) -> set[str]:
+    """The old tests an approved run plan licenses `change` to list, read at `base_sha`.
+
+    A run approves a change only within what its plan named, and the plan is the
+    operator's: its `Other tests` column says which old tests naming no criterion a
+    change may alter. The plan is read as it stood at the change's `base:` (every
+    `docs/sdd/runs/<run>/plan.md` there that says `status: approved` and lists the
+    change), not from the working tree, so an edit made while this change was built
+    licenses nothing. A plan that cannot be read there licenses nothing.
+    """
+    listed = _git(root, "ls-tree", "-r", "--name-only", base_sha, "--", RUNS_DIR)
+    if listed.returncode != 0:
+        return set()
+    licensed: set[str] = set()
+    for rel in listed.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = Path(rel).parts
+        if len(parts) != len(Path(RUNS_DIR).parts) + 2 or parts[-1] != "plan.md":
+            continue
+        text = _show(root, base_sha, rel)
+        if text is None:
+            continue
+        try:
+            run = _parse_run(parts[-2], text, f"{rel} at {base_sha[:7]}")
+        except SddError:
+            continue
+        if run.status == "approved":
+            licensed.update(run.other_tests.get(change, []))
+    return licensed
 
 
 @dataclass
@@ -2379,7 +2432,8 @@ def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
     contract's hash now (checked only for an approved note: a draft has no hash to
     compare; an approved note whose `approved_by` is not `operator` or `run`, which
     has no hash, or with no hash at all says so); `approved_by: run` on a
-    note listing other tests to change (a run may not grant that licence); the
+    note listing an old test its run plan did not name for it (`run_licensed_tests`:
+    a run grants no licence of its own); the
     contract is empty (no delta and no defect: nothing to build); no plan.md (the
     remaining checks need one); the plan was written against another contract; the
     plan has no chunks while the contract changes a criterion or names a defect
@@ -2408,8 +2462,18 @@ def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
         found.append("the contract was edited after approval; approve it again with sdd:spec")
     if change.approved_by == "run" and change.other_tests:
         # The list licenses changing old tests that name no criterion; only the
-        # operator may grant that (design §7.7 step 4), so a run's approval cannot.
-        found.append("a run may not approve a change that lists other tests to change")
+        # operator may grant that (design §7.7 step 4). A run's approval stands
+        # for the paths the operator's run plan named for this change, and no other.
+        try:
+            licensed = run_licensed_tests(root, change.name, _require_base(root, change))
+        except SddError:
+            licensed = set()
+        beyond = [p for p in change.other_tests if p not in licensed]
+        if beyond:
+            found.append(
+                "a run may not approve a change that lists other tests to change beyond "
+                f"those its run plan named for it: {', '.join(beyond)}"
+            )
     if _empty(delta) and not change.defects:
         found.append(
             "the contract is empty: the change adds, modifies and removes no criterion "

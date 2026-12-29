@@ -386,7 +386,10 @@ class ApprovedStateTests(GateBase):
         self.build("l")
         self.assertEqual(self.integrity("l"), [])
 
-    RUN_OTHER_TESTS = "a run may not approve a change that lists other tests to change"
+    RUN_OTHER_TESTS = (
+        "a run may not approve a change that lists other tests to change beyond those "
+        "its run plan named for it: tests/test_app.py"
+    )
 
     def test_a_run_may_not_approve_a_change_listing_other_tests(self):
         # `## Other tests that change` licenses the test writer to alter old tests
@@ -414,7 +417,60 @@ class ApprovedStateTests(GateBase):
         commit(self.repo, "chore(n): plan", {})
         self.assertEqual(self.integrity("n"), [])
 
-    def test_relabelling_a_run_approval_as_the_operator_is_refused(self):
+    def run_change(self, name, plan_cell, listed, status="approved", plan_after=False):
+        """A run plan naming `plan_cell` as change `name`'s old tests, then the change
+        approved by the run listing `listed`, built and ticked; its integrity findings.
+        `plan_after` writes the plan only after the change's base."""
+        if not plan_after:
+            write_run(self.repo, "r", [name], status=status, other_tests={name: plan_cell})
+            commit(self.repo, "docs(r): plan run", {})
+        write_change(self.repo, name, defects=["AC-p-1 fails for 0"], other_tests=listed)
+        if plan_after:
+            write_run(self.repo, "r", [name], status=status, other_tests={name: plan_cell})
+        approve(self.repo, name, by="run")
+        write_plan(self.repo, name, chunks=1, ticked=1)
+        write_ledger(self.repo, name, CAUGHT)
+        commit(self.repo, f"chore({name}): plan", {})
+        return self.integrity(name)
+
+    def test_a_run_may_approve_the_other_tests_its_plan_named_for_the_change(self):
+        self.passing()
+        both = "`tests/test_app.py`, tests/test_old.py"
+        self.assertEqual(self.run_change("a", both, ["tests/test_app.py"]), [])
+        self.assertEqual(
+            self.run_change("b", both, ["tests/test_old.py", "`tests/test_app.py`"]), []
+        )
+
+    def test_a_run_may_not_go_beyond_the_plan_or_borrow_another_changes_licence(self):
+        self.passing()
+        beyond = self.run_change("a", "tests/test_old.py", ["tests/test_old.py", "tests/test_app.py"])
+        self.assertEqual(beyond, [self.RUN_OTHER_TESTS])
+        # The plan names the path, but for another change.
+        write_run(self.repo, "r2", ["x", "b"], other_tests={"x": "tests/test_app.py"})
+        commit(self.repo, "docs(r2): plan run", {})
+        write_change(self.repo, "b", defects=["AC-p-1 fails for 0"],
+                     other_tests=["tests/test_app.py"])
+        approve(self.repo, "b", by="run")
+        write_plan(self.repo, "b", chunks=1, ticked=1)
+        write_ledger(self.repo, "b", CAUGHT)
+        commit(self.repo, "chore(b): plan", {})
+        self.assertEqual(self.integrity("b"), [self.RUN_OTHER_TESTS])
+
+    def test_only_an_approved_plan_as_it_stood_at_the_base_licenses(self):
+        # A draft plan is not the operator's word yet; a plan written or widened
+        # after the change's base may be the run's own edit.
+        for name, kwargs in (("a", dict(status="draft")), ("b", dict(plan_after=True))):
+            with self.subTest(**kwargs):
+                self.make()
+                self.passing()
+                found = self.run_change(name, "tests/test_app.py", ["tests/test_app.py"], **kwargs)
+                self.assertEqual(found, [self.RUN_OTHER_TESTS])
+
+    def test_prose_in_an_other_tests_cell_is_an_error(self):
+        write_run(self.repo, "r", ["a"], other_tests={"a": "whatever the build needs"})
+        with self.assertRaises(SddError):
+            sddcheck.load_run(self.repo, "r")
+
         # A run may not license other tests; relabelling its approval `operator`
         # afterwards edits the contract (the label is in the hash), so the gate
         # refuses it as it would any edit after approval.

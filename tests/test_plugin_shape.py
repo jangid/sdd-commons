@@ -733,10 +733,12 @@ class SkillShapeTest(unittest.TestCase):
 
     def test_run_skill_self_approves_only_within_the_plan(self):
         # Design §7.7 step 2.4 and §7.5 check 3: a run never approves a change that
-        # uses `## Other tests that change`, nor one adding an unplanned left-open line.
+        # lists an old test its plan did not name, nor one adding an unplanned
+        # left-open line.
         text = skill_text("run")
         approval = " ".join(paragraph_with(text, "approved_by: run").split())
-        self.assertIn("`## Other tests that change` is `None.`", approval)
+        self.assertIn("lists only paths the plan named in this change's `Other tests` cell", approval)
+        self.assertIn("never edit the plan to widen it", approval)
         self.assertIn("no `## Left open on purpose` line the plan did not name", approval)
         self.assertIn("only criteria the plan named", approval)
         self.assertIn("no question under the ask rule is open", approval)

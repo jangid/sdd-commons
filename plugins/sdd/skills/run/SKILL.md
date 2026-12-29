@@ -50,7 +50,7 @@ one could mint the same id for a different criterion.
 
 The run needs an approved `docs/sdd/runs/<run>/plan.md`: frontmatter
 `run: <run>`, `status: approved`, `base:`, and its `| Change | Scope | Source |
-Depends on | Defects |` table in build order. Given an input document, not a run
+Depends on | Defects | Other tests |` table in build order. Given an input document, not a run
 name, write and approve the plan as `sdd:spec` says under "When the input holds
 more than one change" (the branch `<run>`, any set-up, `docs(<run>): plan run`),
 not specing the first change by hand. Only the operator's clear yes approves a
@@ -102,8 +102,10 @@ Each change starts only after the one before it has reached `pass`.
    as a defect for this change (in its row's `Defects` cell), since a defect
    licenses changing the tests that name it; no question under the ask rule is
    open; the cold check's findings were resolved without changing what the
-   plan intended; `## Other tests that change` is `None.` (the gate fails a
-   run's approval of a change that lists any). Otherwise pause. When they
+   plan intended; `## Other tests that change` lists only paths the plan named
+   in this change's `Other tests` cell, else `None.` (the gate fails a run's
+   approval of any other, reading the plan as it stood at the change's
+   `base:`; never edit the plan to widen it). Otherwise pause. When they
    hold, approve as
    `sdd:spec`'s "Approval" says, `base:` already written and unmoved (the hash
    covers it): set `status: approved` and `approved_by: run` first (the hash

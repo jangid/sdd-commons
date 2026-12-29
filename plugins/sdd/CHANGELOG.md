@@ -28,6 +28,12 @@ nothing to migrate.
   it releases and records them, before any chunk. A build that blocks again
   no longer reports them as open. Entries a new criterion decides are still
   ruled on after the last chunk, when the code they need exists.
+- **A run may approve a change that alters old tests the plan named.** A run
+  plan's table takes an optional `Other tests` column: per change, the old
+  tests naming no criterion it may list under `## Other tests that change`.
+  The gate accepts a run's approval of those paths and no other, reading the
+  plan as it stood at the change's base. Before, any such change stopped the
+  run for the operator.
 - **No gate run on a blocked build.** A blocked build cannot pass, and the
   gate ran the whole test command to say so. The report now says
   `Not run: the build blocked.` under `## Gate`.
