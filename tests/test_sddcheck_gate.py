@@ -876,6 +876,23 @@ class AmendmentTests(GateBase):
         commit(self.repo, "docs(c): a defect", {})
         self.assertFalse(amendment(self.repo, "c")["additive"])
 
+    def relist(self, *paths):
+        """Rewrite the note's licensed old tests after the plan, commit, and return
+        whether that was additive."""
+        write_change(self.repo, "c", base=self.base, other_tests=list(paths))
+        commit(self.repo, "docs(c): relist old tests", {})
+        return amendment(self.repo, "c")["additive"]
+
+    def test_licensing_one_more_old_test_is_additive_and_withdrawing_one_is_not(self):
+        # A build that blocks on an old test the note did not list is amended by
+        # adding its path: that must not cost the finished chunks a re-plan.
+        write_change(self.repo, "c", base=self.base, other_tests=["tests/a.py"])
+        approve(self.repo, "c")
+        self.passing()
+        self.assertTrue(self.relist("tests/a.py", "tests/b.py"))
+        self.assertFalse(self.relist("tests/b.py"))
+        self.assertFalse(self.relist())
+
     def replan(self, in_place):
         """Re-approve the contract as it stands and re-plan against the new hash: the
         plan rewritten in place, or removed and written again by a new `plan` commit."""

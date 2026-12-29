@@ -931,10 +931,14 @@ def amendment(root: Path, change: str) -> dict:
     The current delta runs from the base to HEAD. `additive` is true when every part of the planned delta stands unchanged at HEAD
     (each planned addition with the same text, the same modifications with the same
     texts, the same removals, every planned left-open addition and exactly the planned
-    left-open removals, so no left-open line was removed since) and the note's
-    `## Defects` and `## Other tests that change` name the same things as at the plan
-    commit (compared as sets: reordering is no change): a new defect or licence needs planning that appended chunks for added
-    criteria would not give. `added` lists the ids HEAD adds beyond the plan and
+    left-open removals, so no left-open line was removed since), the note's
+    `## Defects` name the same criteria as at the plan commit, and its `## Other tests
+    that change` still lists every path it listed then (both compared as sets:
+    reordering is no change). A new defect needs planning that appended chunks for
+    added criteria would not give. A path added to the list does not: it widens what
+    a test writer may alter and changes no criterion, the unfinished chunk that needs
+    it reads the list from the note, and the operator has approved the note again; a
+    path taken off the list withdraws a licence finished chunks may have used. `added` lists the ids HEAD adds beyond the plan and
     `left_open_added` the `[area, line]` pairs it opens beyond the plan; both are
     reported whether or not the amendment is additive. SddError when the change has no
     `base:`, no committed plan, or a plan at HEAD with no `contract_sha256`.
@@ -995,7 +999,7 @@ def amendment(root: Path, change: str) -> dict:
         and set(planned.left_open_added) <= set(current.left_open_added)
         and set(current.left_open_removed) == set(planned.left_open_removed)
         and set(note.defects) == set(planned_note.defects)
-        and set(note.other_tests) == set(planned_note.other_tests)
+        and set(planned_note.other_tests) <= set(note.other_tests)
     )
     return {
         "additive": additive,
