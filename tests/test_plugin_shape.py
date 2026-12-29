@@ -208,6 +208,15 @@ class SkillShapeTest(unittest.TestCase):
         self.assertLess(text.index('sddcheck.py" history'), text.index("## Launching"))
         self.assertIn("never by you", paragraph_with(text, 'sddcheck.py" history'))
 
+    def test_a_go_ahead_block_is_the_operators_to_lift(self):
+        # The plan is committed and resuming builds it, so a resume the operator
+        # did not ask for would be the go-ahead given by the wrong party.
+        build = " ".join(skill_text("build").split())
+        self.assertIn("`go-ahead`, the plan is committed and nothing is built", build)
+        self.assertIn("only on the operator's clear yes run `sdd:build` again", build)
+        run = " ".join(skill_text("run").split())
+        self.assertIn("`go-ahead` (the plan needs something only the operator can allow: never resume it yourself)", run)
+
     def test_build_skill_runs_no_gate_on_a_blocked_build(self):
         # A blocked build cannot pass; the gate would run the whole suite to say so.
         flat = " ".join(skill_text("build").split())

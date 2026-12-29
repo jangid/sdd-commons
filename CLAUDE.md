@@ -55,7 +55,10 @@ work with its own branch, note, plan, build and report (1.x's feature); the
    change amended only by additions (criteria, left-open lines, paths under
    `## Other tests that change`) extends its plan; any other amendment
    re-plans. A resumed build first records the open ledger entries a new
-   left-open line releases. A blocked build's report gets no gate run. Never pushes, never opens a pull request. **Gate 2: the operator
+   left-open line releases. A blocked build's report gets no gate run. A
+   planner that finds a chunk needs something only the operator can allow
+   returns it as `goAhead`, and the build blocks (`go-ahead`) after the plan
+   commit; building again is the go-ahead. Never pushes, never opens a pull request. **Gate 2: the operator
    reviews the pull request.**
 3. `sdd:run <input>` — writes and takes approval of the run plan, then per
    change, stacked on the one before: drafts it as `sdd:spec` would under the

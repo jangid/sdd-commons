@@ -91,6 +91,8 @@ remove none it reports `kept`. If the run threw, relay the error and stop.
      and approve again; `plan`, the detail says which of four cases and whether
      to build again, amend `plan.md` or re-plan; `attempts`, read the detail and
      re-run or amend; `integrity`, inspect the paths; `agent-died`, re-run;
+     `go-ahead`, the plan is committed and nothing is built: show what it
+     needs, and only on the operator's clear yes run `sdd:build` again;
    - `## Sabotage`: the entries (id, chunk, behaviour, outcome, reason), each
      survivor with its route (below), apart any `unfinishedSurvivors` (rebuilt);
    - `## Unspecified behaviour`: each `unspecified` entry, behaviour and question

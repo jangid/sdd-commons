@@ -114,6 +114,11 @@ changes are made against it.
     whose `Paths:` names no source blocks as `plan` instead.
   - `agent-died`: an agent returned nothing (often a permission prompt nobody
     answered). Fix the cause and re-run.
+  - `go-ahead`: the planner found that a chunk needs something only you can
+    allow (an image, tool or data set no project file declares, a paid or
+    external service, a credential). The plan is committed and nothing is
+    built. Running `/sdd:build` again is your go-ahead; a run never gives it.
+    Nothing in a build can pause mid-chunk, so this is asked once, up front.
 - **`fail`**: the workflow finished but the gate did not pass; its findings are
   in `## Gate`. A gate failure is not repaired automatically.
   - **Unspecified behaviour** (check 4): a planted edit changed something a

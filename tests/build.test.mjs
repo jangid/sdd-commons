@@ -2003,6 +2003,44 @@ test('a plan ruling on a finished chunk blocks instead of redoing it', async () 
   assert.ok(labels(calls).includes('rewind:reclassify'))
 })
 
+test('a plan that needs the operator\'s go-ahead stops after its commit, once', async () => {
+  const need = 'C2: pulls the postgres:16 image, which no project file declares'
+  const first = await build({ chunks: null }, { plan: { chunks: [C('C1'), C('C2')], head: 'sha-plan', goAhead: [need, '  '] } })
+  assert.equal(first.result.status, 'blocked')
+  assert.deepEqual(labels(first.calls), ['plan'])
+  const b = first.result.blocked
+  assert.equal(b.kind, 'go-ahead')
+  assert.equal(b.where, 'plan')
+  assert.ok(b.detail.includes(`- ${need}`) && b.detail.includes('Building again is the go-ahead'))
+  // The plan commit stays: nothing is rewound, and the result's head is the plan's.
+  assert.equal(b.rewound, false)
+  assert.equal(first.result.head, 'sha-plan')
+  // The next launch has the plan, so no planner runs and nothing asks again.
+  const second = await build({ chunks: [C('C1'), C('C2')] })
+  assert.equal(second.result.status, 'built')
+  assert.ok(!labels(second.calls).includes('plan'))
+  // The planner is told it cannot promise a pause, and what to list instead.
+  const p = prompt(first.calls, 'plan')
+  assert.match(p, /never write in the plan that a step waits for the operator/)
+  assert.match(p, /do not already declare as a dependency/)
+  assert.match(p, /`goAhead`/)
+})
+
+test('a plan with no go-ahead builds straight on, and an amendment can need one too', async () => {
+  const plain = await build({ chunks: null }, { plan: { chunks: [C('C1')], head: 'sha-plan', goAhead: [] } })
+  assert.equal(plain.result.status, 'built')
+  const { result, calls } = await amended(undefined, {
+    'plan-amend': { chunks: [C('C2', { acs: ['AC-f-5'] })], head: 'sha-amend', goAhead: ['C2: a paid geocoding service'] },
+  })
+  assert.equal(result.blocked.kind, 'go-ahead')
+  assert.equal(result.blocked.where, 'plan-amend')
+  // The amend commit stays, so the next launch builds the appended chunk.
+  assert.equal(result.blocked.rewound, false)
+  assert.equal(result.head, 'sha-amend')
+  assert.ok(!labels(calls).some((l) => l.startsWith('impl:')))
+  assert.match(prompt(calls, 'plan-amend'), /never write in the plan that a step waits for the operator/)
+})
+
 test('what a left-open line settles is recorded before any chunk is built', async () => {
   // Two finished chunks with open entries, one still to build. The operator
   // has opened a left-open line that names C1-1's behaviour.

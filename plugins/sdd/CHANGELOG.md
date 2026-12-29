@@ -34,6 +34,12 @@ nothing to migrate.
   The gate accepts a run's approval of those paths and no other, reading the
   plan as it stood at the change's base. Before, any such change stopped the
   run for the operator.
+- **A plan can ask for your go-ahead, once.** Nothing in a build can pause, so
+  a plan that said a step "waits for the operator" promised what no agent
+  kept. The planner now lists what a chunk needs that only you can allow (a
+  download no project file declares, a paid service, a credential), and the
+  build blocks as `go-ahead` right after the plan commit. Building again is
+  the go-ahead. Ordinary declared dependencies are not asked about.
 - **No gate run on a blocked build.** A blocked build cannot pass, and the
   gate ran the whole test command to say so. The report now says
   `Not run: the build blocked.` under `## Gate`.

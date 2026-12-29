@@ -131,7 +131,7 @@ export const meta = {
 // Returns:
 //   {status: 'built' | 'blocked',
 //    head,                              the change-branch tip the run ended at
-//    blocked: null | {kind: 'spec' | 'plan' | 'attempts' | 'agent-died' | 'integrity',
+//    blocked: null | {kind: 'spec' | 'plan' | 'attempts' | 'agent-died' | 'integrity' | 'go-ahead',
 //                     where, detail, rewound},
 //                                       `plan`, in four cases: the plan gave a
 //                                       tests-only chunk no source file to
@@ -144,7 +144,11 @@ export const meta = {
 //                                       entry's kill (amend the plan); or a
 //                                       finished chunk's impl or tests branch is
 //                                       gone, so no kill test can be written for
-//                                       it (a full re-plan is needed)
+//                                       it (a full re-plan is needed).
+//                                       `go-ahead`: the planner named things
+//                                       only the operator can allow; the plan
+//                                       is committed, nothing is built, and
+//                                       building again is the go-ahead
 //    chunks: [{id, attempts}],          one entry per chunk this run worked on
 //    sabotage: [{id, chunk, behaviour, outcome, reason}],
 //                                       an `unspecified` entry also carries
@@ -270,9 +274,15 @@ const CHUNK = {
   },
   required: ['id', 'title', 'acs', 'interface', 'paths', 'dependsOn', 'done'],
 }
+// `goAhead`: what the planned chunks need that only the operator can allow
+// (`goAheadNote`); optional, and empty for most plans.
 const PLAN = {
   type: 'object',
-  properties: {chunks: {type: 'array', items: CHUNK}, head: {type: 'string'}},
+  properties: {
+    chunks: {type: 'array', items: CHUNK},
+    head: {type: 'string'},
+    goAhead: {type: 'array', items: {type: 'string'}},
+  },
   required: ['chunks', 'head'],
 }
 // The amending planner's report: only the chunks it appended, and the new tip.
@@ -998,7 +1008,23 @@ async function amendPlan(chunks) {
     throw new Blocked('plan', label, `the amending planner ${why} for the added criteria ${AMEND.added.map((c) => c.id).join(', ')}; build again`)
   }
   landing = null
+  checkGoAhead(done, label)
   return [...chunks, ...done.chunks.map((c) => ({...c, done: false}))]
+}
+
+/**
+ * Stop after a planner's commit when its plan needs the operator's go-ahead.
+ * Nothing in a build can pause or ask, so a plan that said "the run waits for
+ * the operator here" was a promise no agent kept: the implementer went ahead
+ * as soon as it could. The one point a build can hand over is before its first
+ * chunk. The plan commit stays (nothing is rewound: `landing` is null), so the
+ * next launch finds the plan, plans nothing, and builds: resuming is the
+ * go-ahead, and it is asked for once.
+ */
+function checkGoAhead(planned, label) {
+  const needs = (planned.goAhead ?? []).filter((n) => typeof n === 'string' && n.trim() !== '')
+  if (needs.length === 0) return
+  throw new Blocked('go-ahead', label, `${planPath()} is written and committed, and nothing has been built. Before it is, the plan needs the operator's go-ahead for:\n${needs.map((n) => `- ${n}`).join('\n')}\nBuilding again is the go-ahead: the build resumes from the plan and does not ask twice.`)
 }
 
 /** A unit to rewind that is not a chunk: everything after `preMerge`. */
@@ -1370,11 +1396,12 @@ try {
   checkStartLedger(input.chunks)
   phase('Plan')
   let chunks = input.chunks
+  let planned = null // the planner's report, when this run wrote the plan
   if (AMEND !== null) {
     // Copies, as below, so the caller's args are never touched.
     chunks = await amendPlan(chunks.map((c) => ({...c, dependsOn: [...(c.dependsOn ?? [])]})))
   } else if (chunks === null || chunks === undefined) {
-    const planned = await dispatch('plan', planPrompt(), {phase: 'Plan', schema: PLAN})
+    planned = await dispatch('plan', planPrompt(), {phase: 'Plan', schema: PLAN})
     chunks = planned.chunks
     tip = planned.head
   }
@@ -1388,6 +1415,7 @@ try {
     log('nothing to build: the contract changes only left-open lines')
     return {status: 'built', head: tip, blocked: null, chunks: chunkLog, sabotage: ledger, survivors: survivorsOf(ledger), unfinishedSurvivors: [], crashed: 0, review: reviewLog, note: NOTHING_NOTE}
   }
+  if (planned !== null) checkGoAhead(planned, 'plan')
   // Copies, so the bookkeeping fields added below never touch the caller's args.
   chunks = chunks.map((c) => ({...c, dependsOn: [...(c.dependsOn ?? [])]}))
   const schedule = waves(chunks)
@@ -1623,9 +1651,20 @@ One \`- [ ] **C<n>**\` line per chunk, numbered from C1, each followed by its fo
 - Every chunk's \`Paths:\` names the source files that carry its criteria's behaviour, whether or not the chunk edits them, as well as the files it is expected to touch. A chunk that changes tests only is checked by planting breakage in those source files, so its Paths must name at least one. Otherwise \`Paths:\` is advisory. \`Depends on:\` names only earlier chunks whose interface this one uses; chunks with no dependency between them are built in parallel, so do not chain them needlessly.
 - If the project has no test runner that \`${input.testCommand}\` can run, the first chunk sets one up. No chunk may change .sdd/config.toml: the gate fails a change that edits it.
 
+- ${goAheadNote()}
+
 Commit plan.md alone with the subject \`chore(${CHANGE}): plan\`. Leave the working tree clean.
 
-Return \`chunks\` in plan order, each as {id, title, acs, interface, paths, dependsOn, done: false}, and \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+Return \`chunks\` in plan order, each as {id, title, acs, interface, paths, dependsOn, done: false}, \`head\`: the output of \`git rev-parse HEAD\` after your commit, and \`goAhead\` as above.`
+}
+
+/**
+ * What a planner is told about the operator's go-ahead. Dependencies the
+ * project already declares are left out on purpose: every fresh worktree
+ * fetches those, and asking about them would stop every build.
+ */
+function goAheadNote() {
+  return 'Nothing in a build can pause or ask the operator: every chunk is built unattended, start to finish. So never write in the plan that a step waits for the operator or needs their go-ahead. If a chunk needs something only the operator can allow before it runs (downloading an image, tool or data set that the project\'s own files do not already declare as a dependency, a paid or external service, a credential, access outside the repository), plan the chunk as it must be and name each such thing in `goAhead`, one line each: the chunk id, what it needs, and why. The build then stops after your commit and the operator starts it again to allow them. Return an empty `goAhead` when there is none, which is the usual case.'
 }
 
 /**
@@ -2014,12 +2053,13 @@ Read the change note, the area files they belong to and the codebase, then appen
 - \`Interface:\` fixes the public names and signatures the chunk exposes. An implementer and a test writer will work from it separately, neither seeing the other's work, so it must be exact enough for both.
 - Every appended chunk's \`Paths:\` names the source files that carry its criteria's behaviour, whether or not the chunk edits them, as well as the files it is expected to touch. \`Depends on:\` names only chunks whose interface this one uses.
 - No chunk may change .sdd/config.toml: the gate fails a change that edits it.
+- ${goAheadNote()}
 
 ${hash}
 
 ${commit}
 
-Return \`chunks\`: only the chunks you appended, in plan order, each as {id, title, acs, interface, paths, dependsOn, done: false}, and \`head\`: the output of \`git rev-parse HEAD\` after your commit.`
+Return \`chunks\`: only the chunks you appended, in plan order, each as {id, title, acs, interface, paths, dependsOn, done: false}, \`head\`: the output of \`git rev-parse HEAD\` after your commit, and \`goAhead\` as above.`
 }
 
 /** The record commit of a re-classification: the changed entries, sabotage.json only. */

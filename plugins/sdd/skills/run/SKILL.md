@@ -130,7 +130,8 @@ Each change starts only after the one before it has reached `pass`.
    `## Left open on purpose` line), approved again under 3.4, then built (3.5,
    which re-classifies entries); else pause. `attempts` and `agent-died` are
    retried once, then pause (an earlier `chore(<change>): gate` commit blocked
-   with either kind spends the retry). `integrity`, `plan`, anything else, and
+   with either kind spends the retry). `integrity`, `plan`, `go-ahead` (the plan needs something only the operator
+   can allow: never resume it yourself), anything else, and
    any other `fail` (failing tests, a surviving sabotage edit, coverage): pause;
    marking an edit `equivalent` is the operator's alone.
 
