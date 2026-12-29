@@ -1,6 +1,6 @@
 # sdd-commons
 
-Source of the `sdd` plugin (2.0.0), published through the `sdd-commons`
+Source of the `sdd` plugin (2.1.0), published through the `sdd-commons`
 marketplace. One system specification under `docs/sdd/spec/` describes the
 system as it stands; a change is an edit to it. `/sdd:spec` takes a change to
 approval, `/sdd:build` builds it unattended from the difference the edit makes,
@@ -52,8 +52,10 @@ work with its own branch, note, plan, build and report (1.x's feature); the
    `equivalent`, or recorded `unspecified` (the specification is silent: a gap
    the operator settles with a criterion or a `## Left open on purpose` line).
    A cold reviewer's findings count only if a test reproduces them. An approved
-   change amended only by additions extends its plan; any other amendment
-   re-plans. Never pushes, never opens a pull request. **Gate 2: the operator
+   change amended only by additions (criteria, left-open lines, paths under
+   `## Other tests that change`) extends its plan; any other amendment
+   re-plans. A resumed build first records the open ledger entries a new
+   left-open line releases. A blocked build's report gets no gate run. Never pushes, never opens a pull request. **Gate 2: the operator
    reviews the pull request.**
 3. `sdd:run <input>` — writes and takes approval of the run plan, then per
    change, stacked on the one before: drafts it as `sdd:spec` would under the
@@ -126,7 +128,11 @@ of that: it needs only the repository root, and removes the worktrees under
 `.claude/worktrees/` that an sdd agent marked (`refs/worktree/sdd-start`) and
 git holds clean, leaving branches; a close agent runs it in both workflows (the
 one point where no worktree agent is at work) and the build and backfill skills
-when the workflow has ended. `unfinished` finds the work a dead run left
+when the workflow has ended. `history <change>` prints check 3's findings
+for `base..HEAD` without running a test (the build skill asks before it
+launches); `build-input <change>` prints the build workflow's `args` from disk
+(the build skill passes them whole, on a first launch and a resume).
+`unfinished` finds the work a dead run left
 after the last boundary (`plan`, `close`, `amend plan`, `reclassify sabotage
 entries`, `land review finding <id>`, `re-plan`), also on a fully ticked plan. A
 passed change is judged at its report's head, and only while its note on disk

@@ -1,6 +1,6 @@
 # sdd-commons
 
-Spec-Driven Development for Claude Code, packaged as the `sdd` plugin (2.0.0).
+Spec-Driven Development for Claude Code, packaged as the `sdd` plugin (2.1.0).
 
 ## What it is
 
@@ -90,8 +90,10 @@ changes are made against it.
   left-open line, the note or its base changed after approval. `/sdd:build` refuses until
   `/sdd:spec` shows you the edit and you approve again. To amend an approved
   change on purpose, `/sdd:spec` first sets its note back to `status: draft`.
-  An amendment that only adds criteria or left-open lines extends the plan and
-  keeps the finished chunks; any other amendment re-plans.
+  An amendment that only adds criteria, left-open lines or paths under
+  `## Other tests that change` extends the plan and keeps the finished chunks;
+  any other amendment re-plans. What a new left-open line settles in the
+  sabotage ledger is recorded as soon as the build resumes, before any chunk.
 - **`blocked`**: the workflow stopped on something an unattended build may not
   settle, and rewound the branch to before the unfinished chunk. The
   `## Blocked` section gives the kind:
@@ -302,7 +304,13 @@ takes depends on the runner: one when it reports every unparseable file with its
 offending line, one per file plus one when it reports none or stops at the
 first error, and never more. The other
 subcommands (`status`, `delta`, `contract-hash`, `amendment`, `coverage`,
-`test-integrity`, `sabotage`, `unfinished`) are listed by `--help`. CI runs
+`test-integrity`, `sabotage`, `unfinished`, `history`, `build-input`,
+`clear-worktrees`) are listed by `--help`. `history <change>` prints what the
+gate's history check finds in the commits so far and runs no test: `/sdd:build`
+asks it before launching, so a merge the gate refuses is found before the
+build, not after. `build-input <change>` prints the build workflow's
+arguments from disk, so a resume is one launch with nothing put together by
+hand. CI runs
 checks only; it does not run agents. A command that only lints or type-checks
 the test globs would also fail on an overwritten file, so the probe proves a
 file is read, not that its tests run (a known limit).

@@ -5,6 +5,33 @@ plugin's source root, so a consumer's install delivers it). All notable
 changes to the plugin are listed here. Versions follow semver as read from
 `plugins/sdd/.claude-plugin/plugin.json`.
 
+## 2.1.0
+
+From the first long runs on a real project with a slow suite. No layout change;
+nothing to migrate.
+
+- **Resuming a build is one launch.** `sddcheck.py build-input <change>` prints
+  the workflow's arguments from disk (base, head, contract, ledger, the
+  config's commands, the plan's chunks with their ticks, and `amend` for an
+  additive amendment). `/sdd:build` passes them whole; nothing is put together
+  by hand.
+- **History findings before the build, not after.** `sddcheck.py history
+  <change>` prints what the gate's history check finds in the commits so far
+  and runs no test. `/sdd:build` asks it before launching, so a merge whose
+  parent does not descend from the base (a draft written ahead and merged with
+  the change before it) stops the build at once.
+- **Licensing one more old test keeps the plan.** A path added under
+  `## Other tests that change` is an additive amendment: the plan and its
+  finished chunks stand. Taking a path off the list still re-plans.
+- **Settled questions leave the ledger at once.** When the contract opens a
+  left-open line, a resumed build first asks which open `unspecified` entries
+  it releases and records them, before any chunk. A build that blocks again
+  no longer reports them as open. Entries a new criterion decides are still
+  ruled on after the last chunk, when the code they need exists.
+- **No gate run on a blocked build.** A blocked build cannot pass, and the
+  gate ran the whole test command to say so. The report now says
+  `Not run: the build blocked.` under `## Gate`.
+
 ## 2.0.0 (breaking)
 
 SDD keeps one system specification under `docs/sdd/spec/`, describing the
