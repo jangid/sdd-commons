@@ -91,8 +91,15 @@ changes are made against it.
   `/sdd:spec` shows you the edit and you approve again. To amend an approved
   change on purpose, `/sdd:spec` first sets its note back to `status: draft`.
   An amendment that only adds criteria, left-open lines or paths under
-  `## Other tests that change` extends the plan and keeps the finished chunks;
-  any other amendment re-plans. What a new left-open line settles in the
+  `## Other tests that change` extends the plan and keeps the finished chunks.
+  An amendment that rewords, modifies, removes or withdraws criteria, or adds
+  or drops a defect, is scoped: only the chunks naming those criteria, and the
+  chunks depending on them, are planned again; every other finished chunk
+  keeps its tick and its sabotage entries. A full re-plan, which costs every
+  chunk and is asked about first, is left for three cases: a left-open line
+  removed or an old test's licence withdrawn (neither belongs to one chunk), a
+  criterion withdrawn after its chunk was built, and an amendment that touches
+  every finished chunk. What a new left-open line settles in the
   sabotage ledger is recorded as soon as the build resumes, before any chunk.
 - **`blocked`**: the workflow met something an unattended build may not
   settle. It rewound the branch to before that chunk, parked it, and built the
@@ -388,17 +395,21 @@ is what enforces the rule.
 - That a run's `## Defects` entries are ones its plan named rests on the
   `sdd:run` skill, not the gate. The gate does fail a note marked
   `approved_by: run` that lists an old test its run plan did not name for it,
-  reading the plan as it stood at the change's base; a plan the run edited
-  while building an earlier change of the same run would be read as edited.
+  reading the plan as it stood at the change's base, and any run-approved
+  change under which a run plan changed.
 - Any edit to `.sdd/config.toml` after a change's base fails the gate, adding
   `focused_test_command` included, and inside a backfill the base cannot move
   forward past the derived areas (they are its delta). Set the commands before
   the base (for a migration, in `/sdd:migrate`'s first step); otherwise the
   config edit has to be placed before the base by rewriting the branch.
 - A run stops at its first pause, whatever the later changes depend on.
-- A build carries on past a blocked chunk, so an answer that is not additive
-  (a modified or removed criterion) re-plans and discards the chunks built
-  after it too. An answer that only adds keeps them.
+- A chunk planned again after a scoped amendment keeps its earlier code and
+  tests on the branch; the chunk appended for it changes them. Its dependants
+  are planned again with it, whether or not their interface changed.
+- A run plan may change only between two changes. The gate fails a
+  run-approved change under which a run plan changed, but it cannot tell who
+  made an edit that lies between changes: that it is the operator's rests on
+  the skills.
 - `verify-all` is not part of the gate; schedule it in CI.
 - A backfill annotation line added inside a multi-line string literal is not
   detected: it changes that string.
@@ -417,8 +428,9 @@ is what enforces the rule.
 - A gate failure on coverage is not repaired automatically.
 - A re-plan of one chunk during a build cannot change its `Depends on:` line
   (waves are fixed when the build starts), and an additive amendment only
-  appends chunks. Only a full re-plan (the operator removes `plan.md`) can
-  change dependencies.
+  appends chunks (a scoped one also deletes the chunks it plans again). Only
+  a full re-plan (the operator removes `plan.md`) can change the dependencies
+  of a chunk that stands.
 - A full re-plan discards the earlier sabotage ledger, its open `unspecified`
   entries included: their questions go unasked unless the new build's
   sabotage finds them again.

@@ -33,8 +33,21 @@ nothing to migrate.
   returns `blocked` with every parked chunk, so one amendment answers them
   all. Before, a long build met its second block only after the first had
   been answered and the build resumed, hours later. A dead agent or a failed
-  rewind still stops at once. The cost: an answer that is not additive
-  re-plans and discards the chunks built after the park as well.
+  rewind still stops at once.
+- **An amendment costs only the chunks it touches.** Before, any amendment
+  that was not purely additive re-planned the whole change and discarded
+  every chunk built. Now `amendment` works out which criteria changed, and
+  only the chunks naming them (and the chunks depending on those) are
+  planned again, in the same `amend plan` commit; every other finished chunk
+  keeps its tick and its sabotage entries, and nobody is asked. A full
+  re-plan remains for a removed left-open line, a withdrawn old-test
+  licence, a criterion withdrawn after its chunk was built, or an amendment
+  touching every finished chunk; a run now pauses there and does not answer
+  yes by itself.
+- **A run plan changes only between two changes.** The gate fails a
+  run-approved change under which a run plan changed. Amending an approved
+  run plan is the operator's, once the last change has passed and before the
+  next one branches.
 - **A run may approve a change that alters old tests the plan named.** A run
   plan's table takes an optional `Other tests` column: per change, the old
   tests naming no criterion it may list under `## Other tests that change`.

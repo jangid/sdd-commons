@@ -53,8 +53,12 @@ work with its own branch, note, plan, build and report (1.x's feature); the
    the operator settles with a criterion or a `## Left open on purpose` line).
    A cold reviewer's findings count only if a test reproduces them. An approved
    change amended only by additions (criteria, left-open lines, paths under
-   `## Other tests that change`) extends its plan; any other amendment
-   re-plans. A resumed build first records the open ledger entries a new
+   `## Other tests that change`) extends its plan; one whose changes are
+   pinned to criteria is scoped (`amendment` gives `redo` and `cover`): only
+   the chunks naming them and their dependants are planned again, in the
+   `amend plan` commit, and the rest keep ticks and ledger entries; any other
+   re-plans (a left-open line removed, a licence withdrawn, a criterion
+   withdrawn after its chunk was built, or no finished chunk left standing). A resumed build first records the open ledger entries a new
    left-open line releases. A blocked build's report gets no gate run. A
    planner that finds a chunk needs something only the operator can allow
    returns it as `goAhead`, and the build blocks (`go-ahead`) after the plan
@@ -121,7 +125,8 @@ the authority. It first requires the note approved, `contract_sha256` current an
    source or test files, and has a chunkless plan and no ledger. A note
    `approved_by: run` may list under `## Other tests that change` only paths an
    approved run plan named for it in its `Other tests` column, read at the
-   note's `base:`.
+   note's `base:`, and no run plan that existed at its base may differ at its
+   head (a run plan changes only between two changes).
 4. `sabotage.json` has no entry left `survived` or `unspecified`, and an entry
    for every ticked chunk.
 
@@ -234,7 +239,8 @@ that merge is open), while changes in different areas need nothing; a run's
 defects staying within its plan rests on the skill; any `.sdd/config.toml` edit after
 a change's base fails the gate (in a backfill only a branch rewrite can put it
 before the base); the run stops at its first pause; a build goes on past a
-parked chunk, so a non-additive answer discards what was built after it too; `verify-all` is not part
+parked chunk; a chunk planned again by a scoped amendment takes its dependants
+with it; who edited a run plan between two changes is not checked; `verify-all` is not part
 of the gate; the batched probe accepts a file whose content anything in the
 test command printed without failing on it (a `cat`, a verbose log, a
 report-only linter, a runner that only warns) when another file fails the
