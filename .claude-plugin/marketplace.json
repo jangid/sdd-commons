@@ -2,6 +2,7 @@
   "name": "sdd-commons",
   "owner": {
     "name": "Pankaj Jangid",
+    "email": "pankaj.jangid@gmail.com",
     "url": "https://github.com/jangid"
   },
   "plugins": [
@@ -10,6 +11,7 @@
       "source": "./plugins/sdd",
       "author": {
         "name": "Pankaj Jangid",
+        "email": "pankaj.jangid@gmail.com",
         "url": "https://github.com/jangid"
       },
       "description": "Spec-Driven Development for Claude Code: one system specification, changes approved as edits to it, unattended builds and runs, and independently written tests proven to fail when the code is wrong.",

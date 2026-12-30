@@ -1,6 +1,6 @@
 # sdd-commons
 
-Source of the `sdd` plugin (2.1.0), published through the `sdd-commons`
+Source of the `sdd` plugin (2.1.1), published through the `sdd-commons`
 marketplace. One system specification under `docs/sdd/spec/` describes the
 system as it stands; a change is an edit to it. `/sdd:spec` takes a change to
 approval, `/sdd:build` builds it unattended from the difference the edit makes,

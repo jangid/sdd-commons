@@ -1,6 +1,6 @@
 # sdd-commons
 
-Spec-Driven Development for Claude Code, packaged as the `sdd` plugin (2.1.0).
+Spec-Driven Development for Claude Code, packaged as the `sdd` plugin (2.1.1).
 
 ## What it is
 

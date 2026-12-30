@@ -5,6 +5,11 @@ plugin's source root, so a consumer's install delivers it). All notable
 changes to the plugin are listed here. Versions follow semver as read from
 `plugins/sdd/.claude-plugin/plugin.json`.
 
+## 2.1.1
+
+- **Manifest.** The author carries an email address, in the plugin manifest and
+  the marketplace entry. No behaviour change.
+
 ## 2.1.0
 
 From the first long runs on a real project with a slow suite. No layout change;
