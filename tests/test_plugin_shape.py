@@ -166,6 +166,20 @@ class SkillShapeTest(unittest.TestCase):
         self.assertLess(text.index('sddcheck.py" amendment'), text.index("git rm"))
         self.assertIn("and ask whether to re-plan", flat)
 
+    def test_build_says_questions_early_and_keeps_a_review_that_still_stands(self):
+        text = (PLUGIN / "skills/build/SKILL.md").read_text()
+        # Questions are on disk as each chunk closes; the operator is told where.
+        self.assertIn("**While it builds**", text)
+        self.assertIn("`question` lines", text)
+        self.assertIn("amended only once the build has returned", text)
+        # A review not run again is carried over from the old report, read first.
+        self.assertIn("`review.kept`", text)
+        self.assertIn("first Read the old report", text)
+        # Crashed edits are listed apart and never called survivors.
+        self.assertIn("apart the `crashed` ones", text)
+        status = (PLUGIN / "skills/status/SKILL.md").read_text()
+        self.assertIn("`question\\t<change>\\t<entry id>\\t<question>`", status)
+
     def test_build_report_lists_unspecified_behaviour_between_sabotage_and_review(self):
         text = skill_text("build")
         self.assertLess(text.index("`## Sabotage`"), text.index("`## Unspecified behaviour`"))

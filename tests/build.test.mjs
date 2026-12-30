@@ -856,22 +856,85 @@ test('a build with no survivor returns an empty survivors list and no crashes', 
   assert.equal(result.crashed, 0)
 })
 
-test('a crashed edit is neither caught nor a survivor, and is counted, not recorded', async () => {
+test('a crashed edit is neither caught nor a survivor, and is recorded as crashed', async () => {
   const { result, calls } = await build(
     { chunks: [C('C1')] },
     { sabotage: SAB(E('B-CRASH', false, true), E('B1', true), E('B-CRASH-2', true, true)) },
   )
   assert.equal(result.status, 'built')
-  assert.deepEqual(result.sabotage, [{ id: 'C1-1', chunk: 'C1', behaviour: 'B1', outcome: 'caught', reason: '' }])
+  // Every planted edit has an entry, in the order planted, so the report can say
+  // which behaviours went unjudged; `caught` on a crashed edit means nothing.
+  assert.deepEqual(result.sabotage.map((e) => [e.id, e.chunk, e.behaviour, e.outcome]), [
+    ['C1-1', 'C1', 'B-CRASH', 'crashed'],
+    ['C1-2', 'C1', 'B1', 'caught'],
+    ['C1-3', 'C1', 'B-CRASH-2', 'crashed'],
+  ])
+  assert.match(result.sabotage[0].reason, /before any test ran/)
+  assert.equal(result.sabotage[1].reason, '')
   assert.equal(result.crashed, 2)
   assert.ok(!labels(calls).some((l) => l.startsWith('classify:')), 'a crash is not a survivor')
-  assert.ok(!prompt(calls, 'close:C1').includes('B-CRASH'))
+  // The close commit writes them to sabotage.json with the rest.
+  const close = prompt(calls, 'close:C1')
+  assert.ok(close.includes('B-CRASH') && close.includes('"crashed"'))
+})
+
+test('an unspecified entry is said as its chunk closes, not only at the end', async () => {
+  const { result, logs } = await build(
+    { chunks: [C('C1'), C('C2', { dependsOn: ['C1'] })] },
+    {
+      'sabotage:C1': SAB(E('B1', false), E('B2', true)),
+      'classify:C1': { rulings: [{ id: 'C1-1', ruling: 'unspecified', reason: '', question: 'Q-ORDER' }] },
+    },
+  )
+  assert.equal(result.status, 'built')
+  const said = logs.findIndex((l) => l.includes('C1-1') && l.includes('Q-ORDER'))
+  assert.ok(said >= 0, logs.join('\n'))
+  // Before the next chunk is started, so the operator has its whole build to think.
+  assert.ok(said < logs.findIndex((l) => l.startsWith('wave: C2')))
+})
+
+test('a run that merges nothing keeps the review of an earlier finished build', async () => {
+  const done = { chunks: [C('C1', { done: true })], ledger: [U('C1-1')], reviewed: 'sha-reviewed' }
+  // A new left-open line releases the entry: only the ledger is recorded.
+  const kept = await build(done, { release: { rulings: [RULE('C1-1', 'equivalent', { reason: 'LINE' })] } })
+  assert.equal(kept.result.status, 'built')
+  assert.deepEqual(labels(kept.calls), ['release:C1', 'record-release'])
+  assert.equal(kept.result.review.kept, 'sha-reviewed')
+  assert.equal(kept.result.review.rounds, 0)
+  assert.ok(kept.logs.some((l) => /review not run again/.test(l) && l.includes('sha-reviewed')))
+  // Without an earlier review that stands, the same run is reviewed.
+  const { reviewed, ...unreviewed } = done
+  for (const args of [unreviewed, { ...done, reviewed: '' }]) {
+    const again = await build(args, { release: { rulings: [RULE('C1-1', 'equivalent', { reason: 'LINE' })] } })
+    assert.deepEqual(labels(again.calls).slice(-2), ['refs', 'review:1'])
+    assert.equal(again.result.review.kept, undefined)
+  }
+})
+
+test('a run that lands a chunk or a kill test is reviewed whatever was reviewed before', async () => {
+  // A chunk still to build: the code changes under the earlier review.
+  const built = await build({ chunks: [C('C1', { done: true }), C('C2')], ledger: [L('C1-1', 'caught')], reviewed: 'sha-reviewed' })
+  assert.ok(labels(built.calls).includes('review:1'))
+  assert.equal(built.result.review.kept, undefined)
+  // A criterion now decides an open entry: its kill test is merged, so the tests change.
+  const killed = await build(
+    { chunks: [C('C1', { done: true })], contract: AMENDED, ledger: [U('C1-1')], reviewed: 'sha-reviewed' },
+    { reclassify: { rulings: [TEST('C1-1')] } },
+  )
+  assert.ok(labels(killed.calls).some((l) => l.startsWith('kill-test:')))
+  assert.ok(labels(killed.calls).includes('review:1'))
+  // A scoped amendment plans a chunk again: the review is run even if that chunk blocks nothing.
+  const redone = await build(
+    { chunks: [C('C1', { done: true }), C('C2', { done: true })], contract: AMENDED, amend: { added: [], redo: ['C2'], cover: ['AC-f-5'] }, ledger: [L('C1-1', 'caught')], reviewed: 'sha-reviewed' },
+    { 'plan-amend': { chunks: [C('C3', { acs: ['AC-f-5'] })], head: 'sha-amend' } },
+  )
+  assert.ok(labels(redone.calls).includes('review:1'))
 })
 
 test('a block during a kill round still blocks, and reports the unfinished chunk\'s survivors and crashes', async () => {
   const { result, calls } = await build(
     { chunks: [C('C1')] },
-    // Ids count only edits that ran, so B1 and B2 are C1-1 and C1-2.
+    // Ids count every planted edit, so B1 and B2 are C1-2 and C1-3.
     { sabotage: SAB(E('B-CRASH', false, true), E('B1', false), E('B2', false)), 'kill-test:C1': null },
   )
   assert.equal(result.status, 'blocked')
@@ -880,7 +943,7 @@ test('a block during a kill round still blocks, and reports the unfinished chunk
   // The rewound chunk's survivors never reached sabotage.json: they are kept
   // apart from recorded survivors, for information (the chunk is rebuilt).
   assert.deepEqual(result.survivors, [])
-  assert.deepEqual(result.unfinishedSurvivors.map((e) => e.id), ['C1-1', 'C1-2'])
+  assert.deepEqual(result.unfinishedSurvivors.map((e) => e.id), ['C1-2', 'C1-3'])
   assert.equal(result.crashed, 1)
 })
 

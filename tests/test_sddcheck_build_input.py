@@ -89,6 +89,34 @@ class BuildInputTests(unittest.TestCase):
         self.assertEqual(got["ledger"][1]["outcome"], "unspecified")
         self.assertNotIn("amend", got)
 
+    def test_reviewed_names_a_finished_report_while_only_sdd_documents_changed(self):
+        def report(status, head):
+            path = self.repo / "docs/sdd/changes/c/report.md"
+            path.write_text(f"---\nchange: c\nstatus: {status}\nhead: {head}\n---\n")
+
+        write_plan(self.repo, "c", chunks=1, ticked=1)
+        head = commit(self.repo, "feat(c): build", {"src/c1.py": "x = 1\n"})
+        self.assertEqual(self.args()["reviewed"], "")  # no report: nothing was reviewed
+        report("fail", head)
+        commit(self.repo, "chore(c): gate", {})
+        self.assertEqual(self.args()["reviewed"], head)
+        # An amendment's own files, and the ledger, leave the reviewed code as it was.
+        write_area(self.repo, "p", {1: "Behaviour 1 holds."}, left_open=["the order", "ties"])
+        approve(self.repo, "c")
+        write_ledger(self.repo, "c", [("C1-1", "caught", "")])
+        commit(self.repo, "docs(c): leave ties open", {})
+        self.assertEqual(self.args()["reviewed"], head)
+        # A blocked build never finished its review.
+        report("blocked", head)
+        commit(self.repo, "chore(c): gate", {})
+        self.assertEqual(self.args()["reviewed"], "")
+        # Any change outside docs/sdd/ since the report's head ends it.
+        report("pass", head)
+        commit(self.repo, "chore(c): gate", {})
+        self.assertEqual(self.args()["reviewed"], head)
+        commit(self.repo, "fix(c): by hand", {"src/c1.py": "x = 2\n"})
+        self.assertEqual(self.args()["reviewed"], "")
+
     def test_an_additive_amendment_adds_amend_with_the_new_criteria(self):
         write_plan(self.repo, "c", chunks=1, ticked=1)
         commit(self.repo, "chore(c): plan", {})

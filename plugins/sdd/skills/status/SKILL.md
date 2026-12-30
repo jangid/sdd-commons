@@ -24,7 +24,9 @@ It needs Python 3.11 or later (an `import tomllib` error means an older
   `gate backfill` passes; next `sdd:backfill`, which resumes it (`sdd:migrate`
   while `docs/sdd/changes/backfill/plan.md` is not yet committed);
 - one `<change>\t<phase>` line per directory under `docs/sdd/changes/` holding
-  a `change.md`, or `<change>\terror: <message>` for one it cannot read;
+  a `change.md`, or `<change>\terror: <message>` for one it cannot read; after
+  it, one `question\t<change>\t<entry id>\t<question>` line per `unspecified`
+  entry its sabotage ledger holds so far, also while it is still `building`;
 - one `run\t<run>\t<position>` line per run plan under `docs/sdd/runs/`: the
   first change in its table not yet at `pass`, or `done`, or `awaiting approval`
   for a plan still `status: draft` (next: the operator approves it); or
@@ -68,6 +70,10 @@ in the run's table with no `change.md` yet has not started (next `sdd:run
 `pass`. A run that is `done` needs only its pull requests.
 
 Give the totals as one line: so many areas, so many criteria.
+
+Give each `question` line to the operator with its change: it is settled
+through `sdd:spec` (a criterion or a `## Left open on purpose` line) once the
+build has returned, and can be thought over before.
 
 For `building`, the chunk count helps: count the ticked and unticked
 `- [ ] **C<n>**` lines in `docs/sdd/changes/<change>/plan.md`. For `blocked`

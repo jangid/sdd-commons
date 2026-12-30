@@ -453,12 +453,14 @@ async function sabotage(area) {
   if (ran.length === 0) {
     throw new Blocked('integrity', label, `no planted edit ran the tests: all ${report.edits.length} crashed the suite before any test ran`)
   }
-  const entries = ran.map((e, i) => ({
+  // A crashed edit is recorded too, as `crashed`: it judged nothing, and the
+  // ledger then says which behaviours went unjudged.
+  const entries = report.edits.map((e, i) => ({
     id: `${area.chunk}-${i + 1}`,
     chunk: area.chunk,
     behaviour: e.behaviour,
-    outcome: e.caught ? 'caught' : 'survived',
-    reason: '',
+    outcome: e.crashed ? 'crashed' : e.caught ? 'caught' : 'survived',
+    reason: e.crashed ? 'the suite failed before any test ran, so the edit judged nothing' : '',
     question: '',
   }))
   const survivors = entries.filter((e) => e.outcome === 'survived')

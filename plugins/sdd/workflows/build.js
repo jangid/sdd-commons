@@ -123,6 +123,12 @@ export const meta = {
 //                        Required on every run ([] on a first run). Its `unspecified` entries are
 //                        re-classified once every chunk is done; each must
 //                        belong to a chunk `chunks` marks done.
+//   reviewed             optional: the head of the report of an earlier
+//                        finished build since which nothing outside docs/sdd/
+//                        has changed (`sddcheck.py build-input` works it
+//                        out), or ''. When this run merges nothing either
+//                        (it only records ledger entries), the cold review is
+//                        not run again and `review.kept` names that head.
 //   maxAttempts          repair rounds allowed per chunk, kill rounds per
 //                        sabotage survivor, and repair rounds per confirmed
 //                        review finding (default 3)
@@ -174,11 +180,15 @@ export const meta = {
 //                                       survivors: rewound with the chunk and
 //                                       never recorded; for information only,
 //                                       as the chunk is rebuilt on the next run
-//    crashed,                           edits that only crashed the suite
-//                                       before any test ran; not in `sabotage`
-//    review: {rounds, confirmed, dropped, unverified, advisory},
+//    crashed,                           how many edits only crashed the suite
+//                                       before any test ran; each is in
+//                                       `sabotage` with the outcome `crashed`
+//    review: {rounds, confirmed, dropped, unverified, advisory, kept?},
 //                                       rounds run, and the findings of each
-//                                       kind as {id, kind, chunk, claim, behaviour}
+//                                       kind as {id, kind, chunk, claim, behaviour};
+//                                       `kept` (a sha) only when the review was
+//                                       not run again: the earlier report's
+//                                       review, at that head, still stands
 //    note}                              '' normally; for a left-open-only
 //                                       contract, says there was nothing to build
 //
@@ -265,6 +275,12 @@ const COVER = AMEND?.redo !== undefined ? AMEND.cover : (AMEND?.added ?? []).map
 // silently skip the re-classification and drop the earlier entries from the
 // result, failing only at the gate with nothing to say why.
 const START_LEDGER = input.ledger
+// The reason recorded with an edit that crashed the suite before any test ran.
+const CRASHED_REASON = 'the suite failed before any test ran, so the edit judged nothing'
+// The head of the report of an earlier finished build whose cold review still
+// stands: nothing outside docs/sdd/ has changed since ('' when there is none).
+// If this run lands nothing either, the review is not run again.
+const REVIEWED = typeof input.reviewed === 'string' ? input.reviewed : ''
 if (!Array.isArray(START_LEDGER) || !START_LEDGER.every((e) => typeof e === 'object' && e !== null)) {
   throw new Error('build: args.ledger is required: sabotage.json\'s entries as a list ([] on a first run)')
 }
@@ -807,6 +823,7 @@ async function land(chunk) {
   chunkLog.push(entry)
   chunk.preMerge = tip
   landing = chunk
+  touched = true
   await settle(chunk, await merge(chunk), entry)
   // A plan ruling during the check redoes the chunk, discarding the code the
   // check was about, so the check starts again on the new code. Each redo
@@ -818,6 +835,12 @@ async function land(chunk) {
   ledger.push(...entries)
   crashed += chunk.crashed
   landing = null // closed: nothing of this chunk is left to undo
+  // Said as the chunk closes, not only in the final report: the operator can
+  // think an answer over while the later chunks build (`sddcheck.py status`
+  // lists the same questions from the ledger the close commit wrote).
+  for (const e of entries.filter((x) => x.outcome === 'unspecified')) {
+    log(`${e.id} is unspecified, a question for the operator: ${e.question}`)
+  }
 }
 
 // --- Sabotage ---------------------------------------------------------------
@@ -858,12 +881,15 @@ async function sabotage(chunk, entry) {
     throw new Blocked('integrity', label, `no planted edit ran the tests: all ${chunk.crashed} crashed the suite before any test ran`)
   }
 
-  const entries = ran.map((e, i) => ({
+  // A crashed edit is recorded too, as `crashed`: it judged nothing, and the
+  // ledger is what lets the report say which behaviours went unjudged. No
+  // later step acts on one (it is neither caught nor a survivor).
+  const entries = report.edits.map((e, i) => ({
     id: `${chunk.id}-${i + 1}`,
     chunk: chunk.id,
     behaviour: e.behaviour,
-    outcome: e.caught ? 'caught' : 'survived',
-    reason: '',
+    outcome: e.crashed ? 'crashed' : e.caught ? 'caught' : 'survived',
+    reason: e.crashed ? CRASHED_REASON : '',
   }))
   chunk.ledger = entries
   const survivors = entries.filter((e) => e.outcome === 'survived')
@@ -1188,6 +1214,7 @@ async function reclassify(chunk, open) {
   })
   const real = open.filter((e) => e.outcome === 'survived')
   if (real.length === 0) return
+  touched = true // a kill test is about to be merged
 
   // The chunk was finished by an earlier run, so this run knows none of its
   // shas. A kill test is written from its tests branch (blind to its code,
@@ -1488,6 +1515,10 @@ let crashed = 0
 const survivorsOf = (entries) => entries.filter((e) => e.outcome === 'survived')
 // The review's counts and findings, filled in as the review runs.
 const reviewLog = {rounds: 0, confirmed: [], dropped: [], unverified: [], advisory: []}
+// True once this run merges anything (a chunk, a kill test), and from the
+// start when a scoped amendment plans chunks again: the code an earlier review
+// read is then no longer the code of the change.
+let touched = REDO.size > 0
 // The result's `note` for a contract that asks for nothing to be built.
 const NOTHING_NOTE = 'nothing to build: the contract changes only `## Left open on purpose` lines, so the plan has no chunks and no chunk, sabotage or review stage ran'
 
@@ -1558,7 +1589,14 @@ try {
   // Every chunk is done: settle what the starting ledger left open, if the
   // specification now decides it.
   await reclassifyAll(chunks)
-  await review(chunks)
+  if (REVIEWED !== '' && !touched) {
+    // An earlier finished build reviewed exactly this code, and this run only
+    // recorded ledger entries: a second cold review would read the same diff.
+    reviewLog.kept = REVIEWED
+    log(`review not run again: nothing outside docs/sdd/ has changed since the review of ${REVIEWED}`)
+  } else {
+    await review(chunks)
+  }
   return {status: 'built', head: tip, blocked: null, chunks: chunkLog, sabotage: ledger, survivors: survivorsOf(ledger), unfinishedSurvivors: [], crashed, review: reviewLog, note: ''}
 } catch (err) {
   if (!(err instanceof Blocked)) throw err // a bug in this script: fail loudly

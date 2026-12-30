@@ -64,7 +64,7 @@ the same launch: ticked chunks are passed as done and skipped.
 the workflow's `args` as JSON, read from disk: `base` and `head`, the
 `contract` (the delta, plus the note's `## Defects`), the `ledger`
 (`sabotage.json`'s entries), the config's commands, `pluginRoot`, `chunks`
-(`null` with no `plan.md`, else each with its tick as `done`) and, for an
+(`null` with no `plan.md`, else each with its tick as `done`), `reviewed` and, for an
 additive amendment, `amend` (for a scoped one, with `redo` and `cover`). Pass that object unchanged, on a first launch and
 on every resume; never put it together by hand:
 
@@ -77,6 +77,12 @@ and stop. If the named launch is refused, Read
 `${CLAUDE_PLUGIN_ROOT}/workflows/build.js` and pass its text as `script`, with
 the same `args`.
 
+**While it builds**, each chunk's close commits its ledger entries, and the
+workflow's progress names every `unspecified` one with its question;
+`sddcheck.py status` prints them as `question` lines. Tell the operator so at
+launch: an answer can be thought over while the later chunks build, but the
+specification is amended only once the build has returned.
+
 ## After it returns
 
 Once the workflow has ended, returned or thrown, first run
@@ -85,12 +91,16 @@ the clean worktrees finished agents left under `.claude/worktrees/` (each holds
 a build's output; their branches stay). Never while a workflow is running, and
 remove none it reports `kept`. If the run threw, relay the error and stop.
 
-1. **Write `docs/sdd/changes/<change>/report.md`** afresh:
+1. **Write `docs/sdd/changes/<change>/report.md`** afresh. If the result's
+   `review.kept` names a sha, the cold review was not run again (the earlier
+   report's, at that head, read this same code): first Read the old report,
+   carry its review section and its dropped and advisory findings over
+   unchanged, and say there that it is the review of that head.
    - frontmatter `change:`, `base:` (as launched), `head:` (the result's),
      `status:` `blocked` if it blocked, else `fail` (the gate writes `pass`);
    - `## Summary`: what was built, what to look at first, the result's `note`;
    - `## Counts`: chunk attempts, test files added in `base..head`, sabotage
-     edits by outcome and `crashed`, review rounds, findings by kind;
+     edits by outcome (`crashed` among them), review rounds, findings by kind;
    - `## Blocked`, only when blocked: the result's `blocked` and then every
      other entry of `parked` (a chunk whose landing blocked was rewound and
      the chunks not needing it were built, so one amendment can answer them
@@ -102,7 +112,9 @@ remove none it reports `kept`. If the run threw, relay the error and stop.
      `go-ahead`, the plan is committed and nothing is built: show what it
      needs, and only on the operator's clear yes run `sdd:build` again;
    - `## Sabotage`: the entries (id, chunk, behaviour, outcome, reason), each
-     survivor with its route (below), apart any `unfinishedSurvivors` (rebuilt);
+     survivor with its route (below), apart any `unfinishedSurvivors` (rebuilt),
+     and apart the `crashed` ones: the suite failed before any test ran, so
+     each behaviour went unjudged; the gate lists them and fails on none;
    - `## Unspecified behaviour`: each `unspecified` entry, behaviour and question
      (`None.` if none). The operator settles one through `sdd:spec` (a new
      criterion or a `## Left open on purpose` line), then `sdd:build` re-classifies it;

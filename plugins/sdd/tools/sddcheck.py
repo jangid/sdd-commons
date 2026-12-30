@@ -4,7 +4,9 @@
 Usage:
     sddcheck.py [--root DIR] status [CHANGE]
         one `<change>\\t<phase>` line per change (`<change>\\terror: <message>` for one
-        that cannot be read), then one `run\\t<run>\\t<position or done>` line per run
+        that cannot be read), each followed by one
+        `question\\t<change>\\t<entry id>\\t<question>` line per `unspecified` entry
+        of its sabotage ledger, then one `run\\t<run>\\t<position or done>` line per run
         (the first change of the run not yet at `pass`; `awaiting approval` while the
         plan is not approved), then
         `spec\\t<areas>\\t<criteria>`; with CHANGE, only that change's line
@@ -25,7 +27,8 @@ Usage:
         print each path ROLE (implementer | test-writer) changed on its branch that
         it may not (exit 1 if any)
     sddcheck.py [--root DIR] sabotage CHANGE
-        print each open sabotage-ledger entry (exit 1 if any)
+        print each open sabotage-ledger entry (exit 1 if any); a `crashed` entry
+        is not open, but a ticked chunk with no other kind is a finding
     sddcheck.py [--root DIR] gate CHANGE [--base SHA]
         run all four checks, write report.md, print a summary (exit 0 only when the
         report reads `pass`; any error marks an existing report `fail`). The base is
@@ -60,7 +63,8 @@ Usage:
         print, as JSON, the `args` the `sdd:build` workflow takes for CHANGE: base,
         head, the contract (the delta plus the note's defects), the ledger, the
         config's commands, the plugin's directory, and the chunks of plan.md with
-        their ticks (`null` with no plan). For a plan written before an additive
+        their ticks (`null` with no plan), and `reviewed` (the head of an earlier
+        report since which nothing outside docs/sdd/ changed, else ""). For a plan written before an additive
         amendment it adds `amend`; after any other amendment it refuses (exit 2)
         until the operator has decided on a re-plan
     sddcheck.py [--root DIR] clear-worktrees
@@ -2196,8 +2200,17 @@ def check_history(
 # Every outcome a sabotage-ledger entry may carry. `caught`, `test-added` and
 # `equivalent` (with a reason) are settled; `survived` (no kill test caught the edit)
 # and `unspecified` (the edit changed something observable that the specification
-# neither requires nor releases, §7.6) are not, and fail check 4.
-SABOTAGE_OUTCOMES = ("caught", "test-added", "equivalent", "survived", "unspecified")
+# neither requires nor releases, §7.6) are not, and fail check 4. `crashed` (the suite
+# failed before any test ran) judged nothing: it neither fails the check nor counts
+# as an entry for its chunk.
+SABOTAGE_OUTCOMES = (
+    "caught",
+    "test-added",
+    "equivalent",
+    "survived",
+    "unspecified",
+    "crashed",
+)
 
 
 def builds_nothing(delta: Delta, change: Change) -> bool:
@@ -2263,7 +2276,9 @@ def check_sabotage(root: Path, change: str, nothing_to_build: bool | None = None
     must not read as settled). A missing ledger yields the single string
     `sabotage.json missing` and an empty `entries` list the single string
     `sabotage.json has no entries`. Each chunk ticked in plan.md with no entry adds
-    `chunk <C> has no sabotage ledger entry`. A ledger that is not valid JSON, has no
+    `chunk <C> has no sabotage ledger entry`, and one whose every entry is `crashed`
+    adds `chunk <C> has only crashed sabotage entries` (a crashed edit ran no test, so
+    it is no finding itself and shows nothing about the chunk's tests). A ledger that is not valid JSON, has no
     `entries` list or holds a non-object entry is a configuration error (SddError).
 
     One exception: a plan with no chunks for a contract that builds nothing
@@ -2307,15 +2322,100 @@ def check_sabotage(root: Path, change: str, nothing_to_build: bool | None = None
     # A chunk is ticked only after its sabotage check, so a ticked chunk with no entry
     # was closed without one (or its entries were removed): nothing shows its tests bite.
     recorded = {str(e.get("chunk", "")) for e in entries}
+    judged = {str(e.get("chunk", "")) for e in entries if e.get("outcome") != "crashed"}
     for chunk, ticked in plan.chunks if plan else []:
         if ticked and chunk not in recorded:
             found.append(f"chunk {chunk} has no sabotage ledger entry")
+        elif ticked and chunk not in judged:
+            found.append(f"chunk {chunk} has only crashed sabotage entries")
     return found
+
+
+def _ledger_entries(root: Path, change: str) -> list[dict]:
+    """sabotage.json's entries for `change`, `[]` when the file is absent.
+
+    A file that is not valid JSON, has no `entries` list or holds a non-object entry
+    is a configuration error (SddError), as in `check_sabotage`.
+    """
+    path = _change_dir(root, change) / "sabotage.json"
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(_read_text(path))
+    except json.JSONDecodeError as exc:
+        raise SddError(f"invalid JSON in {path}: {exc}") from None
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise SddError(f"{path}: expected an object with an `entries` list of objects")
+    return entries
+
+
+def crashed_edits(root: Path, change: str) -> list[str]:
+    """The ledger's `crashed` entries as `<id> (chunk <C>)`, in file order.
+
+    For the gate to list: these edits judged nothing. They need no rerun for the
+    gate, which asks only that each ticked chunk has an entry that did run a test
+    (`check_sabotage`); the list tells the operator which behaviours went unjudged.
+    """
+    return [
+        f"{e.get('id', '?')} (chunk {e.get('chunk', '?')})"
+        for e in _ledger_entries(root, change)
+        if e.get("outcome") == "crashed"
+    ]
+
+
+def open_questions(root: Path, change: str) -> list[tuple[str, str]]:
+    """The ledger's `unspecified` entries as `(id, question)`, in file order.
+
+    A chunk's entries are committed when it closes, so `status` can show the
+    operator each question while the later chunks are still being built.
+    """
+    return [
+        (str(e.get("id", "?")), " ".join(str(e.get("question") or "").split()))
+        for e in _ledger_entries(root, change)
+        if e.get("outcome") == "unspecified"
+    ]
+
+
+def review_stands(root: Path, change: str) -> str:
+    """The head of the change's report when its cold review still stands, else ''.
+
+    It stands when the report says `pass` or `fail` (a blocked build never reached,
+    or never finished, its review), its `head:` is HEAD or an ancestor of HEAD, and
+    nothing outside `docs/sdd/` differs between that head and HEAD: the code and
+    tests the reviewer read are the code and tests of the change now. The build
+    workflow then leaves the review out of a run that merges nothing itself (one that
+    only records what an added left-open line releases, say).
+    """
+    report = _change_dir(root, change) / "report.md"
+    if not report.is_file():
+        return ""
+    meta = _frontmatter(_read_text(report))
+    head = meta.get("head", "")
+    if meta.get("status") not in ("pass", "fail") or not head:
+        return ""
+    resolved = _git(root, "rev-parse", "--verify", "--quiet", f"{head}^{{commit}}")
+    if resolved.returncode != 0:
+        return ""
+    head_sha = resolved.stdout.decode().strip()
+    if _git(root, "merge-base", "--is-ancestor", head_sha, "HEAD").returncode != 0:
+        return ""
+    for _status, paths in _name_status(root, head_sha, "HEAD"):
+        if any(not rel.startswith("docs/sdd/") for rel in paths):
+            return ""
+    return head_sha
 
 
 # ---------------------------------------------------------------------------
 # GATE
 # ---------------------------------------------------------------------------
+
+
+# What the gate says of the ledger's `crashed` entries, in its section and output.
+CRASHED_NOTE = (
+    "these judged nothing (the suite failed before any test ran); the gate needs no "
+    "rerun for them, since each ticked chunk must have an entry that ran a test"
+)
 
 
 @dataclass
@@ -2331,6 +2431,8 @@ class GateResult:
     head: str = ""  # full sha of HEAD the result was computed at
     # Test files the collection probe overwrote in turn; None when it did not run.
     probed: list[str] | None = None
+    # The ledger's `crashed` entries (`crashed_edits`): listed, never a finding.
+    crashed: list[str] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -2656,7 +2758,8 @@ def run_gate(
     status = "pass" if not any(checks.values()) else "fail"
     # Record the resolved shas, not the ref names as passed: a branch name moves.
     changed = _changed_tests(root, cfg, base_sha, head_sha)
-    return GateResult(status, checks, changed, base_sha, head_sha, probed)
+    crashed = crashed_edits(root, change)
+    return GateResult(status, checks, changed, base_sha, head_sha, probed, crashed)
 
 
 def verify_all(root: Path, cfg: Config, announce=None) -> list[str]:
@@ -2713,6 +2816,10 @@ def _gate_section(result: GateResult) -> str:
         lines.extend(f"  - {p}" for p in result.probed)
     else:
         lines.append("- probed test files: none")
+    if result.crashed:
+        # Only when there are some, so a ledger without any reads as before.
+        lines.append(f"- crashed sabotage edits: {CRASHED_NOTE}")
+        lines.extend(f"  - {c}" for c in result.crashed)
     return "\n".join(lines) + "\n"
 
 
@@ -2839,7 +2946,9 @@ def build_input(root: Path, change: str, plugin_root: Path) -> dict:
     the base to the working tree in the workflow's key names, plus `defects` as
     `{id, detail}` per item under the note's `## Defects`), the `ledger`
     (sabotage.json's entries, `[]` when it is absent), the three commands of the
-    config, `pluginRoot`, and `chunks` (`None` with no plan.md, else `_plan_chunks`).
+    config, `pluginRoot`, `chunks` (`None` with no plan.md, else `_plan_chunks`), and
+    `reviewed` (`review_stands`: the head of an earlier report whose review covers
+    the code as it is now, or `""`).
 
     When the plan was written against another contract than the note now holds, the
     plan is kept for an additive amendment (`amendment`): `amend` then carries
@@ -2884,17 +2993,9 @@ def build_input(root: Path, change: str, plugin_root: Path) -> dict:
         "focusedTestCommand": cfg.focused_test_command,
         "pluginRoot": str(plugin_root),
         "chunks": None,
+        "reviewed": review_stands(root, change),
     }
-    ledger = _change_dir(root, change) / "sabotage.json"
-    if ledger.is_file():
-        try:
-            data = json.loads(_read_text(ledger))
-        except json.JSONDecodeError as exc:
-            raise SddError(f"invalid JSON in {ledger}: {exc}") from None
-        entries = data.get("entries") if isinstance(data, dict) else None
-        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
-            raise SddError(f"{ledger}: expected an object with an `entries` list of objects")
-        args["ledger"] = entries
+    args["ledger"] = _ledger_entries(root, change)
     plan_path = _change_dir(root, change) / "plan.md"
     if plan_path.exists():
         text = _read_text(plan_path)
@@ -3062,6 +3163,10 @@ def _print_status(root: Path, change: str | None) -> None:
     for name in list_changes(root):
         try:
             print(f"{name}\t{change_phase(root, name)}")
+            # Each question the sabotage check has recorded so far, so the operator
+            # can think an answer over while the rest of the change builds.
+            for entry_id, question in open_questions(root, name):
+                print(f"question\t{name}\t{entry_id}\t{question}")
         except SddError as exc:
             print(f"{name}\terror: {exc}")
     for run in list_runs(root):
@@ -3165,6 +3270,8 @@ def main(argv: list[str] | None = None) -> int:
             write_gate(args.root, args.change, result)
             for name, findings in result.checks.items():
                 print(f"{name}: {'pass' if not findings else f'FAIL ({len(findings)})'}")
+            if result.crashed:
+                print(f"crashed sabotage edits: {len(result.crashed)}; {CRASHED_NOTE}")
             # The report's own status is the authority: a recorded block outranks a pass.
             written = report_status(args.root, args.change)
             if result.status == "pass" and written != "pass":

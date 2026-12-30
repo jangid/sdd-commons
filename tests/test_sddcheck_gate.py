@@ -99,7 +99,8 @@ def amendment(root, change):
 class SabotageTests(GateBase):
     def test_the_outcomes(self):
         self.assertEqual(
-            SABOTAGE_OUTCOMES, ("caught", "test-added", "equivalent", "survived", "unspecified")
+            SABOTAGE_OUTCOMES,
+            ("caught", "test-added", "equivalent", "survived", "unspecified", "crashed"),
         )
 
     def test_every_ticked_chunk_needs_a_ledger_entry(self):
@@ -107,6 +108,53 @@ class SabotageTests(GateBase):
         write_plan(self.repo, "c", chunks=3, ticked=2)
         write_ledger(self.repo, "c", CAUGHT)
         self.assertEqual(check_sabotage(self.repo, "c"), ["chunk C2 has no sabotage ledger entry"])
+
+    def test_a_crashed_entry_is_not_open_but_is_no_entry_for_its_chunk(self):
+        # An edit that crashed the suite ran no test: nothing to settle, nothing shown.
+        write_plan(self.repo, "c", chunks=2, ticked=2)
+        write_ledger(self.repo, "c", [
+            ("C1-1", "crashed", "the suite failed"), ("C1-2", "caught", ""),
+            ("C2-1", "crashed", "the suite failed"),
+        ])
+        self.assertEqual(
+            check_sabotage(self.repo, "c"), ["chunk C2 has only crashed sabotage entries"]
+        )
+        self.assertEqual(
+            sddcheck.crashed_edits(self.repo, "c"), ["C1-1 (chunk C1)", "C2-1 (chunk C2)"]
+        )
+
+    def test_the_gate_lists_crashed_edits_without_failing_on_them(self):
+        self.passing()
+        write_ledger(self.repo, "c", [("C1-1", "caught", ""), ("C1-2", "crashed", "it crashed")])
+        commit(self.repo, "chore(c): close C1", {})
+        r = run_gate(self.repo, "c")
+        self.assertEqual((r.status, r.crashed), ("pass", ["C1-2 (chunk C1)"]))
+        write_gate(self.repo, "c", r)
+        text = self.report()
+        self.assertIn("- sabotage: pass", text)
+        self.assertIn("- crashed sabotage edits: these judged nothing", text)
+        self.assertIn("  - C1-2 (chunk C1)", text)
+        # A ledger with none says nothing of them.
+        write_gate(self.repo, "c", dataclasses.replace(r, crashed=[]))
+        self.assertNotIn("crashed", self.report())
+
+    def test_status_prints_each_open_question_after_its_change(self):
+        # The close commit of a chunk writes its entries, so the questions are on disk
+        # while the later chunks are still unticked.
+        write_plan(self.repo, "c", chunks=2, ticked=1)
+        ledger = {"entries": [
+            {"id": "C1-1", "chunk": "C1", "behaviour": "b", "outcome": "caught", "reason": ""},
+            {"id": "C1-2", "chunk": "C1", "behaviour": "b", "outcome": "unspecified",
+             "reason": "", "question": "Which order\nshould ties take?"},
+        ]}
+        (self.repo / "docs/sdd/changes/c/sabotage.json").write_text(json.dumps(ledger))
+        commit(self.repo, "chore(c): close C1", {})
+        lines = run_cli("--root", self.repo, "status").stdout.splitlines()
+        self.assertEqual(
+            lines[:2], ["c\tbuilding", "question\tc\tC1-2\tWhich order should ties take?"]
+        )
+        # Named, a change still prints its phase line alone.
+        self.assertEqual(run_cli("--root", self.repo, "status", "c").stdout, "c\tbuilding\n")
 
     def test_open_entries(self):
         write_ledger(self.repo, "c", [
