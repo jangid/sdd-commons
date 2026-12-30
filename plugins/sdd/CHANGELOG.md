@@ -5,6 +5,89 @@ plugin's source root, so a consumer's install delivers it). All notable
 changes to the plugin are listed here. Versions follow semver as read from
 `plugins/sdd/.claude-plugin/plugin.json`.
 
+## 2.1.0
+
+From the first long runs on a real project with a slow suite. No layout change;
+nothing to migrate.
+
+- **Resuming a build is one launch.** `sddcheck.py build-input <change>` prints
+  the workflow's arguments from disk (base, head, contract, ledger, the
+  config's commands, the plan's chunks with their ticks, and `amend` for an
+  additive amendment). `/sdd:build` passes them whole; nothing is put together
+  by hand.
+- **History findings before the build, not after.** `sddcheck.py history
+  <change>` prints what the gate's history check finds in the commits so far
+  and runs no test. `/sdd:build` asks it before launching, so a merge whose
+  parent does not descend from the base (a draft written ahead and merged with
+  the change before it) stops the build at once.
+- **Licensing one more old test keeps the plan.** A path added under
+  `## Other tests that change` is an additive amendment: the plan and its
+  finished chunks stand. Taking a path off the list still re-plans.
+- **Settled questions leave the ledger at once.** When the contract opens a
+  left-open line, a resumed build first asks which open `unspecified` entries
+  it releases and records them, before any chunk. A build that blocks again
+  no longer reports them as open. Entries a new criterion decides are still
+  ruled on after the last chunk, when the code they need exists.
+- **A blocked chunk no longer stops the build.** The chunk is rewound and
+  parked, the chunks that do not depend on it are built, and the build then
+  returns `blocked` with every parked chunk, so one amendment answers them
+  all. Before, a long build met its second block only after the first had
+  been answered and the build resumed, hours later. A dead agent or a failed
+  rewind still stops at once.
+- **An amendment costs only the chunks it touches.** Before, any amendment
+  that was not purely additive re-planned the whole change and discarded
+  every chunk built. Now `amendment` works out which criteria changed, and
+  only the chunks naming them (and the chunks depending on those) are
+  planned again, in the same `amend plan` commit; every other finished chunk
+  keeps its tick and its sabotage entries, and nobody is asked. A full
+  re-plan remains for a removed left-open line, a withdrawn old-test
+  licence, a criterion withdrawn after its chunk was built, or an amendment
+  touching every finished chunk; a run now pauses there and does not answer
+  yes by itself.
+- **A run plan changes only between two changes.** The gate fails a
+  run-approved change under which a run plan changed. Amending an approved
+  run plan is the operator's, once the last change has passed and before the
+  next one branches.
+- **A run may approve a change that alters old tests the plan named.** A run
+  plan's table takes an optional `Other tests` column: per change, the old
+  tests naming no criterion it may list under `## Other tests that change`.
+  The gate accepts a run's approval of those paths and no other, reading the
+  plan as it stood at the change's base. Before, any such change stopped the
+  run for the operator.
+- **A plan can ask for your go-ahead, once.** Nothing in a build can pause, so
+  a plan that said a step "waits for the operator" promised what no agent
+  kept. The planner now lists what a chunk needs that only you can allow (a
+  download no project file declares, a paid service, a credential), and the
+  build blocks as `go-ahead` right after the plan commit. Building again is
+  the go-ahead. Ordinary declared dependencies are not asked about.
+- **No gate run on a blocked build.** A blocked build cannot pass, and the
+  gate ran the whole test command to say so. The report now says
+  `Not run: the build blocked.` under `## Gate`.
+- **The gate's probe is batched for every change.** It ran the whole test
+  command once per probed test file, which took a slow suite's gate past two
+  hours. It now overwrites them together and reads each file's token in the
+  failing run's output, as `verify-all` and the backfill's gate already did,
+  then probes one at a time only what that did not prove. The batch's known
+  limit now applies to every gate: a file whose content the test command only
+  prints, without failing on it, is accepted when another file fails the round.
+- **Questions are shown as each chunk closes.** An `unspecified` entry used to
+  reach you only in the final report, hours after it was found. The workflow's
+  progress now names each one, with its question, when its chunk closes, and
+  `sddcheck.py status` prints a `question` line for each from the ledger, also
+  while the change is still `building`. The specification is still amended
+  only once the build has returned.
+- **A relaunch that builds nothing is not reviewed again.** `build-input`
+  gives `reviewed`: the head of the last report of a finished build, while
+  nothing outside `docs/sdd/` has changed since. A run that then merges
+  nothing (it records what a new left-open line releases, say) keeps that
+  review, and the report carries it over. Any chunk or kill test the run
+  lands brings the review back.
+- **Crashed sabotage edits are in the ledger.** An edit that crashed the suite
+  before any test ran was only counted. It is now an entry with the outcome
+  `crashed`, its chunk and its behaviour, so the report says what went
+  unjudged. The gate lists these and fails on none, but a ticked chunk whose
+  every entry crashed fails check 4. Entry ids now count every planted edit.
+
 ## 2.0.0 (breaking)
 
 SDD keeps one system specification under `docs/sdd/spec/`, describing the

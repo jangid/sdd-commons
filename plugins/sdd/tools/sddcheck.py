@@ -4,7 +4,9 @@
 Usage:
     sddcheck.py [--root DIR] status [CHANGE]
         one `<change>\\t<phase>` line per change (`<change>\\terror: <message>` for one
-        that cannot be read), then one `run\\t<run>\\t<position or done>` line per run
+        that cannot be read), each followed by one
+        `question\\t<change>\\t<entry id>\\t<question>` line per `unspecified` entry
+        of its sabotage ledger, then one `run\\t<run>\\t<position or done>` line per run
         (the first change of the run not yet at `pass`; `awaiting approval` while the
         plan is not approved), then
         `spec\\t<areas>\\t<criteria>`; with CHANGE, only that change's line
@@ -25,15 +27,16 @@ Usage:
         print each path ROLE (implementer | test-writer) changed on its branch that
         it may not (exit 1 if any)
     sddcheck.py [--root DIR] sabotage CHANGE
-        print each open sabotage-ledger entry (exit 1 if any)
+        print each open sabotage-ledger entry (exit 1 if any); a `crashed` entry
+        is not open, but a ticked chunk with no other kind is a finding
     sddcheck.py [--root DIR] gate CHANGE [--base SHA]
         run all four checks, write report.md, print a summary (exit 0 only when the
         report reads `pass`; any error marks an existing report `fail`). The base is
         the note's `base:`; a `--base` must name that same commit (any other base
         changes what the checks judge). Its collection probe overwrites the test
-        files naming a criterion the change touched one at a time, one run each; for
-        the change `backfill` (every test file naming a derived criterion: its
-        delta) it is batched, as in verify-all
+        files naming a criterion the change touched (for the change `backfill`,
+        every test file naming a derived criterion: its delta), batched as in
+        verify-all
     sddcheck.py [--root DIR] unfinished CHANGE [--base SHA]
         print chunk work a dead run left after the last boundary commit (plan, close,
         amend plan, reclassify sabotage entries, land review finding, re-plan), also
@@ -50,6 +53,20 @@ Usage:
         depends on the runner: one when it reports every unparseable file with its
         offending line, one per file plus one when it reports none or stops at the
         first; never more than that
+    sddcheck.py [--root DIR] history CHANGE
+        print what the gate's history check (check 3) finds in the change's commits
+        so far, from the note's `base:` to HEAD (exit 1 if any): a merge whose parent
+        does not descend from the base, an existing test changed outside the rules,
+        a config or id-rule breach. It runs no test, so a build can ask before it
+        launches for what the gate would otherwise find only after it
+    sddcheck.py [--root DIR] build-input CHANGE
+        print, as JSON, the `args` the `sdd:build` workflow takes for CHANGE: base,
+        head, the contract (the delta plus the note's defects), the ledger, the
+        config's commands, the plugin's directory, and the chunks of plan.md with
+        their ticks (`null` with no plan), and `reviewed` (the head of an earlier
+        report since which nothing outside docs/sdd/ changed, else ""). For a plan written before an additive
+        amendment it adds `amend`; after any other amendment it refuses (exit 2)
+        until the operator has decided on a re-plan
     sddcheck.py [--root DIR] clear-worktrees
         remove the worktrees finished workflow agents left under `.claude/worktrees/`:
         each one carrying the ref `refs/worktree/sdd-start` that git holds clean
@@ -604,7 +621,8 @@ def contract_hash(root: Path, change: str) -> str:
     (`compute_delta`). The base is in the hash because every check measures from it:
     moving it after approval would narrow what the gate inspects. Spelling the same
     commit differently (a short sha) changes nothing. The label is in it because it
-    decides what the gate allows (a run may not license `## Other tests that change`):
+    decides what the gate allows (a run licenses under `## Other tests that change` only
+    what its plan named):
     relabelling after approval is an edit to the contract. The rest of the
     frontmatter is left out, so writing `status` and the hash itself at approval does
     not change the hash; any other edit to the note, to a criterion or to a
@@ -677,6 +695,9 @@ class Run:
     # Per change, the criterion ids the plan names it may fix as `## Defects` entries
     # (the table's `Defects` column; every change maps to [] when there is none).
     defects: dict[str, list[str]] = field(default_factory=dict)
+    # Per change, the old tests the plan names it may list under `## Other tests that
+    # change` (the table's `Other tests` column; [] when there is none).
+    other_tests: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _run_dir(root: Path, run: str) -> Path:
@@ -708,13 +729,19 @@ def load_run(root: Path, run: str) -> Run:
     a change name (backticks allowed). A header cell `Defects` names the column of the
     criteria each change may fix as `## Defects` entries: criterion ids (backticks and
     commas allowed) or `none`; an empty or missing cell, or no such column, is none.
-    SddError when the plan is missing, has no such table, a row names an invalid
-    change, or a `Defects` cell is anything else.
+    A header cell `Other tests` names the column of the old tests each change may
+    list under `## Other tests that change`: paths (backticks and commas allowed) or
+    `none`, read the same way. SddError when the plan is missing, has no such table,
+    a row names an invalid change, or a `Defects` cell is anything else.
     """
     path = _run_dir(root, run) / "plan.md"
     if not path.is_file():
         raise SddError(f"no run plan for {run!r}: {path}")
-    text = _read_text(path)
+    return _parse_run(run, _read_text(path), path)
+
+
+def _parse_run(run: str, text: str, path: Path | str) -> Run:
+    """Parse the text of run `run`'s plan (see `load_run`); `path` names it in errors."""
     meta = _frontmatter(text)
     lines = text.splitlines()
     header = next(
@@ -726,8 +753,10 @@ def load_run(root: Path, run: str) -> Run:
         raise SddError(f"{path}: no `| Change | ... |` table")
     titles = [c.lower() for c in _cells(lines[header])]
     column = titles.index("defects") if "defects" in titles else None
+    tests_column = titles.index("other tests") if "other tests" in titles else None
     changes: list[str] = []
     defects: dict[str, list[str]] = {}
+    other_tests: dict[str, list[str]] = {}
     for line in lines[header + 1 :]:
         if not line.lstrip().startswith("|"):
             break  # the table ends at its first non-row line
@@ -748,7 +777,48 @@ def load_run(root: Path, run: str) -> Run:
                 f"{path}: the Defects cell of {first} must hold criterion ids or `none`: {cell!r}"
             )
         defects[first] = ids
-    return Run(run, meta.get("status", ""), meta.get("base", ""), changes, defects)
+        cell = cells[tests_column] if tests_column is not None and tests_column < len(cells) else ""
+        paths = [p.strip().strip("`").strip() for p in cell.split(",")]
+        paths = [p for p in paths if p and p.lower() != "none"]
+        # A path holds no space: prose in the cell must not read as a licence.
+        if any(" " in p for p in paths):
+            raise SddError(
+                f"{path}: the Other tests cell of {first} must hold paths or `none`: {cell!r}"
+            )
+        other_tests[first] = paths
+    return Run(
+        run, meta.get("status", ""), meta.get("base", ""), changes, defects, other_tests
+    )
+
+
+def run_licensed_tests(root: Path, change: str, base_sha: str) -> set[str]:
+    """The old tests an approved run plan licenses `change` to list, read at `base_sha`.
+
+    A run approves a change only within what its plan named, and the plan is the
+    operator's: its `Other tests` column says which old tests naming no criterion a
+    change may alter. The plan is read as it stood at the change's `base:` (every
+    `docs/sdd/runs/<run>/plan.md` there that says `status: approved` and lists the
+    change), not from the working tree, so an edit made while this change was built
+    licenses nothing. A plan that cannot be read there licenses nothing.
+    """
+    listed = _git(root, "ls-tree", "-r", "--name-only", base_sha, "--", RUNS_DIR)
+    if listed.returncode != 0:
+        return set()
+    licensed: set[str] = set()
+    for rel in listed.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = Path(rel).parts
+        if len(parts) != len(Path(RUNS_DIR).parts) + 2 or parts[-1] != "plan.md":
+            continue
+        text = _show(root, base_sha, rel)
+        if text is None:
+            continue
+        try:
+            run = _parse_run(parts[-2], text, f"{rel} at {base_sha[:7]}")
+        except SddError:
+            continue
+        if run.status == "approved":
+            licensed.update(run.other_tests.get(change, []))
+    return licensed
 
 
 @dataclass
@@ -931,13 +1001,33 @@ def amendment(root: Path, change: str) -> dict:
     The current delta runs from the base to HEAD. `additive` is true when every part of the planned delta stands unchanged at HEAD
     (each planned addition with the same text, the same modifications with the same
     texts, the same removals, every planned left-open addition and exactly the planned
-    left-open removals, so no left-open line was removed since) and the note's
-    `## Defects` and `## Other tests that change` name the same things as at the plan
-    commit (compared as sets: reordering is no change): a new defect or licence needs planning that appended chunks for added
-    criteria would not give. `added` lists the ids HEAD adds beyond the plan and
+    left-open removals, so no left-open line was removed since), the note's
+    `## Defects` name the same criteria as at the plan commit, and its `## Other tests
+    that change` still lists every path it listed then (both compared as sets:
+    reordering is no change). A new defect needs planning that appended chunks for
+    added criteria would not give. A path added to the list does not: it widens what
+    a test writer may alter and changes no criterion, the unfinished chunk that needs
+    it reads the list from the note, and the operator has approved the note again; a
+    path taken off the list withdraws a licence finished chunks may have used. `added` lists the ids HEAD adds beyond the plan and
     `left_open_added` the `[area, line]` pairs it opens beyond the plan; both are
     reported whether or not the amendment is additive. SddError when the change has no
     `base:`, no committed plan, or a plan at HEAD with no `contract_sha256`.
+
+    An amendment that is not additive need not cost the chunks already built. It is
+    `scoped` when what changed can be pinned to criteria: `redo` then lists the plan's
+    chunks to plan again, and every other chunk stands, ticks and ledger entries
+    included. A criterion is touched when its part of the contract differs from the
+    plan's (a planned addition reworded or withdrawn, a modification or removal that
+    is new, changed or withdrawn, a defect added or dropped). `redo` is every chunk
+    whose `AC:` names a touched criterion, and every chunk depending on one of those
+    (it was built, or planned, against an interface that may change). `cover` lists
+    the criteria of the contract as it stands that no remaining chunk names: the
+    chunks an amending planner appends cover exactly those. Not scoped, so a full
+    re-plan: a left-open line the plan relied on is gone or one it left standing was
+    removed, or an old test's licence was withdrawn (neither can be pinned to a
+    chunk); a criterion withdrawn from the contract that a ticked chunk built (its
+    code and tests are on the branch and no chunk of the new contract would take
+    them out); or no ticked chunk would be kept (a full re-plan then loses nothing).
     """
     note = load_change(root, change)
     base_sha = _require_base(root, note)
@@ -995,10 +1085,45 @@ def amendment(root: Path, change: str) -> dict:
         and set(planned.left_open_added) <= set(current.left_open_added)
         and set(current.left_open_removed) == set(planned.left_open_removed)
         and set(note.defects) == set(planned_note.defects)
-        and set(note.other_tests) == set(planned_note.other_tests)
+        and set(planned_note.other_tests) <= set(note.other_tests)
     )
+    # --- What a non-additive amendment touches, by criterion ---------------------
+    def differing(before: dict, after: dict) -> set[str]:
+        return {i for i in set(before) | set(after) if before.get(i) != after.get(i)}
+
+    touched = {i for i, t in planned_added.items() if current_added.get(i) != t}
+    touched |= differing(changes(planned), changes(current))
+    touched |= differing(texts(planned.removed), texts(current.removed))
+    touched |= set(note.defects) ^ set(planned_note.defects)
+    in_contract = (
+        list(current_added) + list(changes(current)) + list(texts(current.removed))
+        + list(note.defects)
+    )
+    # Changes no chunk can be held to account for: they bear on a whole area's tests.
+    area_wide = not (
+        set(planned.left_open_added) <= set(current.left_open_added)
+        and set(current.left_open_removed) == set(planned.left_open_removed)
+        and set(planned_note.other_tests) <= set(note.other_tests)
+    )
+    shown = _git(root, "show", f"HEAD:{rel}")
+    chunks = _plan_chunks(shown.stdout.decode("utf-8", errors="replace"))
+    redo = {c["id"] for c in chunks if touched & set(c["acs"])}
+    while True:  # and whatever depends on a chunk planned again
+        more = {c["id"] for c in chunks if c["id"] not in redo and redo & set(c["dependsOn"])}
+        if not more:
+            break
+        redo |= more
+    withdrawn = touched - set(in_contract)
+    built_withdrawn = any(c["done"] and withdrawn & set(c["acs"]) for c in chunks)
+    kept_ticked = any(c["done"] and c["id"] not in redo for c in chunks)
+    scoped = not additive and not area_wide and not built_withdrawn and kept_ticked
+    named = {i for c in chunks if c["id"] not in redo for i in c["acs"]}
+    cover = [i for i in dict.fromkeys(in_contract) if i not in named]
     return {
         "additive": additive,
+        "scoped": scoped,
+        "redo": [c["id"] for c in chunks if c["id"] in redo] if scoped else [],
+        "cover": cover if scoped else [],
         "added": [c.id for c in current.added if c.id not in planned_added],
         "left_open_added": [
             [area, line]
@@ -1450,8 +1575,8 @@ def probe_collection(
     criteria a change touched: for a backfill, its derived criteria; for verify-all,
     every criterion). One at a time (the default), each such file is, in turn,
     overwritten in place with `_UNLOADABLE` while the test command runs, and the
-    command must then exit non-zero: one whole-suite run per file. `batched` (a
-    backfill's gate, verify-all) first runs `_probe_in_batches`, which proves files
+    command must then exit non-zero: one whole-suite run per file. `batched` (every
+    gate, verify-all) first runs `_probe_in_batches`, which proves files
     read from the command's output, and then probes one at a time only the files it
     did not prove (how many runs that takes depends on the runner), so the findings
     are those of the one-at-a-time probe. A file whose corruption leaves the command
@@ -1911,6 +2036,29 @@ def check_branch(
     return sorted(found)
 
 
+def changed_run_plans(root: Path, base_sha: str, head_sha: str) -> list[str]:
+    """The run plans that existed at `base_sha` and read differently at `head_sha`.
+
+    A run plan says what a run may approve by itself (the changes, their defects,
+    the old tests they may alter). It is the operator's, approved once, and the stable
+    point to amend it is between two changes: the one before has passed its gate and
+    the next has no base yet, so the edit lies in no change's range. An edit inside a
+    run-approved change's range is the run rewriting its own licence, or the operator
+    moving the ground under a change being built; either way the gate refuses it. A
+    plan created in the range existed at no base and licenses nothing there.
+    """
+    diff = _git(root, "diff", "--name-only", "--no-renames", base_sha, head_sha, "--", RUNS_DIR)
+    if diff.returncode != 0:
+        raise SddError(f"git diff failed in {root}: {diff.stderr.decode().strip()}")
+    depth = len(Path(RUNS_DIR).parts) + 2
+    return [
+        rel
+        for rel in diff.stdout.decode("utf-8", errors="replace").splitlines()
+        if Path(rel).name == "plan.md" and len(Path(rel).parts) == depth
+        and _exists_at(root, base_sha, rel)
+    ]
+
+
 def check_history(
     root: Path, cfg: Config, change: Change, base: str, head: str, delta: Delta | None = None
 ) -> list[str]:
@@ -1946,6 +2094,10 @@ def check_history(
     where it did not, its creation is not. The id rules (`check_ids`: the working
     tree, which the gate requires to be HEAD, against `base`) follow. `head` must
     descend from `base`; otherwise the single finding says so.
+
+    For a note `approved_by: run`, a run plan that existed at `base` and differs at
+    `head` is a finding (`changed_run_plans`): a run's plan is the operator's word on
+    what the run may approve, so it changes only between changes, never under one.
     """
     base_sha, head_sha = _require_commit(root, base), _require_commit(root, head)
     if _git(root, "merge-base", "--is-ancestor", base_sha, head_sha).returncode != 0:
@@ -2037,14 +2189,28 @@ def check_history(
             findings.append(
                 f"{sha[:7]} {old} (existed at the base and the change does not license it)"
             )
+    if change.approved_by == "run":
+        findings += [
+            f"{rel} (a run's plan may not change while a change it approves is built)"
+            for rel in changed_run_plans(root, base_sha, head_sha)
+        ]
     return findings + check_ids(root, base_sha)
 
 
 # Every outcome a sabotage-ledger entry may carry. `caught`, `test-added` and
 # `equivalent` (with a reason) are settled; `survived` (no kill test caught the edit)
 # and `unspecified` (the edit changed something observable that the specification
-# neither requires nor releases, §7.6) are not, and fail check 4.
-SABOTAGE_OUTCOMES = ("caught", "test-added", "equivalent", "survived", "unspecified")
+# neither requires nor releases, §7.6) are not, and fail check 4. `crashed` (the suite
+# failed before any test ran) judged nothing: it neither fails the check nor counts
+# as an entry for its chunk.
+SABOTAGE_OUTCOMES = (
+    "caught",
+    "test-added",
+    "equivalent",
+    "survived",
+    "unspecified",
+    "crashed",
+)
 
 
 def builds_nothing(delta: Delta, change: Change) -> bool:
@@ -2110,7 +2276,9 @@ def check_sabotage(root: Path, change: str, nothing_to_build: bool | None = None
     must not read as settled). A missing ledger yields the single string
     `sabotage.json missing` and an empty `entries` list the single string
     `sabotage.json has no entries`. Each chunk ticked in plan.md with no entry adds
-    `chunk <C> has no sabotage ledger entry`. A ledger that is not valid JSON, has no
+    `chunk <C> has no sabotage ledger entry`, and one whose every entry is `crashed`
+    adds `chunk <C> has only crashed sabotage entries` (a crashed edit ran no test, so
+    it is no finding itself and shows nothing about the chunk's tests). A ledger that is not valid JSON, has no
     `entries` list or holds a non-object entry is a configuration error (SddError).
 
     One exception: a plan with no chunks for a contract that builds nothing
@@ -2154,15 +2322,100 @@ def check_sabotage(root: Path, change: str, nothing_to_build: bool | None = None
     # A chunk is ticked only after its sabotage check, so a ticked chunk with no entry
     # was closed without one (or its entries were removed): nothing shows its tests bite.
     recorded = {str(e.get("chunk", "")) for e in entries}
+    judged = {str(e.get("chunk", "")) for e in entries if e.get("outcome") != "crashed"}
     for chunk, ticked in plan.chunks if plan else []:
         if ticked and chunk not in recorded:
             found.append(f"chunk {chunk} has no sabotage ledger entry")
+        elif ticked and chunk not in judged:
+            found.append(f"chunk {chunk} has only crashed sabotage entries")
     return found
+
+
+def _ledger_entries(root: Path, change: str) -> list[dict]:
+    """sabotage.json's entries for `change`, `[]` when the file is absent.
+
+    A file that is not valid JSON, has no `entries` list or holds a non-object entry
+    is a configuration error (SddError), as in `check_sabotage`.
+    """
+    path = _change_dir(root, change) / "sabotage.json"
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(_read_text(path))
+    except json.JSONDecodeError as exc:
+        raise SddError(f"invalid JSON in {path}: {exc}") from None
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise SddError(f"{path}: expected an object with an `entries` list of objects")
+    return entries
+
+
+def crashed_edits(root: Path, change: str) -> list[str]:
+    """The ledger's `crashed` entries as `<id> (chunk <C>)`, in file order.
+
+    For the gate to list: these edits judged nothing. They need no rerun for the
+    gate, which asks only that each ticked chunk has an entry that did run a test
+    (`check_sabotage`); the list tells the operator which behaviours went unjudged.
+    """
+    return [
+        f"{e.get('id', '?')} (chunk {e.get('chunk', '?')})"
+        for e in _ledger_entries(root, change)
+        if e.get("outcome") == "crashed"
+    ]
+
+
+def open_questions(root: Path, change: str) -> list[tuple[str, str]]:
+    """The ledger's `unspecified` entries as `(id, question)`, in file order.
+
+    A chunk's entries are committed when it closes, so `status` can show the
+    operator each question while the later chunks are still being built.
+    """
+    return [
+        (str(e.get("id", "?")), " ".join(str(e.get("question") or "").split()))
+        for e in _ledger_entries(root, change)
+        if e.get("outcome") == "unspecified"
+    ]
+
+
+def review_stands(root: Path, change: str) -> str:
+    """The head of the change's report when its cold review still stands, else ''.
+
+    It stands when the report says `pass` or `fail` (a blocked build never reached,
+    or never finished, its review), its `head:` is HEAD or an ancestor of HEAD, and
+    nothing outside `docs/sdd/` differs between that head and HEAD: the code and
+    tests the reviewer read are the code and tests of the change now. The build
+    workflow then leaves the review out of a run that merges nothing itself (one that
+    only records what an added left-open line releases, say).
+    """
+    report = _change_dir(root, change) / "report.md"
+    if not report.is_file():
+        return ""
+    meta = _frontmatter(_read_text(report))
+    head = meta.get("head", "")
+    if meta.get("status") not in ("pass", "fail") or not head:
+        return ""
+    resolved = _git(root, "rev-parse", "--verify", "--quiet", f"{head}^{{commit}}")
+    if resolved.returncode != 0:
+        return ""
+    head_sha = resolved.stdout.decode().strip()
+    if _git(root, "merge-base", "--is-ancestor", head_sha, "HEAD").returncode != 0:
+        return ""
+    for _status, paths in _name_status(root, head_sha, "HEAD"):
+        if any(not rel.startswith("docs/sdd/") for rel in paths):
+            return ""
+    return head_sha
 
 
 # ---------------------------------------------------------------------------
 # GATE
 # ---------------------------------------------------------------------------
+
+
+# What the gate says of the ledger's `crashed` entries, in its section and output.
+CRASHED_NOTE = (
+    "these judged nothing (the suite failed before any test ran); the gate needs no "
+    "rerun for them, since each ticked chunk must have an entry that ran a test"
+)
 
 
 @dataclass
@@ -2178,6 +2431,8 @@ class GateResult:
     head: str = ""  # full sha of HEAD the result was computed at
     # Test files the collection probe overwrote in turn; None when it did not run.
     probed: list[str] | None = None
+    # The ledger's `crashed` entries (`crashed_edits`): listed, never a finding.
+    crashed: list[str] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -2362,7 +2617,8 @@ def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
     contract's hash now (checked only for an approved note: a draft has no hash to
     compare; an approved note whose `approved_by` is not `operator` or `run`, which
     has no hash, or with no hash at all says so); `approved_by: run` on a
-    note listing other tests to change (a run may not grant that licence); the
+    note listing an old test its run plan did not name for it (`run_licensed_tests`:
+    a run grants no licence of its own); the
     contract is empty (no delta and no defect: nothing to build); no plan.md (the
     remaining checks need one); the plan was written against another contract; the
     plan has no chunks while the contract changes a criterion or names a defect
@@ -2391,8 +2647,18 @@ def _approved_state(root: Path, change: Change, delta: Delta) -> list[str]:
         found.append("the contract was edited after approval; approve it again with sdd:spec")
     if change.approved_by == "run" and change.other_tests:
         # The list licenses changing old tests that name no criterion; only the
-        # operator may grant that (design §7.7 step 4), so a run's approval cannot.
-        found.append("a run may not approve a change that lists other tests to change")
+        # operator may grant that (design §7.7 step 4). A run's approval stands
+        # for the paths the operator's run plan named for this change, and no other.
+        try:
+            licensed = run_licensed_tests(root, change.name, _require_base(root, change))
+        except SddError:
+            licensed = set()
+        beyond = [p for p in change.other_tests if p not in licensed]
+        if beyond:
+            found.append(
+                "a run may not approve a change that lists other tests to change beyond "
+                f"those its run plan named for it: {', '.join(beyond)}"
+            )
     if _empty(delta) and not change.defects:
         found.append(
             "the contract is empty: the change adds, modifies and removes no criterion "
@@ -2447,8 +2713,8 @@ def run_gate(
     licenses the history check, and names the
     criteria the collection probe checks (`touched_ids`). The probe (`probe_collection`)
     adds to the coverage check and runs only when the tests, coverage and integrity
-    checks found nothing: it costs a whole-suite run per file (batched for the change
-    `backfill`, whose delta is every derived criterion), it needs a passing test
+    checks found nothing: it is batched (a whole-suite run per round, then one per
+    file the rounds did not prove), it needs a passing test
     command so that a failure can only come from the overwritten file, and a clean tree
     so that the announced `git checkout` recovery loses nothing.
     """
@@ -2483,16 +2749,15 @@ def run_gate(
     if not (checks["tests"] or checks["coverage"] or checks["integrity"]):
         ids = touched_ids(delta, note)
         probed = list(probe_targets(root, cfg, ids))
-        # A backfill's delta adds every derived criterion, so it probes every test
-        # file naming one: batched, as verify-all is. Any other change probes a few,
-        # one at a time.
-        checks["coverage"] += probe_collection(
-            root, cfg, ids, announce, batched=note.name == BACKFILL
-        )
+        # Batched for every change, as verify-all is: one whole-suite run per file
+        # made the gate of a change with a slow suite take hours, and the batch
+        # falls back to one at a time for any file its output does not prove.
+        checks["coverage"] += probe_collection(root, cfg, ids, announce, batched=True)
     status = "pass" if not any(checks.values()) else "fail"
     # Record the resolved shas, not the ref names as passed: a branch name moves.
     changed = _changed_tests(root, cfg, base_sha, head_sha)
-    return GateResult(status, checks, changed, base_sha, head_sha, probed)
+    crashed = crashed_edits(root, change)
+    return GateResult(status, checks, changed, base_sha, head_sha, probed, crashed)
 
 
 def verify_all(root: Path, cfg: Config, announce=None) -> list[str]:
@@ -2549,6 +2814,10 @@ def _gate_section(result: GateResult) -> str:
         lines.extend(f"  - {p}" for p in result.probed)
     else:
         lines.append("- probed test files: none")
+    if result.crashed:
+        # Only when there are some, so a ledger without any reads as before.
+        lines.append(f"- crashed sabotage edits: {CRASHED_NOTE}")
+        lines.extend(f"  - {c}" for c in result.crashed)
     return "\n".join(lines) + "\n"
 
 
@@ -2617,6 +2886,135 @@ def _update_report(
         body += "\n" + "\n".join(tail).rstrip("\n") + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body, encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# The build workflow's input, from disk
+# ---------------------------------------------------------------------------
+
+# The indented lines under a chunk line of plan.md, and the key each fills.
+_CHUNK_FIELDS = {"AC": "acs", "Interface": "interface", "Paths": "paths", "Depends on": "dependsOn"}
+_CHUNK_FIELD_RE = re.compile(r"^[ \t]+(AC|Interface|Paths|Depends on):[ \t]*(.*)$")
+_CHUNK_TITLE_RE = re.compile(r"^- \[[ xX]\] \*\*C\d+\*\*\s*(?:[—–-]\s*)?(.*)$")
+
+
+def _plan_chunks(text: str) -> list[dict]:
+    """The chunks of a plan.md as the build workflow takes them.
+
+    Each is `{id, title, acs, interface, paths, dependsOn, done}`: the lists split on
+    commas with backticks removed (`none` is the empty list), `interface` the text as
+    written, `done` whether the chunk is ticked. An indented line under a field that
+    starts no field of its own continues that field (a wrapped interface).
+    """
+    chunks: list[dict] = []
+    field = None
+    for line in text.splitlines():
+        head = _CHUNK_RE.match(line)
+        if head:
+            title = _CHUNK_TITLE_RE.match(line)
+            chunks.append({
+                "id": head.group(2), "title": title.group(1).strip() if title else "",
+                "acs": "", "interface": "", "paths": "", "dependsOn": "",
+                "done": head.group(1) != " ",
+            })
+            field = None
+            continue
+        if not chunks:
+            continue
+        named = _CHUNK_FIELD_RE.match(line)
+        if named:
+            field = _CHUNK_FIELDS[named.group(1)]
+            chunks[-1][field] = named.group(2).strip()
+        elif field and line[:1] in (" ", "\t") and line.strip():
+            chunks[-1][field] += " " + line.strip()
+        else:
+            field = None
+    for chunk in chunks:
+        for key in ("acs", "paths", "dependsOn"):
+            items = [i.strip().strip("`").strip() for i in chunk[key].split(",")]
+            chunk[key] = [i for i in items if i and i.lower() != "none"]
+    return chunks
+
+
+def build_input(root: Path, change: str, plugin_root: Path) -> dict:
+    """The `args` of the `sdd:build` workflow for `change`, read from disk.
+
+    What the build skill used to put together by hand on every launch and resume:
+    `base` (the note's, as a full sha), `head` (HEAD), the `contract` (the delta from
+    the base to the working tree in the workflow's key names, plus `defects` as
+    `{id, detail}` per item under the note's `## Defects`), the `ledger`
+    (sabotage.json's entries, `[]` when it is absent), the three commands of the
+    config, `pluginRoot`, `chunks` (`None` with no plan.md, else `_plan_chunks`), and
+    `reviewed` (`review_stands`: the head of an earlier report whose review covers
+    the code as it is now, or `""`).
+
+    When the plan was written against another contract than the note now holds, the
+    plan is kept for an additive amendment (`amendment`): `amend` then carries
+    the criteria added since, as `{id, text}`. It is kept too for a scoped one: `amend`
+    then also carries `redo` (the chunks to plan again) and `cover` (the criteria the
+    appended chunks must cover), and the ledger is passed without the entries of the
+    `redo` chunks, which the amend commit removes. Any other amendment is SddError: the
+    operator decides on a re-plan, which removes plan.md, and this is then called
+    again. Nothing here judges whether the change may be built (approved, clean
+    tree, no unfinished work): those refusals are the skill's, made first.
+    """
+    cfg = load_config(root)
+    note = load_change(root, change)
+    base_sha = _require_base(root, note)
+    delta = compute_delta(root, base_sha)
+    contract = json.loads(delta_json(delta))
+    for key in ("added", "removed", "left_open_added", "left_open_removed"):
+        contract.setdefault(key, [])
+    note_path = _change_dir(root, change) / "change.md"
+    defects = []
+    for item in _list_items(_read_text(note_path), "Defects", note_path):
+        found = TOKEN_RE.search(item)
+        if found:  # load_change has already refused an item naming none or several
+            defects.append({"id": found.group(0), "detail": item})
+    args: dict = {
+        "change": change,
+        "base": base_sha,
+        "head": _require_commit(root, "HEAD"),
+        "contract": {
+            "added": contract["added"],
+            "modified": contract["modified"],
+            "removed": contract["removed"],
+            "leftOpenAdded": [{"area": a, "line": ln} for a, ln in contract["left_open_added"]],
+            "leftOpenRemoved": [
+                {"area": a, "line": ln} for a, ln in contract["left_open_removed"]
+            ],
+            "defects": defects,
+        },
+        "ledger": [],
+        "testCommand": cfg.test_command,
+        "mutationCommand": cfg.mutation_command,
+        "focusedTestCommand": cfg.focused_test_command,
+        "pluginRoot": str(plugin_root),
+        "chunks": None,
+        "reviewed": review_stands(root, change),
+    }
+    args["ledger"] = _ledger_entries(root, change)
+    plan_path = _change_dir(root, change) / "plan.md"
+    if plan_path.exists():
+        text = _read_text(plan_path)
+        args["chunks"] = _plan_chunks(text)
+        if _frontmatter(text).get("contract_sha256", "") != note.contract_sha256:
+            grown = amendment(root, change)
+            if not grown["additive"] and not grown["scoped"]:
+                raise SddError(
+                    f"change {change!r}: plan.md was written for another contract and the "
+                    "amendment since is neither additive nor scoped to some chunks; the "
+                    "operator decides on a re-plan (see sdd:build)"
+                )
+            texts = {c.id: c.text for c in delta.added}
+            args["amend"] = {"added": [{"id": i, "text": texts[i]} for i in grown["added"]]}
+            if grown["scoped"]:
+                args["amend"]["redo"] = grown["redo"]
+                args["amend"]["cover"] = grown["cover"]
+                args["ledger"] = [
+                    e for e in args["ledger"] if e.get("chunk") not in grown["redo"]
+                ]
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -2711,8 +3109,8 @@ def _build_parser() -> argparse.ArgumentParser:
     gate = sub.add_parser(
         "gate",
         help="run all four checks, write report.md, exit 0 only on pass "
-        "(the probe is batched for the change backfill, over the test files naming a "
-        "derived criterion)",
+        "(the probe is batched, over the test files naming a criterion the change "
+        "touched)",
     )
     gate.add_argument("change")
     gate.add_argument(
@@ -2725,6 +3123,12 @@ def _build_parser() -> argparse.ArgumentParser:
     unfinished.add_argument(
         "--base", help="the note's base: or an ancestor of it (default: the note's base:)"
     )
+    sub.add_parser(
+        "history", help="print the gate's history findings for the change's commits so far"
+    ).add_argument("change")
+    sub.add_parser(
+        "build-input", help="print the sdd:build workflow's args for the change as JSON"
+    ).add_argument("change")
     sub.add_parser(
         "clear-worktrees",
         help="remove the clean worktrees finished workflow agents left under "
@@ -2757,6 +3161,10 @@ def _print_status(root: Path, change: str | None) -> None:
     for name in list_changes(root):
         try:
             print(f"{name}\t{change_phase(root, name)}")
+            # Each question the sabotage check has recorded so far, so the operator
+            # can think an answer over while the rest of the change builds.
+            for entry_id, question in open_questions(root, name):
+                print(f"question\t{name}\t{entry_id}\t{question}")
         except SddError as exc:
             print(f"{name}\terror: {exc}")
     for run in list_runs(root):
@@ -2798,6 +3206,20 @@ def main(argv: list[str] | None = None) -> int:
             print(contract_hash(args.root, args.change))
         elif args.command == "amendment":
             print(json.dumps(amendment(args.root, args.change), sort_keys=True))
+        elif args.command == "history":
+            note = load_change(args.root, args.change)
+            base_sha = _require_base(args.root, note)
+            found = check_history(
+                args.root, cfg, note, base_sha, _require_commit(args.root, "HEAD"),
+                compute_delta(args.root, base_sha),
+            )
+            for line in found:
+                print(line)
+            return 1 if found else 0
+        elif args.command == "build-input":
+            # The plugin's directory is where this file is installed: tools/ sits in it.
+            plugin_root = Path(__file__).resolve().parent.parent
+            print(json.dumps(build_input(args.root, args.change, plugin_root), indent=2))
         elif args.command == "coverage":
             found = check_coverage(args.root, cfg, load_system_spec(args.root))
             for line in found:
@@ -2846,6 +3268,8 @@ def main(argv: list[str] | None = None) -> int:
             write_gate(args.root, args.change, result)
             for name, findings in result.checks.items():
                 print(f"{name}: {'pass' if not findings else f'FAIL ({len(findings)})'}")
+            if result.crashed:
+                print(f"crashed sabotage edits: {len(result.crashed)}; {CRASHED_NOTE}")
             # The report's own status is the authority: a recorded block outranks a pass.
             written = report_status(args.root, args.change)
             if result.status == "pass" and written != "pass":

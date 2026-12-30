@@ -189,24 +189,43 @@ def approve(repo: Path, name: str, by: str = "operator") -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
-def write_run(repo: Path, name: str, changes: list[str], status: str = "approved") -> Path:
-    """Write docs/sdd/runs/<name>/plan.md listing `changes` in build order; base is HEAD."""
-    rows = "".join(
-        f"| {c} | scope of {c} | request.md | {changes[i - 1] if i else 'none'} |\n"
-        for i, c in enumerate(changes)
-    )
+def write_run(
+    repo: Path, name: str, changes: list[str], status: str = "approved",
+    other_tests: dict[str, str] | None = None,
+) -> Path:
+    """Write docs/sdd/runs/<name>/plan.md listing `changes` in build order; base is HEAD.
+
+    `other_tests` maps a change to its `Other tests` cell as written; given, the table
+    has that column (`none` for a change it does not name).
+    """
+    def row(i: int, c: str) -> str:
+        cells = [c, f"scope of {c}", "request.md", changes[i - 1] if i else "none"]
+        if other_tests is not None:
+            cells.append(other_tests.get(c, "none"))
+        return "| " + " | ".join(cells) + " |\n"
+
+    titles = ["Change", "Scope", "Source", "Depends on"]
+    if other_tests is not None:
+        titles.append("Other tests")
+    rows = "".join(row(i, c) for i, c in enumerate(changes))
     text = (
         f"---\nrun: {name}\nstatus: {status}\nbase: {git(repo, 'rev-parse', 'HEAD')}\n---\n\n"
         f"# {name}\n\nSource: request.md\n\n"
-        "| Change | Scope | Source | Depends on |\n|---|---|---|---|\n" + rows
+        "| " + " | ".join(titles) + " |\n|" + "---|" * len(titles) + "\n" + rows
     )
     return _write(repo, f"docs/sdd/runs/{name}/plan.md", text)
 
 
 def write_plan(
-    repo: Path, change: str, chunks: int = 2, ticked: int = 0, contract_sha: str | None = None
+    repo: Path, change: str, chunks: int = 2, ticked: int | list[int] = 0,
+    contract_sha: str | None = None, acs: list[str] | None = None,
+    depends: list[str] | None = None,
 ) -> Path:
-    """Write docs/sdd/changes/<change>/plan.md; the first `ticked` chunks are checked off.
+    """Write docs/sdd/changes/<change>/plan.md; the first `ticked` chunks are checked off
+    (or, given a list, the chunks with those numbers).
+
+    `acs` gives each chunk's `AC:` line and `depends` its `Depends on:` line, in chunk
+    order; by default chunk n names `AC-<change>-<n>` and depends on the one before.
 
     `contract_sha=None` copies the `contract_sha256:` recorded in the change's note (so
     the note must exist); base is HEAD.
@@ -221,11 +240,13 @@ def write_plan(
     base = git(repo, "rev-parse", "HEAD")
     body = []
     for n in range(1, chunks + 1):
-        mark = "x" if n <= ticked else " "
-        dep = "none" if n == 1 else f"C{n - 1}"
+        done = n in ticked if isinstance(ticked, list) else n <= ticked
+        mark = "x" if done else " "
+        dep = depends[n - 1] if depends else ("none" if n == 1 else f"C{n - 1}")
+        ac = acs[n - 1] if acs else f"AC-{change}-{n}"
         body.append(
             f"- [{mark}] **C{n}** — Chunk {n}\n"
-            f"  AC: AC-{change}-{n}\n"
+            f"  AC: {ac}\n"
             f"  Interface: none\n"
             f"  Paths: src/c{n}.py, tests/test_c{n}.py\n"
             f"  Depends on: {dep}"

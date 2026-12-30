@@ -118,13 +118,15 @@ class SkillShapeTest(unittest.TestCase):
                 self.assertLess(para.index(label), para.index("contract-hash"))
                 self.assertIn("covers the label", para)
 
-    def test_build_args_match_what_build_js_reads(self):
-        # Every key build.js requires is passed; every key passed is one build.js
-        # reads. Optional keys (those with a default) may be omitted.
-        required, optional = workflow_arg_keys("build")
-        passed = skill_arg_keys("build")
-        self.assertLessEqual(required, passed, f"missing {required - passed}")
-        self.assertLessEqual(passed, required | optional, f"unread {passed - required - optional}")
+    def test_build_skill_launches_with_what_build_input_prints(self):
+        # The args are read from disk by the checker, on a first launch and on a
+        # resume alike, and passed on whole (tests/test_sddcheck_build_input.py
+        # holds its keys against what build.js reads).
+        flat = " ".join(skill_text("build").split())
+        self.assertIn('sddcheck.py" build-input <change>', flat)
+        self.assertIn("Pass that object unchanged, on a first launch and on every resume", flat)
+        self.assertIn("never put it together by hand", flat)
+        self.assertIn('Workflow {name: "sdd:build", args: <the JSON build-input printed>}', flat)
 
     def test_build_skill_refuses_before_it_replans(self):
         # The re-plan is the only pre-launch step that changes the repository; it
@@ -149,10 +151,10 @@ class SkillShapeTest(unittest.TestCase):
     def test_build_skill_passes_the_contract_from_the_delta(self):
         # The contract is `sddcheck.py delta` plus the note's defects (design §7.3);
         # the starting ledger is passed on every launch (build.js requires it).
-        text = skill_text("build")
-        self.assertIn('sddcheck.py" delta <change>', text)
-        self.assertIn("## Defects", text)
-        self.assertLessEqual({"contract", "ledger"}, skill_arg_keys("build"))
+        launching = skill_text("build").split("## Launching")[1].split("## After it returns")[0]
+        flat = " ".join(launching.split())
+        self.assertIn("`contract` (the delta, plus the note's `## Defects`)", flat)
+        self.assertIn("the `ledger` (`sabotage.json`'s entries)", flat)
 
     def test_build_skill_amends_an_additive_amendment_and_replans_otherwise(self):
         # Design §7.6: an additive amendment launches with `amend`; any other
@@ -160,9 +162,23 @@ class SkillShapeTest(unittest.TestCase):
         text = skill_text("build")
         flat = " ".join(text.split())
         self.assertIn('sddcheck.py" amendment <change>', text)
-        self.assertIn("amend", skill_arg_keys("build"))
+        self.assertIn("for an additive amendment, `amend`", flat)
         self.assertLess(text.index('sddcheck.py" amendment'), text.index("git rm"))
-        self.assertIn("Otherwise ask whether to re-plan", flat)
+        self.assertIn("and ask whether to re-plan", flat)
+
+    def test_build_says_questions_early_and_keeps_a_review_that_still_stands(self):
+        text = (PLUGIN / "skills/build/SKILL.md").read_text()
+        # Questions are on disk as each chunk closes; the operator is told where.
+        self.assertIn("**While it builds**", text)
+        self.assertIn("`question` lines", text)
+        self.assertIn("amended only once the build has returned", text)
+        # A review not run again is carried over from the old report, read first.
+        self.assertIn("`review.kept`", text)
+        self.assertIn("first Read the old report", text)
+        # Crashed edits are listed apart and never called survivors.
+        self.assertIn("apart the `crashed` ones", text)
+        status = (PLUGIN / "skills/status/SKILL.md").read_text()
+        self.assertIn("`question\\t<change>\\t<entry id>\\t<question>`", status)
 
     def test_build_report_lists_unspecified_behaviour_between_sabotage_and_review(self):
         text = skill_text("build")
@@ -190,6 +206,60 @@ class SkillShapeTest(unittest.TestCase):
             self.assertIn('sddcheck.py" clear-worktrees', flat, name)
             self.assertIn("Never while a workflow is running", flat, name)
             self.assertIn("remove none it reports `kept`", flat, name)
+
+    def test_run_skill_says_how_a_draft_written_ahead_joins_the_line(self):
+        # Merged with the change before it, it fails that gate's history check
+        # for good, which was found only after a whole build.
+        flat = " ".join(skill_text("run").split())
+        self.assertIn("A draft written ahead elsewhere", flat)
+        self.assertIn("(a cherry-pick), never merged with it", flat)
+
+    def test_build_skill_asks_for_the_history_findings_before_it_launches(self):
+        # A merge the gate refuses for good is otherwise found after the whole build.
+        text = skill_text("build")
+        flat = " ".join(text.split())
+        self.assertIn('sddcheck.py" history <change>', flat)
+        self.assertLess(text.index('sddcheck.py" history'), text.index("## Launching"))
+        self.assertIn("never by you", paragraph_with(text, 'sddcheck.py" history'))
+
+    def test_a_block_naming_several_chunks_is_reported_and_answered_whole(self):
+        # A blocked chunk is parked and the build goes on, so the result may name
+        # several: leaving one out of the report costs another whole build.
+        build = " ".join(skill_text("build").split())
+        self.assertIn("the result's `blocked` and then every other entry of `parked`", build)
+        self.assertIn("then the `waiting` chunks", build)
+        run = " ".join(skill_text("run").split())
+        self.assertIn("go on only if these rules settle every one, in one amendment; else pause", run)
+
+    def test_a_scoped_amendment_keeps_the_plan_without_asking(self):
+        # Hours of built chunks are lost only when nothing else is possible, and
+        # then only on the operator's word.
+        build = " ".join(skill_text("build").split())
+        self.assertIn('On `"scoped": true` it is kept too, without asking', build)
+        self.assertIn("Otherwise (both false) nothing built can be kept", build)
+        self.assertLess(build.index('"scoped": true'), build.index("git rm"))
+
+    def test_an_approved_run_plan_is_amended_only_between_two_changes(self):
+        spec = " ".join(skill_text("spec").split())
+        self.assertIn("**Amending an approved run plan** is the operator's alone, and only between two changes", spec)
+        self.assertIn("the last one built has passed its gate and the next has no note yet", spec)
+        run = " ".join(skill_text("run").split())
+        self.assertIn("never edit an approved run plan yourself", run)
+
+    def test_a_go_ahead_block_is_the_operators_to_lift(self):
+        # The plan is committed and resuming builds it, so a resume the operator
+        # did not ask for would be the go-ahead given by the wrong party.
+        build = " ".join(skill_text("build").split())
+        self.assertIn("`go-ahead`, the plan is committed and nothing is built", build)
+        self.assertIn("only on the operator's clear yes run `sdd:build` again", build)
+        run = " ".join(skill_text("run").split())
+        self.assertIn("`go-ahead` (the plan needs something only the operator can allow: never resume it yourself)", run)
+
+    def test_build_skill_runs_no_gate_on_a_blocked_build(self):
+        # A blocked build cannot pass; the gate would run the whole suite to say so.
+        flat = " ".join(skill_text("build").split())
+        self.assertIn("Run the gate, unless the run blocked", flat)
+        self.assertIn("write `Not run: the build blocked.` under `## Gate`", flat)
 
     def test_build_skill_measures_from_the_notes_base(self):
         # The gate and unfinished take the base from the note; a `--base` that
@@ -634,7 +704,7 @@ class SkillShapeTest(unittest.TestCase):
         # the build skill; otherwise the workflow never sees it.
         self.assertIn("focused_test_command", skill_text("spec"))
         self.assertIn("focused_test_command", skill_text("migrate"))
-        self.assertIn('focusedTestCommand: "<focused_test_command', skill_text("build"))
+        self.assertIn("the config's commands", skill_text("build"))
 
     def test_spec_skill_amends_from_draft(self):
         # A passed change's pass is judged at its report's head while the note on disk
@@ -710,10 +780,12 @@ class SkillShapeTest(unittest.TestCase):
 
     def test_run_skill_self_approves_only_within_the_plan(self):
         # Design §7.7 step 2.4 and §7.5 check 3: a run never approves a change that
-        # uses `## Other tests that change`, nor one adding an unplanned left-open line.
+        # lists an old test its plan did not name, nor one adding an unplanned
+        # left-open line.
         text = skill_text("run")
         approval = " ".join(paragraph_with(text, "approved_by: run").split())
-        self.assertIn("`## Other tests that change` is `None.`", approval)
+        self.assertIn("lists only paths the plan named in this change's `Other tests` cell", approval)
+        self.assertIn("never edit an approved run plan yourself", approval)
         self.assertIn("no `## Left open on purpose` line the plan did not name", approval)
         self.assertIn("only criteria the plan named", approval)
         self.assertIn("no question under the ask rule is open", approval)
@@ -745,7 +817,9 @@ class SkillShapeTest(unittest.TestCase):
         # §7.6), and an `unfinished` refusal or any exit 2 is a pause.
         build = " ".join(paragraph_with(skill_text("run"), "**Build and gate**").split())
         self.assertIn("re-plan", build)
-        self.assertIn("answers yes", build)
+        # A full re-plan discards every chunk built: never the run's to accept.
+        self.assertIn("neither additive nor scoped), pause", build)
+        self.assertNotIn("answers yes", build)
         self.assertIn("`unfinished`", build)
         self.assertIn("exit 2", build)
 

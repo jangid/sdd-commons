@@ -1,6 +1,6 @@
 # sdd-commons
 
-Spec-Driven Development for Claude Code, packaged as the `sdd` plugin (2.0.0).
+Spec-Driven Development for Claude Code, packaged as the `sdd` plugin (2.1.0).
 
 ## What it is
 
@@ -90,11 +90,22 @@ changes are made against it.
   left-open line, the note or its base changed after approval. `/sdd:build` refuses until
   `/sdd:spec` shows you the edit and you approve again. To amend an approved
   change on purpose, `/sdd:spec` first sets its note back to `status: draft`.
-  An amendment that only adds criteria or left-open lines extends the plan and
-  keeps the finished chunks; any other amendment re-plans.
-- **`blocked`**: the workflow stopped on something an unattended build may not
-  settle, and rewound the branch to before the unfinished chunk. The
-  `## Blocked` section gives the kind:
+  An amendment that only adds criteria, left-open lines or paths under
+  `## Other tests that change` extends the plan and keeps the finished chunks.
+  An amendment that rewords, modifies, removes or withdraws criteria, or adds
+  or drops a defect, is scoped: only the chunks naming those criteria, and the
+  chunks depending on them, are planned again; every other finished chunk
+  keeps its tick and its sabotage entries. A full re-plan, which costs every
+  chunk and is asked about first, is left for three cases: a left-open line
+  removed or an old test's licence withdrawn (neither belongs to one chunk), a
+  criterion withdrawn after its chunk was built, and an amendment that touches
+  every finished chunk. What a new left-open line settles in the
+  sabotage ledger is recorded as soon as the build resumes, before any chunk.
+- **`blocked`**: the workflow met something an unattended build may not
+  settle. It rewound the branch to before that chunk, parked it, and built the
+  chunks that do not depend on it, so `## Blocked` may list several chunks:
+  settle them in one amendment. A dead agent, or a rewind that failed, stops
+  the build at once. For each, the section gives the kind:
   - `spec`: the specification is silent or ambiguous; its question is in the
     detail. Amend with `/sdd:spec`, approve again, re-run `/sdd:build`.
   - `plan`: the plan cannot be carried out as written; the detail says whether
@@ -108,10 +119,17 @@ changes are made against it.
     chunk changed no source the saboteur could edit: check its `Paths:` line,
     and re-plan if it is not a real chunk) and "no planted edit ran the tests"
     (every edit crashed the suite before any test ran: make the test command
-    tolerate an edited module, or re-run for a fresh sample). A tests-only chunk
+    tolerate an edited module, or re-run for a fresh sample; when only some
+    crash, each is recorded `crashed` in the ledger and listed in the report
+    and by the gate, which fails on none). A tests-only chunk
     whose `Paths:` names no source blocks as `plan` instead.
   - `agent-died`: an agent returned nothing (often a permission prompt nobody
     answered). Fix the cause and re-run.
+  - `go-ahead`: the planner found that a chunk needs something only you can
+    allow (an image, tool or data set no project file declares, a paid or
+    external service, a credential). The plan is committed and nothing is
+    built. Running `/sdd:build` again is your go-ahead; a run never gives it.
+    Nothing in a build can pause mid-chunk, so this is asked once, up front.
 - **`fail`**: the workflow finished but the gate did not pass; its findings are
   in `## Gate`. A gate failure is not repaired automatically.
   - **Unspecified behaviour** (check 4): a planted edit changed something a
@@ -120,6 +138,11 @@ changes are made against it.
     poses. Answer it through `/sdd:spec`: a new criterion, or a line under the
     area's `## Left open on purpose`. Approve again and re-run `/sdd:build`; it
     builds what the answer added and re-classifies the open entries.
+    You need not wait for the report to see them: the build's progress names
+    each question as its chunk closes, and `/sdd:status` lists those recorded
+    so far, so an answer can be thought over while the rest builds. When the
+    answers build nothing (left-open lines only), the relaunch only records
+    them: the cold review of the unchanged code is kept, not run again.
     The two answers cost differently. A left-open line builds nothing. A
     criterion becomes a chunk, and where it asks for new code that code gets
     planted edits of its own, which can raise further questions; choose it when
@@ -163,7 +186,7 @@ focused_test_command = "pytest {files}"
 ```
 
 The sabotage runs then use it over the change's own test files. Merges,
-repairs and the gate, including its per-file probe, still use the whole
+repairs and the gate, including its probe, still use the whole
 `test_command`. An edit only an unrelated test would have noticed is reported
 as not caught, so the build may add a test the whole suite did not need; it
 never hides a gap. Left empty, nothing changes.
@@ -197,10 +220,11 @@ run. Then, one change after another, each on a branch stacked on the one
 before, it drafts the change as `/sdd:spec` would, has the reviewer cold-check
 the edit once, approves it itself (`approved_by: run`) only when the edit stays
 within what the plan named (its defects included: the plan's `Defects` column
-names, per change, the criteria it may fix as defects; a change listing other
-tests to change is always yours to approve), and builds and gates it as
+names, per change, the criteria it may fix as defects, and its `Other tests`
+column the old tests it may alter; a change listing any other old test is
+yours to approve), and builds and gates it as
 `/sdd:build` does. The gate checks only that a note marked `approved_by: run`
-lists no other tests; the label is inside the contract hash, so after a note
+lists no old test beyond those its run plan named for it; the label is inside the contract hash, so after a note
 is relabelled the gate refuses the change until it is approved again (a change
 not yet passed reads `approval-stale`). That a run's defects are ones its
 plan named rests on the `sdd:run` skill, not the gate.
@@ -279,10 +303,10 @@ It also checks it is reading an approved change whose contract hash is current,
 with a current, fully ticked plan, and briefly overwrites each test file naming
 a criterion the change added or modified, or one a defect names (restoring it
 byte for byte), to prove
-the test command reads it: the command must then fail. It does this one file at
-a time, one whole-suite run each, except for the change `backfill`, whose probe
-covers every test file naming a derived criterion and is batched as
-`verify-all`'s is (below).
+the test command reads it: the command must then fail. The probe is batched
+as `verify-all`'s is (below), so it usually costs one whole-suite run, not one
+per file; for the change `backfill` it covers every test file naming a derived
+criterion.
 
 On the default branch, or on a schedule, run:
 
@@ -297,12 +321,18 @@ overwrites all of them at once, each with an unparseable line carrying a token
 of its own, and runs the test command; when the command fails, each file whose
 token appears in its output is proven read and restored. It repeats with the
 files not yet proven (many runners stop at the first error) until a round proves
-none, then probes those left one at a time as the gate does. How many runs that
+none, then probes those left one at a time. How many runs that
 takes depends on the runner: one when it reports every unparseable file with its
 offending line, one per file plus one when it reports none or stops at the
 first error, and never more. The other
 subcommands (`status`, `delta`, `contract-hash`, `amendment`, `coverage`,
-`test-integrity`, `sabotage`, `unfinished`) are listed by `--help`. CI runs
+`test-integrity`, `sabotage`, `unfinished`, `history`, `build-input`,
+`clear-worktrees`) are listed by `--help`. `history <change>` prints what the
+gate's history check finds in the commits so far and runs no test: `/sdd:build`
+asks it before launching, so a merge the gate refuses is found before the
+build, not after. `build-input <change>` prints the build workflow's
+arguments from disk, so a resume is one launch with nothing put together by
+hand. CI runs
 checks only; it does not run agents. A command that only lints or type-checks
 the test globs would also fail on an overwritten file, so the probe proves a
 file is read, not that its tests run (a known limit).
@@ -370,14 +400,23 @@ is what enforces the rule.
   approving again; whether such a merge should be exempt is an open decision.
   Runs avoid all of this by stacking.
 - That a run's `## Defects` entries are ones its plan named rests on the
-  `sdd:run` skill, not the gate (the gate fails only a note marked
-  `approved_by: run` that lists other tests to change).
+  `sdd:run` skill, not the gate. The gate does fail a note marked
+  `approved_by: run` that lists an old test its run plan did not name for it,
+  reading the plan as it stood at the change's base, and any run-approved
+  change under which a run plan changed.
 - Any edit to `.sdd/config.toml` after a change's base fails the gate, adding
   `focused_test_command` included, and inside a backfill the base cannot move
   forward past the derived areas (they are its delta). Set the commands before
   the base (for a migration, in `/sdd:migrate`'s first step); otherwise the
   config edit has to be placed before the base by rewriting the branch.
 - A run stops at its first pause, whatever the later changes depend on.
+- A chunk planned again after a scoped amendment keeps its earlier code and
+  tests on the branch; the chunk appended for it changes them. Its dependants
+  are planned again with it, whether or not their interface changed.
+- A run plan may change only between two changes. The gate fails a
+  run-approved change under which a run plan changed, but it cannot tell who
+  made an edit that lies between changes: that it is the operator's rests on
+  the skills.
 - `verify-all` is not part of the gate; schedule it in CI.
 - A backfill annotation line added inside a multi-line string literal is not
   detected: it changes that string.
@@ -385,7 +424,7 @@ is what enforces the rule.
   repository root.
 - Expected-failure markers in a backfill rest on the merge agent's report of
   which markers the area's tests added.
-- The batched probe (a backfill's gate, `verify-all`) takes a file's token in
+- The batched probe (every gate, `verify-all`) takes a file's token in
   the output of a failing run as proof that the command reads it. Anything in
   the test command that prints a file's content without failing on it (a `cat`,
   a verbose log, a report-only linter stage, a runner that only warns) gets that
@@ -396,8 +435,9 @@ is what enforces the rule.
 - A gate failure on coverage is not repaired automatically.
 - A re-plan of one chunk during a build cannot change its `Depends on:` line
   (waves are fixed when the build starts), and an additive amendment only
-  appends chunks. Only a full re-plan (the operator removes `plan.md`) can
-  change dependencies.
+  appends chunks (a scoped one also deletes the chunks it plans again). Only
+  a full re-plan (the operator removes `plan.md`) can change the dependencies
+  of a chunk that stands.
 - A full re-plan discards the earlier sabotage ledger, its open `unspecified`
   entries included: their questions go unasked unless the new build's
   sabotage finds them again.

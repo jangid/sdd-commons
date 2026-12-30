@@ -50,7 +50,7 @@ one could mint the same id for a different criterion.
 
 The run needs an approved `docs/sdd/runs/<run>/plan.md`: frontmatter
 `run: <run>`, `status: approved`, `base:`, and its `| Change | Scope | Source |
-Depends on | Defects |` table in build order. Given an input document, not a run
+Depends on | Defects | Other tests |` table in build order. Given an input document, not a run
 name, write and approve the plan as `sdd:spec` says under "When the input holds
 more than one change" (the branch `<run>`, any set-up, `docs(<run>): plan run`),
 not specing the first change by hand. Only the operator's clear yes approves a
@@ -81,7 +81,10 @@ Each change starts only after the one before it has reached `pass`.
    the tip of the last change that passed if it does not exist. The first
    change's branch starts at the plan's commit on the branch `<run>`; `sdd:spec`
    may already have created it there, in which case switch to it. Changes are
-   stacked in one line.
+   stacked in one line. A draft written ahead elsewhere while the change
+   before it built is put on that change's tip as commits of its own (a
+   cherry-pick), never merged with it: the gate refuses for good a merge whose
+   parent does not descend from the change's `base:`.
 2. **Draft** the change as `sdd:spec` would, within the plan's heading for it,
    `base:` the commit the branch left from. Follow `sdd:spec`'s sections "The
    change note" and "Editing the specification". Answer each question under the
@@ -99,8 +102,11 @@ Each change starts only after the one before it has reached `pass`.
    as a defect for this change (in its row's `Defects` cell), since a defect
    licenses changing the tests that name it; no question under the ask rule is
    open; the cold check's findings were resolved without changing what the
-   plan intended; `## Other tests that change` is `None.` (the gate fails a
-   run's approval of a change that lists any). Otherwise pause. When they
+   plan intended; `## Other tests that change` lists only paths the plan named
+   in this change's `Other tests` cell, else `None.` (the gate fails a run's
+   approval of any other, reading the plan as it stood at the change's
+   `base:`; never edit an approved run plan yourself: the gate fails a change
+   under which it changed). Otherwise pause. When they
    hold, approve as
    `sdd:spec`'s "Approval" says, `base:` already written and unmoved (the hash
    covers it): set `status: approved` and `approved_by: run` first (the hash
@@ -109,23 +115,26 @@ Each change starts only after the one before it has reached `pass`.
    prints as `contract_sha256: <hex>`, and commit the area files, index and
    note by name as `docs(<change>): approve`.
 5. **Build and gate** exactly as `sdd:build` does: invoke it for the change
-   (it launches the `sdd:build` workflow by name, with `ledger` on every
-   launch; only if the named launch is refused, it Reads
+   (it launches the `sdd:build` workflow by name with the args `build-input`
+   prints; only if the named launch is refused, it Reads
    `${CLAUDE_PLUGIN_ROOT}/workflows/build.js` and passes its text as `script`;
    it writes the report, runs the gate and commits). Where it would ask
-   whether to re-plan, the run answers yes (any amendment that is not additive
-   re-plans); an `unfinished` refusal, or exit 2 from any check, is a pause that
+   whether to re-plan (an amendment neither additive nor scoped), pause: a full
+   re-plan discards every chunk built, which is the operator's to accept; an `unfinished` refusal, or exit 2 from any check, is a pause that
    relays its message. `pass`: go straight on to the next change in this same
    invocation, without waiting for the operator; if a further
    workflow launch is refused, stop and tell the operator to run `sdd:run <run>`.
-6. **On `blocked`**, by the report's `## Blocked` kind: a `spec` question, and
+6. **On `blocked`**, by the report's `## Blocked` kind (with several parked
+   chunks, go on only if these rules settle every one, in one amendment; else
+   pause): a `spec` question, and
    on **`fail`** each `unspecified` entry, goes to the ask rule; an answer the
    run may give is an amendment as `sdd:spec`'s "Amending an approved change"
    says (the note back to draft first; for an entry, a new criterion or a
    `## Left open on purpose` line), approved again under 3.4, then built (3.5,
    which re-classifies entries); else pause. `attempts` and `agent-died` are
    retried once, then pause (an earlier `chore(<change>): gate` commit blocked
-   with either kind spends the retry). `integrity`, `plan`, anything else, and
+   with either kind spends the retry). `integrity`, `plan`, `go-ahead` (the plan needs something only the operator
+   can allow: never resume it yourself), anything else, and
    any other `fail` (failing tests, a surviving sabotage edit, coverage): pause;
    marking an edit `equivalent` is the operator's alone.
 

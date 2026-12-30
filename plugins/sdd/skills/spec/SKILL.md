@@ -56,12 +56,15 @@ scope, the parts of the source each covers, what it depends on) and ask the
 operator to confirm or change the list. Write `docs/sdd/runs/<run>/plan.md`:
 frontmatter `run: <run>`, `status: draft`, `base: <sha>`; the source's path
 (offer to copy one from outside the repository in); a table
-`| Change | Scope | Source | Depends on | Defects |`; under a heading per change the
+`| Change | Scope | Source | Depends on | Defects | Other tests |`; under a heading per change the
 criteria it intends to add, modify or remove, one plain line each (ids for
 existing criteria, areas for new ones); the assumptions; and what in the source
 no change covers. A row's `Defects` cell names the criteria that change may fix
 as `## Defects` entries (their ids), or `none`: `sdd:run` approves no other
-defect itself. It holds no status per change: that is read from disk. On a
+defect itself. Its `Other tests` cell names the old tests naming no criterion
+that the change may list under `## Other tests that change` (paths), or `none`:
+ask which a change to a shared object, list or count will break, since the run
+stops for the operator on any other. It holds no status per change: that is read from disk. On a
 clear yes set `status: approved` and commit it on the run's branch as
 `docs(<run>): plan run`; in a new project set-up is the first commit on the
 run's branch and the plan follows it. The run plan's `base:` is the commit the
@@ -129,4 +132,13 @@ or an `## Unspecified behaviour` entry, settled by a new criterion or a
 `## Left open on purpose` line): first set the note's `status: draft`, then edit
 as above; passed or not, it reads `draft` (`blocked` while a blocked report
 stands) until approved again the same way, which writes the new hash; the build
-then extends the plan if the amendment only adds, else re-plans.
+then extends the plan if the amendment only adds, plans again only the chunks
+naming a criterion it changed when that can be pinned down, else re-plans.
+
+**Amending an approved run plan** is the operator's alone, and only between
+two changes: the last one built has passed its gate and the next has no note
+yet. Set the plan to `status: draft`, edit it, and on a clear yes approve and
+commit it as `docs(<run>): plan run` on the tip of the run's line, before the
+next change branches. The gate fails a run-approved change under which a run
+plan changed; a change already drafted that needs more than its row allows
+takes the operator's own approval instead.

@@ -29,7 +29,7 @@ from sddcheck import (  # noqa: E402
     SABOTAGE_OUTCOMES,
     GateResult,
     SddError,
-    amendment,
+    amendment as full_amendment,
     check_sabotage,
     load_config,
     run_gate,
@@ -90,10 +90,17 @@ def area_q(repo):
     commit(repo, "test: q", {"tests/notes_q.md": "AC-q-1 is checked by hand\n"})
 
 
+def amendment(root, change):
+    """The additive part of `amendment`'s verdict; `ScopedAmendmentTests` reads the rest."""
+    got = full_amendment(root, change)
+    return {k: got[k] for k in ("additive", "added", "left_open_added")}
+
+
 class SabotageTests(GateBase):
     def test_the_outcomes(self):
         self.assertEqual(
-            SABOTAGE_OUTCOMES, ("caught", "test-added", "equivalent", "survived", "unspecified")
+            SABOTAGE_OUTCOMES,
+            ("caught", "test-added", "equivalent", "survived", "unspecified", "crashed"),
         )
 
     def test_every_ticked_chunk_needs_a_ledger_entry(self):
@@ -101,6 +108,53 @@ class SabotageTests(GateBase):
         write_plan(self.repo, "c", chunks=3, ticked=2)
         write_ledger(self.repo, "c", CAUGHT)
         self.assertEqual(check_sabotage(self.repo, "c"), ["chunk C2 has no sabotage ledger entry"])
+
+    def test_a_crashed_entry_is_not_open_but_is_no_entry_for_its_chunk(self):
+        # An edit that crashed the suite ran no test: nothing to settle, nothing shown.
+        write_plan(self.repo, "c", chunks=2, ticked=2)
+        write_ledger(self.repo, "c", [
+            ("C1-1", "crashed", "the suite failed"), ("C1-2", "caught", ""),
+            ("C2-1", "crashed", "the suite failed"),
+        ])
+        self.assertEqual(
+            check_sabotage(self.repo, "c"), ["chunk C2 has only crashed sabotage entries"]
+        )
+        self.assertEqual(
+            sddcheck.crashed_edits(self.repo, "c"), ["C1-1 (chunk C1)", "C2-1 (chunk C2)"]
+        )
+
+    def test_the_gate_lists_crashed_edits_without_failing_on_them(self):
+        self.passing()
+        write_ledger(self.repo, "c", [("C1-1", "caught", ""), ("C1-2", "crashed", "it crashed")])
+        commit(self.repo, "chore(c): close C1", {})
+        r = run_gate(self.repo, "c")
+        self.assertEqual((r.status, r.crashed), ("pass", ["C1-2 (chunk C1)"]))
+        write_gate(self.repo, "c", r)
+        text = self.report()
+        self.assertIn("- sabotage: pass", text)
+        self.assertIn("- crashed sabotage edits: these judged nothing", text)
+        self.assertIn("  - C1-2 (chunk C1)", text)
+        # A ledger with none says nothing of them.
+        write_gate(self.repo, "c", dataclasses.replace(r, crashed=[]))
+        self.assertNotIn("crashed", self.report())
+
+    def test_status_prints_each_open_question_after_its_change(self):
+        # The close commit of a chunk writes its entries, so the questions are on disk
+        # while the later chunks are still unticked.
+        write_plan(self.repo, "c", chunks=2, ticked=1)
+        ledger = {"entries": [
+            {"id": "C1-1", "chunk": "C1", "behaviour": "b", "outcome": "caught", "reason": ""},
+            {"id": "C1-2", "chunk": "C1", "behaviour": "b", "outcome": "unspecified",
+             "reason": "", "question": "Which order\nshould ties take?"},
+        ]}
+        (self.repo / "docs/sdd/changes/c/sabotage.json").write_text(json.dumps(ledger))
+        commit(self.repo, "chore(c): close C1", {})
+        lines = run_cli("--root", self.repo, "status").stdout.splitlines()
+        self.assertEqual(
+            lines[:2], ["c\tbuilding", "question\tc\tC1-2\tWhich order should ties take?"]
+        )
+        # Named, a change still prints its phase line alone.
+        self.assertEqual(run_cli("--root", self.repo, "status", "c").stdout, "c\tbuilding\n")
 
     def test_open_entries(self):
         write_ledger(self.repo, "c", [
@@ -386,7 +440,10 @@ class ApprovedStateTests(GateBase):
         self.build("l")
         self.assertEqual(self.integrity("l"), [])
 
-    RUN_OTHER_TESTS = "a run may not approve a change that lists other tests to change"
+    RUN_OTHER_TESTS = (
+        "a run may not approve a change that lists other tests to change beyond those "
+        "its run plan named for it: tests/test_app.py"
+    )
 
     def test_a_run_may_not_approve_a_change_listing_other_tests(self):
         # `## Other tests that change` licenses the test writer to alter old tests
@@ -414,7 +471,96 @@ class ApprovedStateTests(GateBase):
         commit(self.repo, "chore(n): plan", {})
         self.assertEqual(self.integrity("n"), [])
 
-    def test_relabelling_a_run_approval_as_the_operator_is_refused(self):
+    def run_change(self, name, plan_cell, listed, status="approved", plan_after=False):
+        """A run plan naming `plan_cell` as change `name`'s old tests, then the change
+        approved by the run listing `listed`, built and ticked; its integrity findings.
+        `plan_after` writes the plan only after the change's base."""
+        if not plan_after:
+            write_run(self.repo, "r", [name], status=status, other_tests={name: plan_cell})
+            commit(self.repo, "docs(r): plan run", {})
+        write_change(self.repo, name, defects=["AC-p-1 fails for 0"], other_tests=listed)
+        if plan_after:
+            write_run(self.repo, "r", [name], status=status, other_tests={name: plan_cell})
+        approve(self.repo, name, by="run")
+        write_plan(self.repo, name, chunks=1, ticked=1)
+        write_ledger(self.repo, name, CAUGHT)
+        commit(self.repo, f"chore({name}): plan", {})
+        return self.integrity(name)
+
+    def test_a_run_may_approve_the_other_tests_its_plan_named_for_the_change(self):
+        self.passing()
+        both = "`tests/test_app.py`, tests/test_old.py"
+        self.assertEqual(self.run_change("a", both, ["tests/test_app.py"]), [])
+        self.assertEqual(
+            self.run_change("b", both, ["tests/test_old.py", "`tests/test_app.py`"]), []
+        )
+
+    def test_a_run_may_not_go_beyond_the_plan_or_borrow_another_changes_licence(self):
+        self.passing()
+        beyond = self.run_change("a", "tests/test_old.py", ["tests/test_old.py", "tests/test_app.py"])
+        self.assertEqual(beyond, [self.RUN_OTHER_TESTS])
+        # The plan names the path, but for another change.
+        write_run(self.repo, "r2", ["x", "b"], other_tests={"x": "tests/test_app.py"})
+        commit(self.repo, "docs(r2): plan run", {})
+        write_change(self.repo, "b", defects=["AC-p-1 fails for 0"],
+                     other_tests=["tests/test_app.py"])
+        approve(self.repo, "b", by="run")
+        write_plan(self.repo, "b", chunks=1, ticked=1)
+        write_ledger(self.repo, "b", CAUGHT)
+        commit(self.repo, "chore(b): plan", {})
+        self.assertEqual(self.integrity("b"), [self.RUN_OTHER_TESTS])
+
+    def test_only_an_approved_plan_as_it_stood_at_the_base_licenses(self):
+        # A draft plan is not the operator's word yet; a plan written or widened
+        # after the change's base may be the run's own edit.
+        for name, kwargs in (("a", dict(status="draft")), ("b", dict(plan_after=True))):
+            with self.subTest(**kwargs):
+                self.make()
+                self.passing()
+                found = self.run_change(name, "tests/test_app.py", ["tests/test_app.py"], **kwargs)
+                self.assertEqual(found, [self.RUN_OTHER_TESTS])
+
+    def test_a_run_plan_may_not_change_under_a_change_the_run_approves(self):
+        # Widening the plan mid-change does not license the path (the plan is read at
+        # the base), and the edit itself is a finding: the plan changes between
+        # changes, never under one.
+        self.passing()
+        self.assertEqual(self.run_change("a", "none", []), [])
+        write_run(self.repo, "r", ["a"], other_tests={"a": "tests/test_app.py"})
+        commit(self.repo, "docs(r): widen", {})
+        self.assertEqual(self.integrity("a"), [
+            "docs/sdd/runs/r/plan.md (a run's plan may not change while a change it approves is built)"
+        ])
+        history = run_cli("--root", self.repo, "history", "a")
+        self.assertEqual(history.returncode, 1)
+        self.assertIn("docs/sdd/runs/r/plan.md", history.stdout)
+        # The same edit made before the next change's base is in no change's range.
+        write_change(self.repo, "b", defects=["AC-p-1 fails for 0"],
+                     other_tests=["tests/test_app.py"])
+        write_run(self.repo, "r", ["a", "b"],
+                  other_tests={"a": "tests/test_app.py", "b": "tests/test_app.py"})
+        commit(self.repo, "docs(r): plan run", {})
+        _set_frontmatter(self.repo / "docs/sdd/changes/b/change.md",
+                         {"base": git(self.repo, "rev-parse", "HEAD")})
+        approve(self.repo, "b", by="run")
+        write_plan(self.repo, "b", chunks=1, ticked=1)
+        write_ledger(self.repo, "b", CAUGHT)
+        commit(self.repo, "chore(b): plan", {})
+        self.assertEqual(self.integrity("b"), [])
+        # An operator-approved change is not held to it.
+        write_change(self.repo, "o", defects=["AC-p-1 fails for 0"])
+        approve(self.repo, "o")
+        write_run(self.repo, "r", ["a", "b", "o"])
+        write_plan(self.repo, "o", chunks=1, ticked=1)
+        write_ledger(self.repo, "o", CAUGHT)
+        commit(self.repo, "chore(o): plan", {})
+        self.assertEqual(self.integrity("o"), [])
+
+    def test_prose_in_an_other_tests_cell_is_an_error(self):
+        write_run(self.repo, "r", ["a"], other_tests={"a": "whatever the build needs"})
+        with self.assertRaises(SddError):
+            sddcheck.load_run(self.repo, "r")
+
         # A run may not license other tests; relabelling its approval `operator`
         # afterwards edits the contract (the label is in the hash), so the gate
         # refuses it as it would any edit after approval.
@@ -650,14 +796,17 @@ class CollectionProbeTests(GateBase):
         run_gate(self.repo, "c")
         self.assertEqual((signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)), before)
 
-    def test_an_ordinary_change_probes_one_file_at_a_time(self):
-        # Only a backfill's gate and verify-all batch the probe.
+    def test_an_ordinary_change_batches_the_probe_too(self):
+        # One whole-suite run per file made a slow suite's gate take hours, so every
+        # gate batches, as verify-all does: here one round proves the one file.
         self.passing()
         lines = []
         self.assertEqual(run_gate(self.repo, "c", announce=lines.append).status, "pass")
-        self.assertEqual(len(lines), 1)
-        self.assertIn("overwriting in turn tests/test_c.py", lines[0])
-        self.assertNotIn("together", lines[0])
+        self.assertEqual(len(lines), 2)
+        self.assertIn("overwriting 1 test files together", lines[0])
+        self.assertIn("git checkout -- tests/test_c.py", lines[0])
+        self.assertIn("round 1: 1 test files overwritten", lines[1])
+        self.assertIn("1 proven read", lines[1])
 
     def test_the_probe_runs_only_when_tests_coverage_and_integrity_found_nothing(self):
         self.make("false")
@@ -736,6 +885,21 @@ class DefaultBranchMergeTests(GateBase):
         approve(self.repo, "c")
         integrity = run_gate(self.repo, "c").checks["integrity"]
         self.assertTrue(any(unseen in f for f in integrity), integrity)
+
+    def test_history_reports_such_a_merge_without_running_a_test(self):
+        # What a build asks before it launches: a draft written ahead and merged with
+        # the change it follows is otherwise found only by the gate, after the build.
+        self.branches(
+            before=lambda repo: commit(repo, "chore: set up", {"docs/setup.md": "set up\n"})
+        )
+        clean = run_cli("--root", self.repo, "history", "c")
+        self.assertEqual((clean.returncode, clean.stdout), (0, ""), clean.stderr)
+        self.merge_main({})
+        # A test command that cannot pass: `history` must not need it.
+        set_test_command(self.repo, "false")
+        found = run_cli("--root", self.repo, "history", "c")
+        self.assertEqual(found.returncode, 1, found.stderr)
+        self.assertIn("which does not descend from the base", found.stdout)
 
     def test_merging_an_edit_of_an_existing_test_or_the_config_fails(self):
         for rel, text in (
@@ -876,6 +1040,23 @@ class AmendmentTests(GateBase):
         commit(self.repo, "docs(c): a defect", {})
         self.assertFalse(amendment(self.repo, "c")["additive"])
 
+    def relist(self, *paths):
+        """Rewrite the note's licensed old tests after the plan, commit, and return
+        whether that was additive."""
+        write_change(self.repo, "c", base=self.base, other_tests=list(paths))
+        commit(self.repo, "docs(c): relist old tests", {})
+        return amendment(self.repo, "c")["additive"]
+
+    def test_licensing_one_more_old_test_is_additive_and_withdrawing_one_is_not(self):
+        # A build that blocks on an old test the note did not list is amended by
+        # adding its path: that must not cost the finished chunks a re-plan.
+        write_change(self.repo, "c", base=self.base, other_tests=["tests/a.py"])
+        approve(self.repo, "c")
+        self.passing()
+        self.assertTrue(self.relist("tests/a.py", "tests/b.py"))
+        self.assertFalse(self.relist("tests/b.py"))
+        self.assertFalse(self.relist())
+
     def replan(self, in_place):
         """Re-approve the contract as it stands and re-plan against the new hash: the
         plan rewritten in place, or removed and written again by a new `plan` commit."""
@@ -952,6 +1133,69 @@ class AmendmentTests(GateBase):
         with self.assertRaisesRegex(SddError, "no committed plan.md"):
             amendment(self.repo, "c")
         self.assertEqual(run_cli("--root", self.repo, "amendment", "c").returncode, 2)
+
+
+class ScopedAmendmentTests(GateBase):
+    """What a non-additive amendment costs: only the chunks naming what it changed."""
+
+    TEXTS = {1: "Behaviour 1 holds.", 2: "Behaviour 2 holds.", 3: "Behaviour 3 holds.",
+             4: "Behaviour 4 holds."}
+
+    def planned(self, ticked, depends=None, left_open=None):
+        """Change `c` adding AC-p-1..4, a chunk each, those in `ticked` built."""
+        write_area(self.repo, "p", self.TEXTS, left_open=left_open or ())
+        _set_frontmatter(self.repo / "docs/sdd/changes/c/change.md", {"status": "draft"})
+        approve(self.repo, "c")
+        write_plan(self.repo, "c", chunks=4, ticked=ticked,
+                   acs=[f"AC-p-{n}" for n in range(1, 5)],
+                   depends=depends or ["none"] * 4)
+        commit(self.repo, "chore(c): plan", {})
+
+    def scope(self, texts=None, **kwargs):
+        if texts is not None:
+            write_area(self.repo, "p", texts, **kwargs)
+            commit(self.repo, "docs(c): amend", {})
+        got = full_amendment(self.repo, "c")
+        return got["scoped"], got["redo"], got["cover"]
+
+    def test_rewording_a_parked_chunks_criterion_costs_only_that_chunk(self):
+        self.planned(ticked=[1, 2, 4])
+        got = self.scope({**self.TEXTS, 3: "Behaviour 3 holds, reworded."})
+        self.assertEqual(got, (True, ["C3"], ["AC-p-3"]))
+        self.assertFalse(full_amendment(self.repo, "c")["additive"])
+
+    def test_a_chunk_depending_on_one_planned_again_goes_with_it(self):
+        self.planned(ticked=[1, 2, 3], depends=["none", "C1", "none", "C2"])
+        got = self.scope({**self.TEXTS, 1: "Behaviour 1 holds, reworded."})
+        self.assertEqual(got, (True, ["C1", "C2", "C4"], ["AC-p-1", "AC-p-2", "AC-p-4"]))
+
+    def test_a_new_criterion_alongside_is_covered_too(self):
+        self.planned(ticked=[1, 2])
+        got = self.scope({**self.TEXTS, 3: "Behaviour 3 holds, reworded.", 5: "Behaviour 5 holds."})
+        self.assertEqual(got, (True, ["C3"], ["AC-p-3", "AC-p-5"]))
+
+    def test_withdrawing_what_no_chunk_built_is_scoped_and_what_one_built_is_not(self):
+        self.planned(ticked=[1, 2])
+        three = {n: t for n, t in self.TEXTS.items() if n != 3}
+        # AC-p-3's chunk was never built: nothing of it is on the branch.
+        self.assertEqual(self.scope(three, next=5), (True, ["C3"], []))
+        # AC-p-1's was: its code and tests are there, and no chunk would take them out.
+        gone = {n: t for n, t in three.items() if n != 1}
+        self.assertEqual(self.scope(gone, next=5), (False, [], []))
+
+    def test_nothing_built_that_would_be_kept_is_a_full_re_plan(self):
+        self.planned(ticked=[1])
+        got = self.scope({**self.TEXTS, 1: "Behaviour 1 holds, reworded."})
+        self.assertEqual(got, (False, [], []))
+
+    def test_removing_a_left_open_line_cannot_be_pinned_to_a_chunk(self):
+        self.planned(ticked=[1, 2], left_open=["the order"])
+        got = self.scope({**self.TEXTS, 3: "Behaviour 3 holds, reworded."})
+        self.assertEqual(got, (False, [], []))
+
+    def test_an_additive_amendment_is_not_scoped(self):
+        self.planned(ticked=[1, 2])
+        self.assertEqual(self.scope({**self.TEXTS, 5: "Behaviour 5 holds."}), (False, [], []))
 
 
 class WriteGateTests(GateBase):

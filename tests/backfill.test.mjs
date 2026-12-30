@@ -264,6 +264,8 @@ test('survivors are classified: equivalent and unspecified recorded, test ruled 
       ['C1-2', 'equivalent', 'R-EQ', ''],
       ['C1-3', 'unspecified', '', 'Q-UNSPEC?'],
       ['C1-4', 'test-added', '', ''],
+      // A crashed edit judged nothing; it is recorded, so the report can say so.
+      ['C1-5', 'crashed', 'the suite failed before any test ran, so the edit judged nothing', ''],
     ],
   )
   assert.equal(result.status, 'done')

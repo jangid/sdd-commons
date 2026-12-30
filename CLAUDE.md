@@ -1,6 +1,6 @@
 # sdd-commons
 
-Source of the `sdd` plugin (2.0.0), published through the `sdd-commons`
+Source of the `sdd` plugin (2.1.0), published through the `sdd-commons`
 marketplace. One system specification under `docs/sdd/spec/` describes the
 system as it stands; a change is an edit to it. `/sdd:spec` takes a change to
 approval, `/sdd:build` builds it unattended from the difference the edit makes,
@@ -52,8 +52,20 @@ work with its own branch, note, plan, build and report (1.x's feature); the
    `equivalent`, or recorded `unspecified` (the specification is silent: a gap
    the operator settles with a criterion or a `## Left open on purpose` line).
    A cold reviewer's findings count only if a test reproduces them. An approved
-   change amended only by additions extends its plan; any other amendment
-   re-plans. Never pushes, never opens a pull request. **Gate 2: the operator
+   change amended only by additions (criteria, left-open lines, paths under
+   `## Other tests that change`) extends its plan; one whose changes are
+   pinned to criteria is scoped (`amendment` gives `redo` and `cover`): only
+   the chunks naming them and their dependants are planned again, in the
+   `amend plan` commit, and the rest keep ticks and ledger entries; any other
+   re-plans (a left-open line removed, a licence withdrawn, a criterion
+   withdrawn after its chunk was built, or no finished chunk left standing). A resumed build first records the open ledger entries a new
+   left-open line releases. A blocked build's report gets no gate run. A
+   planner that finds a chunk needs something only the operator can allow
+   returns it as `goAhead`, and the build blocks (`go-ahead`) after the plan
+   commit; building again is the go-ahead. A block inside one chunk's landing
+   rewinds and parks that chunk and the build goes on with the chunks not
+   depending on it, returning `blocked` with `parked` and `waiting` (no review,
+   no re-classification); a dead agent or a failed rewind stops at once. Never pushes, never opens a pull request. **Gate 2: the operator
    reviews the pull request.**
 3. `sdd:run <input>` — writes and takes approval of the run plan, then per
    change, stacked on the one before: drafts it as `sdd:spec` would under the
@@ -88,11 +100,10 @@ the authority. It first requires the note approved, `contract_sha256` current an
 1. The project's test command exits 0.
 2. Every criterion of the whole specification is named by a tracked test file,
    and no test file names an id the specification lacks (dangling). The
-   collection probe (overwrite each naming file in turn, expect the command to
+   collection probe (overwrite each naming file, expect the command to
    fail, restore) runs only on files naming a criterion the change added or
-   modified or a defect names; `verify-all` probes every naming file, for CI,
-   and is not part of the gate. `verify-all` and the gate of `backfill` (over the
-   files naming a derived criterion) batch the
+   modified or a defect names (for `backfill`, a derived criterion); `verify-all`
+   probes every naming file, for CI, and is not part of the gate. Both batch the
    probe: every file overwritten at once with a line holding its own token, a
    file proven read when its token is in a failing run's output, rounds over the
    unproven until one proves none, then those left one at a time (at most one
@@ -111,9 +122,13 @@ the authority. It first requires the note approved, `contract_sha256` current an
    separated by spaces or commas; and `backfill` may not change source. A change
    that builds nothing (it only adds or removes left-open lines) may not change
    source or test files, and has a chunkless plan and no ledger. A note
-   `approved_by: run` may not list `## Other tests that change`.
+   `approved_by: run` may list under `## Other tests that change` only paths an
+   approved run plan named for it in its `Other tests` column, read at the
+   note's `base:`, and no run plan that existed at its base may differ at its
+   head (a run plan changes only between two changes).
 4. `sabotage.json` has no entry left `survived` or `unspecified`, and an entry
-   for every ticked chunk.
+   that is not `crashed` for every ticked chunk. `crashed` entries are listed
+   in `## Gate`, never a finding.
 
 Subjects attribute commits: `feat(<c>):`/`fix(<c>):` implementer, `test(<c>):`
 test writer. Every subcommand refuses a project that is not its repository's
@@ -126,7 +141,11 @@ of that: it needs only the repository root, and removes the worktrees under
 `.claude/worktrees/` that an sdd agent marked (`refs/worktree/sdd-start`) and
 git holds clean, leaving branches; a close agent runs it in both workflows (the
 one point where no worktree agent is at work) and the build and backfill skills
-when the workflow has ended. `unfinished` finds the work a dead run left
+when the workflow has ended. `history <change>` prints check 3's findings
+for `base..HEAD` without running a test (the build skill asks before it
+launches); `build-input <change>` prints the build workflow's `args` from disk
+(the build skill passes them whole, on a first launch and a resume).
+`unfinished` finds the work a dead run left
 after the last boundary (`plan`, `close`, `amend plan`, `reclassify sabotage
 entries`, `land review finding <id>`, `re-plan`), also on a fully ticked plan. A
 passed change is judged at its report's head, and only while its note on disk
@@ -158,8 +177,9 @@ Check 3 is what enforces the rule; never describe the hook as a guarantee.
   `base:`; one line per chunk `- [ ] **C<n>** — <title>` with indented `AC:`,
   `Interface:`, `Paths:`, `Depends on:` lines. No chunk lines when nothing is built.
 - `sabotage.json`: `{"entries": [{id, chunk, behaviour, outcome, reason}]}`,
-  outcome `caught | test-added | equivalent | survived | unspecified`; an
-  `unspecified` entry carries `question`.
+  outcome `caught | test-added | equivalent | survived | unspecified | crashed`;
+  an `unspecified` entry carries `question`; `crashed` (the suite failed before
+  any test ran) judged nothing.
 - `report.md`: frontmatter `change:`, `status: pass | fail | blocked`, `base:`,
   `head:`; sections Summary, Counts, Blocked (only when blocked), Sabotage,
   Unspecified behaviour, Review, Changed existing tests, Equivalent sabotage
@@ -167,9 +187,10 @@ Check 3 is what enforces the rule; never describe the hook as a guarantee.
   report also has `## Expected failures` (each marked test, its criterion, and
   that a later change takes it as a `## Defects` entry).
 - `docs/sdd/runs/<run>/plan.md`: frontmatter `run:`, `status: draft | approved`,
-  `base:`; the source's path, `| Change | Scope | Source | Depends on | Defects |`
-  in build order (`Defects`: the ids a change may fix as `## Defects` entries, or
-  `none`; a run self-approves no other defect), a heading per change with the
+  `base:`; the source's path, `| Change | Scope | Source | Depends on | Defects |
+  Other tests |` in build order (`Defects`: the ids a change may fix as
+  `## Defects` entries, or `none`; a run self-approves no other defect; `Other
+  tests`: the old tests it may list, or `none`, an optional column), a heading per change with the
   criteria it intends to touch, the assumptions, and what no change covers. No
   status per change; `status` reads a draft plan as `awaiting approval`.
 - Names of areas, changes and runs match `[a-z0-9]+(-[a-z0-9]+)*`. Branches
@@ -218,7 +239,9 @@ the gate for good and need a rebase, moved `base:` and re-approval (exempting
 that merge is open), while changes in different areas need nothing; a run's
 defects staying within its plan rests on the skill; any `.sdd/config.toml` edit after
 a change's base fails the gate (in a backfill only a branch rewrite can put it
-before the base); the run stops at its first pause; `verify-all` is not part
+before the base); the run stops at its first pause; a build goes on past a
+parked chunk; a chunk planned again by a scoped amendment takes its dependants
+with it; who edited a run plan between two changes is not checked; `verify-all` is not part
 of the gate; the batched probe accepts a file whose content anything in the
 test command printed without failing on it (a `cat`, a verbose log, a
 report-only linter, a runner that only warns) when another file fails the
