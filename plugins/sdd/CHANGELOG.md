@@ -63,6 +63,13 @@ nothing to migrate.
 - **No gate run on a blocked build.** A blocked build cannot pass, and the
   gate ran the whole test command to say so. The report now says
   `Not run: the build blocked.` under `## Gate`.
+- **The gate's probe is batched for every change.** It ran the whole test
+  command once per probed test file, which took a slow suite's gate past two
+  hours. It now overwrites them together and reads each file's token in the
+  failing run's output, as `verify-all` and the backfill's gate already did,
+  then probes one at a time only what that did not prove. The batch's known
+  limit now applies to every gate: a file whose content the test command only
+  prints, without failing on it, is accepted when another file fails the round.
 - **Questions are shown as each chunk closes.** An `unspecified` entry used to
   reach you only in the final report, hours after it was found. The workflow's
   progress now names each one, with its question, when its chunk closes, and

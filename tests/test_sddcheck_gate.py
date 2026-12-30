@@ -796,14 +796,17 @@ class CollectionProbeTests(GateBase):
         run_gate(self.repo, "c")
         self.assertEqual((signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)), before)
 
-    def test_an_ordinary_change_probes_one_file_at_a_time(self):
-        # Only a backfill's gate and verify-all batch the probe.
+    def test_an_ordinary_change_batches_the_probe_too(self):
+        # One whole-suite run per file made a slow suite's gate take hours, so every
+        # gate batches, as verify-all does: here one round proves the one file.
         self.passing()
         lines = []
         self.assertEqual(run_gate(self.repo, "c", announce=lines.append).status, "pass")
-        self.assertEqual(len(lines), 1)
-        self.assertIn("overwriting in turn tests/test_c.py", lines[0])
-        self.assertNotIn("together", lines[0])
+        self.assertEqual(len(lines), 2)
+        self.assertIn("overwriting 1 test files together", lines[0])
+        self.assertIn("git checkout -- tests/test_c.py", lines[0])
+        self.assertIn("round 1: 1 test files overwritten", lines[1])
+        self.assertIn("1 proven read", lines[1])
 
     def test_the_probe_runs_only_when_tests_coverage_and_integrity_found_nothing(self):
         self.make("false")

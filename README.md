@@ -186,7 +186,7 @@ focused_test_command = "pytest {files}"
 ```
 
 The sabotage runs then use it over the change's own test files. Merges,
-repairs and the gate, including its per-file probe, still use the whole
+repairs and the gate, including its probe, still use the whole
 `test_command`. An edit only an unrelated test would have noticed is reported
 as not caught, so the build may add a test the whole suite did not need; it
 never hides a gap. Left empty, nothing changes.
@@ -303,10 +303,10 @@ It also checks it is reading an approved change whose contract hash is current,
 with a current, fully ticked plan, and briefly overwrites each test file naming
 a criterion the change added or modified, or one a defect names (restoring it
 byte for byte), to prove
-the test command reads it: the command must then fail. It does this one file at
-a time, one whole-suite run each, except for the change `backfill`, whose probe
-covers every test file naming a derived criterion and is batched as
-`verify-all`'s is (below).
+the test command reads it: the command must then fail. The probe is batched
+as `verify-all`'s is (below), so it usually costs one whole-suite run, not one
+per file; for the change `backfill` it covers every test file naming a derived
+criterion.
 
 On the default branch, or on a schedule, run:
 
@@ -321,7 +321,7 @@ overwrites all of them at once, each with an unparseable line carrying a token
 of its own, and runs the test command; when the command fails, each file whose
 token appears in its output is proven read and restored. It repeats with the
 files not yet proven (many runners stop at the first error) until a round proves
-none, then probes those left one at a time as the gate does. How many runs that
+none, then probes those left one at a time. How many runs that
 takes depends on the runner: one when it reports every unparseable file with its
 offending line, one per file plus one when it reports none or stops at the
 first error, and never more. The other
@@ -424,7 +424,7 @@ is what enforces the rule.
   repository root.
 - Expected-failure markers in a backfill rest on the merge agent's report of
   which markers the area's tests added.
-- The batched probe (a backfill's gate, `verify-all`) takes a file's token in
+- The batched probe (every gate, `verify-all`) takes a file's token in
   the output of a failing run as proof that the command reads it. Anything in
   the test command that prints a file's content without failing on it (a `cat`,
   a verbose log, a report-only linter stage, a runner that only warns) gets that

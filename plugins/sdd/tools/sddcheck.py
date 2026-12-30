@@ -34,9 +34,9 @@ Usage:
         report reads `pass`; any error marks an existing report `fail`). The base is
         the note's `base:`; a `--base` must name that same commit (any other base
         changes what the checks judge). Its collection probe overwrites the test
-        files naming a criterion the change touched one at a time, one run each; for
-        the change `backfill` (every test file naming a derived criterion: its
-        delta) it is batched, as in verify-all
+        files naming a criterion the change touched (for the change `backfill`,
+        every test file naming a derived criterion: its delta), batched as in
+        verify-all
     sddcheck.py [--root DIR] unfinished CHANGE [--base SHA]
         print chunk work a dead run left after the last boundary commit (plan, close,
         amend plan, reclassify sabotage entries, land review finding, re-plan), also
@@ -1575,8 +1575,8 @@ def probe_collection(
     criteria a change touched: for a backfill, its derived criteria; for verify-all,
     every criterion). One at a time (the default), each such file is, in turn,
     overwritten in place with `_UNLOADABLE` while the test command runs, and the
-    command must then exit non-zero: one whole-suite run per file. `batched` (a
-    backfill's gate, verify-all) first runs `_probe_in_batches`, which proves files
+    command must then exit non-zero: one whole-suite run per file. `batched` (every
+    gate, verify-all) first runs `_probe_in_batches`, which proves files
     read from the command's output, and then probes one at a time only the files it
     did not prove (how many runs that takes depends on the runner), so the findings
     are those of the one-at-a-time probe. A file whose corruption leaves the command
@@ -2713,8 +2713,8 @@ def run_gate(
     licenses the history check, and names the
     criteria the collection probe checks (`touched_ids`). The probe (`probe_collection`)
     adds to the coverage check and runs only when the tests, coverage and integrity
-    checks found nothing: it costs a whole-suite run per file (batched for the change
-    `backfill`, whose delta is every derived criterion), it needs a passing test
+    checks found nothing: it is batched (a whole-suite run per round, then one per
+    file the rounds did not prove), it needs a passing test
     command so that a failure can only come from the overwritten file, and a clean tree
     so that the announced `git checkout` recovery loses nothing.
     """
@@ -2749,12 +2749,10 @@ def run_gate(
     if not (checks["tests"] or checks["coverage"] or checks["integrity"]):
         ids = touched_ids(delta, note)
         probed = list(probe_targets(root, cfg, ids))
-        # A backfill's delta adds every derived criterion, so it probes every test
-        # file naming one: batched, as verify-all is. Any other change probes a few,
-        # one at a time.
-        checks["coverage"] += probe_collection(
-            root, cfg, ids, announce, batched=note.name == BACKFILL
-        )
+        # Batched for every change, as verify-all is: one whole-suite run per file
+        # made the gate of a change with a slow suite take hours, and the batch
+        # falls back to one at a time for any file its output does not prove.
+        checks["coverage"] += probe_collection(root, cfg, ids, announce, batched=True)
     status = "pass" if not any(checks.values()) else "fail"
     # Record the resolved shas, not the ref names as passed: a branch name moves.
     changed = _changed_tests(root, cfg, base_sha, head_sha)
@@ -3111,8 +3109,8 @@ def _build_parser() -> argparse.ArgumentParser:
     gate = sub.add_parser(
         "gate",
         help="run all four checks, write report.md, exit 0 only on pass "
-        "(the probe is batched for the change backfill, over the test files naming a "
-        "derived criterion)",
+        "(the probe is batched, over the test files naming a criterion the change "
+        "touched)",
     )
     gate.add_argument("change")
     gate.add_argument(

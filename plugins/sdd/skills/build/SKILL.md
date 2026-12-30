@@ -127,9 +127,10 @@ remove none it reports `kept`. If the run threw, relay the error and stop.
    the gate would run the whole test command to say so; write `Not run: the
    build blocked.` under `## Gate` and go to step 3. Otherwise
    `python3 "${CLAUDE_PLUGIN_ROOT}/tools/sddcheck.py" gate <change>`
-   (from the note's base; ten-minute Bash timeout). It overwrites in turn each
-   test file naming a criterion the change added or modified, or one a defect
-   names; the `git checkout` it prints first recovers one a killed gate left.
+   (from the note's base; ten-minute Bash timeout). It overwrites together the
+   test files naming a criterion the change added or modified, or one a defect
+   names (then one at a time any its output does not prove read); the
+   `git checkout` it prints first recovers those a killed gate left.
 3. **Commit** the report by name as `chore(<change>): gate`. Relay the gate's
    output (or that it was not run), the summary, each unspecified question,
    and any `## Blocked`. With the questions, say what each answer costs: a `## Left open on purpose` line

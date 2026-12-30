@@ -100,11 +100,10 @@ the authority. It first requires the note approved, `contract_sha256` current an
 1. The project's test command exits 0.
 2. Every criterion of the whole specification is named by a tracked test file,
    and no test file names an id the specification lacks (dangling). The
-   collection probe (overwrite each naming file in turn, expect the command to
+   collection probe (overwrite each naming file, expect the command to
    fail, restore) runs only on files naming a criterion the change added or
-   modified or a defect names; `verify-all` probes every naming file, for CI,
-   and is not part of the gate. `verify-all` and the gate of `backfill` (over the
-   files naming a derived criterion) batch the
+   modified or a defect names (for `backfill`, a derived criterion); `verify-all`
+   probes every naming file, for CI, and is not part of the gate. Both batch the
    probe: every file overwritten at once with a line holding its own token, a
    file proven read when its token is in a failing run's output, rounds over the
    unproven until one proves none, then those left one at a time (at most one
