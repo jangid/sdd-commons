@@ -119,7 +119,9 @@ changes are made against it.
     chunk changed no source the saboteur could edit: check its `Paths:` line,
     and re-plan if it is not a real chunk) and "no planted edit ran the tests"
     (every edit crashed the suite before any test ran: make the test command
-    tolerate an edited module, or re-run for a fresh sample). A tests-only chunk
+    tolerate an edited module, or re-run for a fresh sample; when only some
+    crash, each is recorded `crashed` in the ledger and listed in the report
+    and by the gate, which fails on none). A tests-only chunk
     whose `Paths:` names no source blocks as `plan` instead.
   - `agent-died`: an agent returned nothing (often a permission prompt nobody
     answered). Fix the cause and re-run.
@@ -136,6 +138,11 @@ changes are made against it.
     poses. Answer it through `/sdd:spec`: a new criterion, or a line under the
     area's `## Left open on purpose`. Approve again and re-run `/sdd:build`; it
     builds what the answer added and re-classifies the open entries.
+    You need not wait for the report to see them: the build's progress names
+    each question as its chunk closes, and `/sdd:status` lists those recorded
+    so far, so an answer can be thought over while the rest builds. When the
+    answers build nothing (left-open lines only), the relaunch only records
+    them: the cold review of the unchanged code is kept, not run again.
     The two answers cost differently. A left-open line builds nothing. A
     criterion becomes a chunk, and where it asks for new code that code gets
     planted edits of its own, which can raise further questions; choose it when

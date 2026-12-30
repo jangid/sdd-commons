@@ -128,7 +128,8 @@ the authority. It first requires the note approved, `contract_sha256` current an
    note's `base:`, and no run plan that existed at its base may differ at its
    head (a run plan changes only between two changes).
 4. `sabotage.json` has no entry left `survived` or `unspecified`, and an entry
-   for every ticked chunk.
+   that is not `crashed` for every ticked chunk. `crashed` entries are listed
+   in `## Gate`, never a finding.
 
 Subjects attribute commits: `feat(<c>):`/`fix(<c>):` implementer, `test(<c>):`
 test writer. Every subcommand refuses a project that is not its repository's
@@ -177,8 +178,9 @@ Check 3 is what enforces the rule; never describe the hook as a guarantee.
   `base:`; one line per chunk `- [ ] **C<n>** — <title>` with indented `AC:`,
   `Interface:`, `Paths:`, `Depends on:` lines. No chunk lines when nothing is built.
 - `sabotage.json`: `{"entries": [{id, chunk, behaviour, outcome, reason}]}`,
-  outcome `caught | test-added | equivalent | survived | unspecified`; an
-  `unspecified` entry carries `question`.
+  outcome `caught | test-added | equivalent | survived | unspecified | crashed`;
+  an `unspecified` entry carries `question`; `crashed` (the suite failed before
+  any test ran) judged nothing.
 - `report.md`: frontmatter `change:`, `status: pass | fail | blocked`, `base:`,
   `head:`; sections Summary, Counts, Blocked (only when blocked), Sabotage,
   Unspecified behaviour, Review, Changed existing tests, Equivalent sabotage

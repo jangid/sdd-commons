@@ -63,6 +63,23 @@ nothing to migrate.
 - **No gate run on a blocked build.** A blocked build cannot pass, and the
   gate ran the whole test command to say so. The report now says
   `Not run: the build blocked.` under `## Gate`.
+- **Questions are shown as each chunk closes.** An `unspecified` entry used to
+  reach you only in the final report, hours after it was found. The workflow's
+  progress now names each one, with its question, when its chunk closes, and
+  `sddcheck.py status` prints a `question` line for each from the ledger, also
+  while the change is still `building`. The specification is still amended
+  only once the build has returned.
+- **A relaunch that builds nothing is not reviewed again.** `build-input`
+  gives `reviewed`: the head of the last report of a finished build, while
+  nothing outside `docs/sdd/` has changed since. A run that then merges
+  nothing (it records what a new left-open line releases, say) keeps that
+  review, and the report carries it over. Any chunk or kill test the run
+  lands brings the review back.
+- **Crashed sabotage edits are in the ledger.** An edit that crashed the suite
+  before any test ran was only counted. It is now an entry with the outcome
+  `crashed`, its chunk and its behaviour, so the report says what went
+  unjudged. The gate lists these and fails on none, but a ticked chunk whose
+  every entry crashed fails check 4. Entry ids now count every planted edit.
 
 ## 2.0.0 (breaking)
 
